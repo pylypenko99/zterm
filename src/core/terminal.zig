@@ -1,0 +1,994 @@
+//! Terminal state: applies parsed sequences to the grid. Knows nothing about windows or PTYs.
+const std = @import("std");
+const cell = @import("cell.zig");
+const grid = @import("grid.zig");
+const width = @import("width.zig");
+const palette = @import("palette.zig");
+const parser = @import("parser.zig");
+
+const Cell = cell.Cell;
+const Color = cell.Color;
+const Csi = parser.Csi;
+
+pub const version = "0.1.0";
+
+pub const Charset = enum { ascii, graphics, uk };
+pub const MouseMode = enum { off, click, drag, motion };
+pub const CursorShape = enum { block, underline, beam };
+pub const CursorStyle = struct { shape: CursorShape = .block, blink: bool = false };
+
+pub const Modes = struct {
+    app_cursor: bool = false,
+    app_keypad: bool = false,
+    origin: bool = false,
+    autowrap: bool = true,
+    insert: bool = false,
+    newline: bool = false,
+    cursor_visible: bool = true,
+    bracketed_paste: bool = false,
+    focus: bool = false,
+    alt_scroll: bool = true,
+    mouse: MouseMode = .off,
+    mouse_sgr: bool = false,
+    mouse_utf8: bool = false,
+    /// Synchronized output: the renderer keeps the previous frame while set.
+    sync: bool = false,
+};
+
+const Cursor = struct {
+    pos: grid.Pos = .{},
+    /// Template for printed cells.
+    pen: Cell = .{},
+    extra: cell.Extra = .{},
+    /// The last column was written; the next character wraps first.
+    pending: bool = false,
+    charsets: [4]Charset = @splat(.ascii),
+    gl: u2 = 0,
+    origin: bool = false,
+};
+
+const Keyboard = struct {
+    stack: [8]u8 = @splat(0),
+    top: usize = 0,
+
+    fn push(k: *Keyboard, v: u8) void {
+        if (k.top == k.stack.len - 1) {
+            std.mem.copyForwards(u8, k.stack[0 .. k.stack.len - 1], k.stack[1..]);
+        } else k.top += 1;
+        k.stack[k.top] = v;
+    }
+    fn pop(k: *Keyboard, n: usize) void {
+        for (0..@min(n, k.stack.len)) |_| {
+            k.stack[k.top] = 0;
+            if (k.top > 0) k.top -= 1;
+        }
+    }
+};
+
+/// Things the front end must react to. It clears them after handling.
+pub const Events = struct {
+    bell: bool = false,
+    title: bool = false,
+    cwd: bool = false,
+    colors: bool = false,
+    clipboard_set: bool = false,
+    clipboard_get: bool = false,
+};
+
+pub const Terminal = struct {
+    gpa: std.mem.Allocator,
+    main: grid.Grid,
+    alt: grid.Grid,
+    alt_active: bool = false,
+    cur: Cursor = .{},
+    /// Saved cursors of the main and alternate screen.
+    saved: [2]Cursor = @splat(.{}),
+    top: usize = 0,
+    bot: usize,
+    modes: Modes = .{},
+    tabs: []bool,
+    extras: cell.Extras = .{},
+    links: std.ArrayList([]u8) = .empty,
+    link_ids: std.StringHashMapUnmanaged(u32) = .empty,
+    colors: palette.Palette = .{},
+    base_colors: palette.Palette = .{},
+    /// null: use the configured style.
+    cursor_style: ?CursorStyle = null,
+    keyboard: [2]Keyboard = @splat(.{}),
+    title: std.ArrayList(u8) = .empty,
+    title_stack: std.ArrayList([]u8) = .empty,
+    cwd: std.ArrayList(u8) = .empty,
+    clipboard: std.ArrayList(u8) = .empty,
+    /// Replies to be written to the PTY.
+    reply: std.ArrayList(u8) = .empty,
+    events: Events = .{},
+    last_cp: u21 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, cols: usize, lines: usize, history: usize) !Terminal {
+        var main = try grid.Grid.init(gpa, cols, lines, history);
+        errdefer main.deinit();
+        var alt = try grid.Grid.init(gpa, cols, lines, 0);
+        errdefer alt.deinit();
+        const tabs = try gpa.alloc(bool, main.cols);
+        for (tabs, 0..) |*t, i| t.* = i % 8 == 0;
+        return .{ .gpa = gpa, .main = main, .alt = alt, .bot = main.lines - 1, .tabs = tabs };
+    }
+
+    pub fn deinit(t: *Terminal) void {
+        const gpa = t.gpa;
+        t.main.deinit();
+        t.alt.deinit();
+        gpa.free(t.tabs);
+        t.extras.deinit(gpa);
+        for (t.links.items) |l| gpa.free(l);
+        t.links.deinit(gpa);
+        t.link_ids.deinit(gpa);
+        for (t.title_stack.items) |s| gpa.free(s);
+        t.title_stack.deinit(gpa);
+        t.title.deinit(gpa);
+        t.cwd.deinit(gpa);
+        t.clipboard.deinit(gpa);
+        t.reply.deinit(gpa);
+    }
+
+    pub inline fn screen(t: *Terminal) *grid.Grid {
+        return if (t.alt_active) &t.alt else &t.main;
+    }
+
+    pub fn keyboardFlags(t: *const Terminal) u8 {
+        const k = &t.keyboard[@intFromBool(t.alt_active)];
+        return k.stack[k.top];
+    }
+
+    pub fn linkUri(t: *const Terminal, id: u32) ?[]const u8 {
+        return if (id == 0) null else t.links.items[id - 1];
+    }
+
+    pub fn resize(t: *Terminal, cols: usize, lines: usize) !void {
+        const c = @max(cols, 2);
+        const tabs = try t.gpa.alloc(bool, c);
+        errdefer t.gpa.free(tabs);
+        for (tabs, 0..) |*x, i| x.* = if (i < t.tabs.len) t.tabs[i] else i % 8 == 0;
+        try t.main.resize(c, lines, if (t.alt_active) &t.saved[0].pos else &t.cur.pos, true);
+        try t.alt.resize(c, lines, if (t.alt_active) &t.cur.pos else &t.saved[1].pos, false);
+        t.gpa.free(t.tabs);
+        t.tabs = tabs;
+        t.cur.pending = false;
+        t.top = 0;
+        t.bot = t.main.lines - 1;
+        for (&t.saved) |*s| {
+            s.pos = .{ .x = @min(s.pos.x, c - 1), .y = @min(s.pos.y, t.bot) };
+            s.pending = false;
+        }
+    }
+
+    // Printing
+
+    /// Blank cell carrying only the background, as erase operations require.
+    fn blank(t: *const Terminal) Cell {
+        return .{ .bg = t.cur.pen.bg };
+    }
+
+    /// Clears the other half of a wide character cut at column x.
+    fn splitWide(row: *grid.Row, x: usize) void {
+        if (x == 0 or x >= row.cells.len or !row.cells[x].flags.tail) return;
+        for (row.cells[x - 1 ..][0..2]) |*c| {
+            c.cp = 0;
+            c.flags.wide = false;
+            c.flags.tail = false;
+        }
+    }
+
+    fn wrap(t: *Terminal) void {
+        t.screen().row(t.cur.pos.y).wrapped = true;
+        t.cur.pos.x = 0;
+        t.cur.pending = false;
+        t.lineFeed();
+    }
+
+    pub fn printAscii(t: *Terminal, text: []const u8) void {
+        if (t.modes.insert or t.cur.charsets[t.cur.gl] != .ascii) {
+            for (text) |b| t.print(b);
+            return;
+        }
+        const cols = t.main.cols;
+        var s = text;
+        while (s.len > 0) {
+            if (t.cur.pending and t.modes.autowrap) t.wrap();
+            const row = t.screen().row(t.cur.pos.y);
+            const x = t.cur.pos.x;
+            const n = @min(cols - x, s.len);
+            splitWide(row, x);
+            splitWide(row, x + n);
+            var c = t.cur.pen;
+            for (row.cells[x..][0..n], s[0..n]) |*dst, b| {
+                c.cp = b;
+                dst.* = c;
+            }
+            row.touch(x + n);
+            row.dirty = true;
+            s = s[n..];
+            if (x + n == cols) {
+                t.cur.pos.x = cols - 1;
+                t.cur.pending = true;
+            } else t.cur.pos.x = x + n;
+        }
+        t.last_cp = text[text.len - 1];
+    }
+
+    pub fn print(t: *Terminal, raw: u21) void {
+        const cp = translate(t.cur.charsets[t.cur.gl], raw);
+        const w: usize = width.of(cp);
+        if (w == 0) return t.combine(cp);
+        const cols = t.main.cols;
+        if (t.cur.pending and t.modes.autowrap) t.wrap();
+        if (t.cur.pos.x + w > cols) {
+            if (!t.modes.autowrap) return;
+            const last = t.screen().row(t.cur.pos.y);
+            last.cells[t.cur.pos.x].flags.filler = true;
+            last.used = cols;
+            t.wrap();
+        }
+        if (t.modes.insert) t.insertBlanks(w);
+        const row = t.screen().row(t.cur.pos.y);
+        const x = t.cur.pos.x;
+        splitWide(row, x);
+        splitWide(row, x + w);
+        var c = t.cur.pen;
+        c.cp = cp;
+        c.flags.wide = w == 2;
+        row.cells[x] = c;
+        if (w == 2) {
+            c.cp = 0;
+            c.flags.wide = false;
+            c.flags.tail = true;
+            row.cells[x + 1] = c;
+        }
+        row.touch(x + w);
+        row.dirty = true;
+        if (x + w >= cols) {
+            t.cur.pos.x = cols - 1;
+            t.cur.pending = true;
+        } else t.cur.pos.x = x + w;
+        t.last_cp = cp;
+    }
+
+    /// Attaches a zero-width character to the previously printed cell.
+    fn combine(t: *Terminal, cp: u21) void {
+        const row = t.screen().row(t.cur.pos.y);
+        var x = t.cur.pos.x;
+        if (!t.cur.pending) {
+            if (x == 0) return;
+            x -= 1;
+        }
+        if (row.cells[x].flags.tail and x > 0) x -= 1;
+        const c = &row.cells[x];
+        if (c.cp == 0) return;
+        var e = t.extras.get(c.extra);
+        for (&e.combining) |*slot| if (slot.* == 0) {
+            slot.* = cp;
+            const id = t.extras.intern(t.gpa, e);
+            if (id != 0) c.extra = id;
+            row.dirty = true;
+            return;
+        };
+    }
+
+    fn translate(set: Charset, cp: u21) u21 {
+        const table = [_]u21{
+            0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0x00b0, 0x00b1,
+            0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba,
+            0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c,
+            0x2502, 0x2264, 0x2265, 0x03c0, 0x2260, 0x00a3, 0x00b7,
+        };
+        return switch (set) {
+            .ascii => cp,
+            .uk => if (cp == '#') 0xa3 else cp,
+            .graphics => if (cp >= 0x60 and cp <= 0x7e) table[cp - 0x60] else cp,
+        };
+    }
+
+    // Movement and editing
+
+    fn lineFeed(t: *Terminal) void {
+        if (t.cur.pos.y == t.bot) {
+            t.screen().scrollUp(t.top, t.bot, 1, t.blank());
+        } else if (t.cur.pos.y + 1 < t.main.lines) t.cur.pos.y += 1;
+    }
+
+    fn reverseIndex(t: *Terminal) void {
+        t.cur.pending = false;
+        if (t.cur.pos.y == t.top) {
+            t.screen().scrollDown(t.top, t.bot, 1, t.blank());
+        } else t.cur.pos.y -|= 1;
+    }
+
+    fn setCol(t: *Terminal, x: usize) void {
+        t.cur.pos.x = @min(x, t.main.cols - 1);
+        t.cur.pending = false;
+    }
+
+    /// Absolute row, honouring origin mode.
+    fn setRow(t: *Terminal, y: usize) void {
+        t.cur.pos.y = if (t.modes.origin) @min(t.top + y, t.bot) else @min(y, t.main.lines - 1);
+        t.cur.pending = false;
+    }
+
+    fn moveUp(t: *Terminal, n: usize) void {
+        const limit = if (t.cur.pos.y >= t.top) t.top else 0;
+        t.cur.pos.y = @max(t.cur.pos.y -| n, limit);
+        t.cur.pending = false;
+    }
+
+    fn moveDown(t: *Terminal, n: usize) void {
+        const limit = if (t.cur.pos.y <= t.bot) t.bot else t.main.lines - 1;
+        t.cur.pos.y = @min(t.cur.pos.y + n, limit);
+        t.cur.pending = false;
+    }
+
+    fn tab(t: *Terminal, n: usize) void {
+        for (0..@min(n, t.tabs.len)) |_| {
+            var x = t.cur.pos.x + 1;
+            while (x < t.tabs.len and !t.tabs[x]) x += 1;
+            t.setCol(x);
+        }
+    }
+
+    fn backTab(t: *Terminal, n: usize) void {
+        for (0..@min(n, t.tabs.len)) |_| {
+            var x = t.cur.pos.x -| 1;
+            while (x > 0 and !t.tabs[x]) x -= 1;
+            t.setCol(x);
+        }
+    }
+
+    fn eraseCells(t: *Terminal, y: usize, from: usize, to: usize) void {
+        const row = t.screen().row(y);
+        const end = @min(to, row.cells.len);
+        if (from >= end) return;
+        splitWide(row, from);
+        splitWide(row, end);
+        const b = t.blank();
+        if (b.isDefault()) {
+            if (from < row.used) @memset(row.cells[from..@min(end, row.used)], b);
+            if (end >= row.used) row.used = @min(row.used, from);
+        } else {
+            @memset(row.cells[from..end], b);
+            row.touch(end);
+        }
+        if (end == row.cells.len) row.wrapped = false;
+        row.dirty = true;
+    }
+
+    fn insertBlanks(t: *Terminal, count: usize) void {
+        const row = t.screen().row(t.cur.pos.y);
+        const x = t.cur.pos.x;
+        const n = @min(count, row.cells.len - x);
+        splitWide(row, x);
+        splitWide(row, row.cells.len - n);
+        const keep = row.cells.len - x - n;
+        std.mem.copyBackwards(Cell, row.cells[x + n ..], row.cells[x..][0..keep]);
+        @memset(row.cells[x..][0..n], t.blank());
+        row.used = row.cells.len;
+        row.wrapped = false;
+        row.dirty = true;
+        t.cur.pending = false;
+    }
+
+    fn deleteCells(t: *Terminal, count: usize) void {
+        const row = t.screen().row(t.cur.pos.y);
+        const x = t.cur.pos.x;
+        const n = @min(count, row.cells.len - x);
+        splitWide(row, x);
+        splitWide(row, x + n);
+        const keep = row.cells.len - x - n;
+        std.mem.copyForwards(Cell, row.cells[x..][0..keep], row.cells[x + n ..]);
+        @memset(row.cells[x + keep ..], t.blank());
+        row.used = row.cells.len;
+        row.wrapped = false;
+        row.dirty = true;
+        t.cur.pending = false;
+    }
+
+    fn eraseDisplay(t: *Terminal, mode: u16) void {
+        const g = t.screen();
+        const p = t.cur.pos;
+        switch (mode) {
+            0 => {
+                t.eraseCells(p.y, p.x, g.cols);
+                for (p.y + 1..g.lines) |y| g.clearRow(y, t.blank());
+            },
+            1 => {
+                for (0..p.y) |y| g.clearRow(y, t.blank());
+                t.eraseCells(p.y, 0, p.x + 1);
+            },
+            2 => {
+                // Like Alacritty, keep the cleared screen reachable in history.
+                if (!t.alt_active) {
+                    var n = g.lines;
+                    while (n > 0 and grid.Grid.contentLen(g.row(n - 1)) == 0) n -= 1;
+                    if (n > 0) g.scrollUp(0, g.lines - 1, n, t.blank());
+                }
+                for (0..g.lines) |y| g.clearRow(y, t.blank());
+            },
+            3 => g.clearHistory(),
+            else => {},
+        }
+        t.cur.pending = false;
+    }
+
+    // State
+
+    fn saveCursor(t: *Terminal) void {
+        t.cur.origin = t.modes.origin;
+        t.saved[@intFromBool(t.alt_active)] = t.cur;
+    }
+
+    fn restoreCursor(t: *Terminal) void {
+        t.cur = t.saved[@intFromBool(t.alt_active)];
+        t.modes.origin = t.cur.origin;
+    }
+
+    fn setAlt(t: *Terminal, on: bool, clear: bool) void {
+        if (t.alt_active == on) return;
+        t.alt_active = on;
+        const g = t.screen();
+        if (on and clear) for (0..g.lines) |y| g.clearRow(y, .{});
+        for (0..g.lines) |y| g.row(y).dirty = true;
+        t.cur.pending = false;
+    }
+
+    pub fn reset(t: *Terminal) void {
+        for (0..t.alt.lines) |y| t.alt.clearRow(y, .{});
+        for (0..t.main.lines) |y| t.main.clearRow(y, .{});
+        t.main.clearHistory();
+        t.alt_active = false;
+        t.cur = .{};
+        t.saved = @splat(.{});
+        t.top = 0;
+        t.bot = t.main.lines - 1;
+        t.modes = .{};
+        for (t.tabs, 0..) |*x, i| x.* = i % 8 == 0;
+        t.colors = t.base_colors;
+        t.cursor_style = null;
+        t.keyboard = @splat(.{});
+        t.events.colors = true;
+    }
+
+    fn updateExtra(t: *Terminal) void {
+        t.cur.pen.extra = t.extras.intern(t.gpa, t.cur.extra);
+    }
+
+    fn send(t: *Terminal, comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        t.reply.appendSlice(t.gpa, s) catch {};
+    }
+
+    fn setText(t: *Terminal, dst: *std.ArrayList(u8), s: []const u8) void {
+        dst.clearRetainingCapacity();
+        dst.appendSlice(t.gpa, s) catch {};
+    }
+
+    // Parser callbacks
+
+    pub fn execute(t: *Terminal, b: u8) void {
+        switch (b) {
+            0x07 => t.events.bell = true,
+            0x08 => t.setCol(t.cur.pos.x -| 1),
+            0x09 => t.tab(1),
+            0x0a...0x0c => {
+                t.cur.pending = false;
+                if (t.modes.newline) t.cur.pos.x = 0;
+                t.lineFeed();
+            },
+            0x0d => t.setCol(0),
+            0x0e => t.cur.gl = 1,
+            0x0f => t.cur.gl = 0,
+            else => {},
+        }
+    }
+
+    pub fn esc(t: *Terminal, inter: u8, final: u8) void {
+        switch (inter) {
+            0 => switch (final) {
+                '7' => t.saveCursor(),
+                '8' => t.restoreCursor(),
+                'D' => {
+                    t.cur.pending = false;
+                    t.lineFeed();
+                },
+                'E' => {
+                    t.setCol(0);
+                    t.lineFeed();
+                },
+                'H' => t.tabs[t.cur.pos.x] = true,
+                'M' => t.reverseIndex(),
+                'Z' => t.deviceAttributes(),
+                'c' => t.reset(),
+                '=' => t.modes.app_keypad = true,
+                '>' => t.modes.app_keypad = false,
+                'n' => t.cur.gl = 2,
+                'o' => t.cur.gl = 3,
+                else => {},
+            },
+            '(', ')', '*', '+' => t.cur.charsets[inter - '('] = switch (final) {
+                '0' => .graphics,
+                'A' => .uk,
+                else => .ascii,
+            },
+            '#' => if (final == '8') {
+                const g = t.screen();
+                for (0..g.lines) |y| g.clearRow(y, .{ .cp = 'E' });
+                t.cur.pos = .{};
+                t.cur.pending = false;
+            },
+            else => {},
+        }
+    }
+
+    fn deviceAttributes(t: *Terminal) void {
+        t.send("\x1b[?62;22c", .{});
+    }
+
+    pub fn csi(t: *Terminal, c: Csi) void {
+        const n: usize = c.get(0, 1);
+        if (c.inter != 0) return t.csiInter(c);
+        switch (c.prefix) {
+            0 => {},
+            '?' => switch (c.final) {
+                'h', 'l' => {
+                    for (c.params) |p| t.setMode(p, c.final == 'h');
+                    return;
+                },
+                'J' => return t.eraseDisplay(c.get(0, 0)),
+                'K' => {},
+                'u' => return t.send("\x1b[?{d}u", .{t.keyboardFlags()}),
+                'n' => {
+                    if (c.get(0, 0) == 6) t.send("\x1b[?{d};{d}R", .{ t.cur.pos.y + 1, t.cur.pos.x + 1 });
+                    return;
+                },
+                else => return,
+            },
+            else => return t.csiPrivate(c),
+        }
+        switch (c.final) {
+            '@' => t.insertBlanks(n),
+            'A' => t.moveUp(n),
+            'B', 'e' => t.moveDown(n),
+            'C', 'a' => t.setCol(t.cur.pos.x + n),
+            'D' => t.setCol(t.cur.pos.x -| n),
+            'E' => {
+                t.moveDown(n);
+                t.setCol(0);
+            },
+            'F' => {
+                t.moveUp(n);
+                t.setCol(0);
+            },
+            'G', '`' => t.setCol(n - 1),
+            'H', 'f' => {
+                t.setRow(n - 1);
+                t.setCol(c.get(1, 1) - 1);
+            },
+            'I' => t.tab(n),
+            'J' => t.eraseDisplay(c.get(0, 0)),
+            'K' => {
+                const p = t.cur.pos;
+                switch (c.get(0, 0)) {
+                    0 => t.eraseCells(p.y, p.x, t.main.cols),
+                    1 => t.eraseCells(p.y, 0, p.x + 1),
+                    2 => t.eraseCells(p.y, 0, t.main.cols),
+                    else => {},
+                }
+                t.cur.pending = false;
+            },
+            'L', 'M' => if (t.cur.pos.y >= t.top and t.cur.pos.y <= t.bot) {
+                const g = t.screen();
+                if (c.final == 'L') {
+                    g.scrollDown(t.cur.pos.y, t.bot, n, t.blank());
+                } else g.deleteLines(t.cur.pos.y, t.bot, n, t.blank());
+                t.setCol(0);
+            },
+            'P' => t.deleteCells(n),
+            'S' => t.screen().scrollUp(t.top, t.bot, n, t.blank()),
+            'T' => t.screen().scrollDown(t.top, t.bot, n, t.blank()),
+            'X' => {
+                t.eraseCells(t.cur.pos.y, t.cur.pos.x, t.cur.pos.x + n);
+                t.cur.pending = false;
+            },
+            'Z' => t.backTab(n),
+            'b' => if (t.last_cp != 0) {
+                // Bounded so that a hostile count cannot stall the terminal.
+                for (0..@min(n, t.main.cols * t.main.lines)) |_| t.print(t.last_cp);
+            },
+            'c' => t.deviceAttributes(),
+            'd' => t.setRow(n - 1),
+            'g' => switch (c.get(0, 0)) {
+                0 => t.tabs[t.cur.pos.x] = false,
+                3 => @memset(t.tabs, false),
+                else => {},
+            },
+            'h', 'l' => for (c.params) |p| switch (p) {
+                4 => t.modes.insert = c.final == 'h',
+                20 => t.modes.newline = c.final == 'h',
+                else => {},
+            },
+            'm' => t.sgr(c),
+            'n' => switch (c.get(0, 0)) {
+                5 => t.send("\x1b[0n", .{}),
+                6 => {
+                    const y = if (t.modes.origin) t.cur.pos.y -| t.top else t.cur.pos.y;
+                    t.send("\x1b[{d};{d}R", .{ y + 1, t.cur.pos.x + 1 });
+                },
+                else => {},
+            },
+            'r' => {
+                const bot = @min(c.get(1, std.math.maxInt(u16)), t.main.lines);
+                if (n < bot) {
+                    t.top = n - 1;
+                    t.bot = bot - 1;
+                    t.setRow(0);
+                    t.setCol(0);
+                }
+            },
+            's' => t.saveCursor(),
+            'u' => t.restoreCursor(),
+            't' => switch (c.get(0, 0)) {
+                18 => t.send("\x1b[8;{d};{d}t", .{ t.main.lines, t.main.cols }),
+                22 => if (t.title_stack.items.len < 64) {
+                    const s = t.gpa.dupe(u8, t.title.items) catch return;
+                    t.title_stack.append(t.gpa, s) catch t.gpa.free(s);
+                },
+                23 => if (t.title_stack.pop()) |s| {
+                    defer t.gpa.free(s);
+                    t.setText(&t.title, s);
+                    t.events.title = true;
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn csiInter(t: *Terminal, c: Csi) void {
+        if (c.inter == ' ' and c.final == 'q') {
+            const s = c.get(0, 0);
+            t.cursor_style = switch (s) {
+                1...6 => .{ .shape = @enumFromInt((s - 1) / 2), .blink = s % 2 == 1 },
+                else => null,
+            };
+        } else if (c.inter == '!' and c.final == 'p') {
+            t.modes = .{};
+            t.cur.pen = .{};
+            t.cur.extra = .{};
+            t.cur.charsets = @splat(.ascii);
+            t.cur.gl = 0;
+            t.top = 0;
+            t.bot = t.main.lines - 1;
+        } else if (c.inter == '$' and c.final == 'p') {
+            const p = c.get(0, 0);
+            const on: ?bool = if (c.prefix == '?') t.getMode(p) else switch (p) {
+                4 => t.modes.insert,
+                20 => t.modes.newline,
+                else => null,
+            };
+            const state: u8 = if (on) |v| (if (v) 1 else 2) else 0;
+            if (c.prefix == '?') {
+                t.send("\x1b[?{d};{d}$y", .{ p, state });
+            } else t.send("\x1b[{d};{d}$y", .{ p, state });
+        }
+    }
+
+    fn csiPrivate(t: *Terminal, c: Csi) void {
+        const k = &t.keyboard[@intFromBool(t.alt_active)];
+        const flags: u8 = @truncate(c.get(0, 0) & 0x1f);
+        switch (c.final) {
+            'c' => if (c.prefix == '>') t.send("\x1b[>0;100;1c", .{}),
+            'q' => if (c.prefix == '>') t.send("\x1bP>|zterm " ++ version ++ "\x1b\\", .{}),
+            'u' => switch (c.prefix) {
+                '>' => k.push(flags),
+                '<' => k.pop(c.get(0, 1)),
+                '=' => switch (c.get(1, 1)) {
+                    1 => k.stack[k.top] = flags,
+                    2 => k.stack[k.top] |= flags,
+                    3 => k.stack[k.top] &= ~flags,
+                    else => {},
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn setMode(t: *Terminal, p: u16, on: bool) void {
+        const m = &t.modes;
+        switch (p) {
+            1 => m.app_cursor = on,
+            6 => {
+                m.origin = on;
+                t.setRow(0);
+                t.setCol(0);
+            },
+            7 => m.autowrap = on,
+            12 => {
+                var s = t.cursor_style orelse CursorStyle{};
+                s.blink = on;
+                t.cursor_style = s;
+            },
+            25 => m.cursor_visible = on,
+            47 => t.setAlt(on, false),
+            1000 => m.mouse = if (on) .click else .off,
+            1002 => m.mouse = if (on) .drag else .off,
+            1003 => m.mouse = if (on) .motion else .off,
+            1004 => m.focus = on,
+            1005 => m.mouse_utf8 = on,
+            1006 => m.mouse_sgr = on,
+            1007 => m.alt_scroll = on,
+            1047 => t.setAlt(on, true),
+            1048 => if (on) t.saveCursor() else t.restoreCursor(),
+            1049 => if (on != t.alt_active) {
+                if (on) t.saveCursor();
+                t.setAlt(on, true);
+                if (!on) t.restoreCursor();
+            },
+            2004 => m.bracketed_paste = on,
+            2026 => m.sync = on,
+            else => {},
+        }
+    }
+
+    fn getMode(t: *const Terminal, p: u16) ?bool {
+        const m = &t.modes;
+        return switch (p) {
+            1 => m.app_cursor,
+            6 => m.origin,
+            7 => m.autowrap,
+            12 => (t.cursor_style orelse CursorStyle{}).blink,
+            25 => m.cursor_visible,
+            47, 1047, 1049 => t.alt_active,
+            1000 => m.mouse == .click,
+            1002 => m.mouse == .drag,
+            1003 => m.mouse == .motion,
+            1004 => m.focus,
+            1005 => m.mouse_utf8,
+            1006 => m.mouse_sgr,
+            1007 => m.alt_scroll,
+            2004 => m.bracketed_paste,
+            2026 => m.sync,
+            else => null,
+        };
+    }
+
+    fn sgr(t: *Terminal, c: Csi) void {
+        const pen = &t.cur.pen;
+        const f = &pen.flags;
+        if (c.params.len == 0) return t.resetPen();
+        var i: usize = 0;
+        while (i < c.params.len) : (i += 1) {
+            const p = c.params[i];
+            switch (p) {
+                0 => t.resetPen(),
+                1 => f.bold = true,
+                2 => f.dim = true,
+                3 => f.italic = true,
+                4 => {
+                    f.underline = .single;
+                    if (c.isSub(i + 1)) {
+                        i += 1;
+                        f.underline = if (c.params[i] <= 5) @enumFromInt(c.params[i]) else .single;
+                    }
+                },
+                5, 6 => f.blink = true,
+                7 => f.inverse = true,
+                8 => f.hidden = true,
+                9 => f.strike = true,
+                21 => f.underline = .double,
+                22 => {
+                    f.bold = false;
+                    f.dim = false;
+                },
+                23 => f.italic = false,
+                24 => f.underline = .none,
+                25 => f.blink = false,
+                27 => f.inverse = false,
+                28 => f.hidden = false,
+                29 => f.strike = false,
+                30...37 => pen.fg = .indexed(@intCast(p - 30)),
+                38 => if (extendedColor(c, &i)) |v| {
+                    pen.fg = v;
+                },
+                39 => pen.fg = .{},
+                40...47 => pen.bg = .indexed(@intCast(p - 40)),
+                48 => if (extendedColor(c, &i)) |v| {
+                    pen.bg = v;
+                },
+                49 => pen.bg = .{},
+                53 => f.overline = true,
+                55 => f.overline = false,
+                58 => if (extendedColor(c, &i)) |v| {
+                    t.cur.extra.underline_color = v;
+                    t.updateExtra();
+                },
+                59 => {
+                    t.cur.extra.underline_color = .{};
+                    t.updateExtra();
+                },
+                90...97 => pen.fg = .indexed(@intCast(p - 90 + 8)),
+                100...107 => pen.bg = .indexed(@intCast(p - 100 + 8)),
+                else => {},
+            }
+            // Skip sub-parameters of attributes that do not take any.
+            while (c.isSub(i + 1)) i += 1;
+        }
+    }
+
+    fn resetPen(t: *Terminal) void {
+        t.cur.pen = .{};
+        t.cur.extra.underline_color = .{};
+        if (t.cur.extra.link != 0) t.updateExtra();
+    }
+
+    /// Parses `5;n`, `2;r;g;b` and their colon forms after 38, 48 or 58.
+    fn extendedColor(c: Csi, i: *usize) ?Color {
+        const colon = c.isSub(i.* + 1);
+        var end = i.* + 1;
+        if (colon) {
+            while (c.isSub(end)) end += 1;
+        } else end = c.params.len;
+        const a = c.params[i.* + 1 .. @max(end, i.* + 1)];
+        if (a.len == 0) return null;
+        switch (a[0]) {
+            5 => {
+                if (a.len < 2) {
+                    i.* += a.len;
+                    return null;
+                }
+                i.* += 2;
+                return if (a[1] < 256) .indexed(@intCast(a[1])) else null;
+            },
+            2 => {
+                // The colon form may carry a colour space id before r:g:b.
+                const s: usize = if (colon and a.len >= 5) 2 else 1;
+                if (a.len < s + 3) {
+                    i.* += a.len;
+                    return null;
+                }
+                i.* += s + 3;
+                const v = a[s..][0..3];
+                if (v[0] > 255 or v[1] > 255 or v[2] > 255) return null;
+                return .rgb(@intCast(v[0]), @intCast(v[1]), @intCast(v[2]));
+            },
+            else => return null,
+        }
+    }
+
+    pub fn osc(t: *Terminal, data: []const u8) void {
+        const sep = std.mem.findScalar(u8, data, ';') orelse data.len;
+        const code = std.fmt.parseInt(u16, data[0..sep], 10) catch return;
+        const arg = if (sep < data.len) data[sep + 1 ..] else "";
+        switch (code) {
+            0, 2 => {
+                t.setText(&t.title, arg);
+                t.events.title = true;
+            },
+            4 => {
+                var it = std.mem.splitScalar(u8, arg, ';');
+                while (it.next()) |idx| {
+                    const spec = it.next() orelse return;
+                    const i = std.fmt.parseInt(u8, idx, 10) catch continue;
+                    if (std.mem.eql(u8, spec, "?")) {
+                        const v = t.colors.table[i];
+                        t.send("\x1b]4;{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}\x1b\\", .{ i, v.r, v.r, v.g, v.g, v.b, v.b });
+                    } else if (palette.parse(spec)) |v| {
+                        t.colors.table[i] = v;
+                        t.events.colors = true;
+                    }
+                }
+            },
+            7 => {
+                t.setText(&t.cwd, arg);
+                t.events.cwd = true;
+            },
+            8 => {
+                const s = std.mem.findScalar(u8, arg, ';') orelse return;
+                t.cur.extra.link = t.internLink(arg[s + 1 ..]);
+                t.updateExtra();
+            },
+            10, 11, 12 => {
+                var it = std.mem.splitScalar(u8, arg, ';');
+                var which = code;
+                while (it.next()) |spec| : (which += 1) t.dynamicColor(which, spec);
+            },
+            52 => {
+                const s = std.mem.findScalar(u8, arg, ';') orelse return;
+                const body = arg[s + 1 ..];
+                if (std.mem.eql(u8, body, "?")) {
+                    t.events.clipboard_get = true;
+                    return;
+                }
+                const dec = std.base64.standard.Decoder;
+                const n = dec.calcSizeForSlice(body) catch return;
+                t.clipboard.resize(t.gpa, n) catch return;
+                dec.decode(t.clipboard.items, body) catch return;
+                t.events.clipboard_set = true;
+            },
+            104 => {
+                if (arg.len == 0) t.colors.table = t.base_colors.table;
+                var it = std.mem.splitScalar(u8, arg, ';');
+                while (it.next()) |idx| {
+                    const i = std.fmt.parseInt(u8, idx, 10) catch continue;
+                    t.colors.table[i] = t.base_colors.table[i];
+                }
+                t.events.colors = true;
+            },
+            110 => t.colors.fg = t.base_colors.fg,
+            111 => t.colors.bg = t.base_colors.bg,
+            112 => t.colors.cursor = t.base_colors.cursor,
+            133 => if (arg.len > 0) {
+                const row = t.screen().row(t.cur.pos.y);
+                row.mark = switch (arg[0]) {
+                    'A' => .prompt,
+                    'B' => if (row.mark == .prompt) .prompt else .command,
+                    'C' => .output,
+                    else => row.mark,
+                };
+            },
+            else => {},
+        }
+        if (code >= 110 and code <= 112) t.events.colors = true;
+    }
+
+    fn dynamicColor(t: *Terminal, which: u16, spec: []const u8) void {
+        if (std.mem.eql(u8, spec, "?")) {
+            const v = switch (which) {
+                10 => t.colors.fg,
+                11 => t.colors.bg,
+                12 => t.colors.cursor orelse t.colors.fg,
+                else => return,
+            };
+            t.send("\x1b]{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}\x1b\\", .{ which, v.r, v.r, v.g, v.g, v.b, v.b });
+            return;
+        }
+        const v = palette.parse(spec) orelse return;
+        switch (which) {
+            10 => t.colors.fg = v,
+            11 => t.colors.bg = v,
+            12 => t.colors.cursor = v,
+            else => return,
+        }
+        t.events.colors = true;
+    }
+
+    fn internLink(t: *Terminal, uri: []const u8) u32 {
+        if (uri.len == 0 or uri.len > 8192) return 0;
+        if (t.link_ids.get(uri)) |id| return id;
+        const own = t.gpa.dupe(u8, uri) catch return 0;
+        t.links.append(t.gpa, own) catch {
+            t.gpa.free(own);
+            return 0;
+        };
+        const id: u32 = @intCast(t.links.items.len);
+        // On failure the link still works, it is just not deduplicated.
+        t.link_ids.put(t.gpa, own, id) catch {};
+        return id;
+    }
+
+    pub fn dcs(t: *Terminal, data: []const u8) void {
+        // DECRQSS: report the setting named after "$q".
+        if (!std.mem.startsWith(u8, data, "$q")) return;
+        const q = data[2..];
+        if (std.mem.eql(u8, q, "r")) {
+            t.send("\x1bP1$r{d};{d}r\x1b\\", .{ t.top + 1, t.bot + 1 });
+        } else if (std.mem.eql(u8, q, " q")) {
+            const s = t.cursor_style orelse CursorStyle{};
+            const v = @as(u8, @intFromEnum(s.shape)) * 2 + @as(u8, if (s.blink) 1 else 2);
+            t.send("\x1bP1$r{d} q\x1b\\", .{v});
+        } else t.send("\x1bP0$r\x1b\\", .{});
+    }
+
+    pub fn apc(t: *Terminal, data: []const u8) void {
+        _ = t;
+        _ = data;
+    }
+};

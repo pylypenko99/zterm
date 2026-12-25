@@ -1,0 +1,57 @@
+//! 256-colour palette plus the dynamic foreground, background and cursor colours.
+const std = @import("std");
+
+pub const Rgb = struct { r: u8, g: u8, b: u8 };
+
+pub fn hex(v: u24) Rgb {
+    return .{ .r = @intCast(v >> 16), .g = @intCast(v >> 8 & 0xff), .b = @intCast(v & 0xff) };
+}
+
+pub const Palette = struct {
+    table: [256]Rgb = default_table,
+    fg: Rgb = hex(0xd8d8d8),
+    bg: Rgb = hex(0x181818),
+    /// null: the cursor inverts the cell below it.
+    cursor: ?Rgb = null,
+};
+
+const default_table: [256]Rgb = blk: {
+    var t: [256]Rgb = undefined;
+    const base = [16]u24{
+        0x181818, 0xac4242, 0x90a959, 0xf4bf75, 0x6a9fb5, 0xaa759f, 0x75b5aa, 0xd8d8d8,
+        0x6b6b6b, 0xc55555, 0xaac474, 0xfeca88, 0x82b8c8, 0xc28cb8, 0x93d3c3, 0xf8f8f8,
+    };
+    for (base, 0..) |c, i| t[i] = hex(c);
+    const level = [6]u8{ 0, 95, 135, 175, 215, 255 };
+    for (0..216) |i| t[16 + i] = .{ .r = level[i / 36], .g = level[i / 6 % 6], .b = level[i % 6] };
+    for (0..24) |i| {
+        const v: u8 = @intCast(8 + i * 10);
+        t[232 + i] = .{ .r = v, .g = v, .b = v };
+    }
+    break :blk t;
+};
+
+fn channel(s: []const u8) ?u8 {
+    if (s.len == 0 or s.len > 4) return null;
+    const v: u32 = std.fmt.parseInt(u16, s, 16) catch return null;
+    const max = (@as(u32, 1) << @intCast(s.len * 4)) - 1;
+    return @intCast((v * 255 + max / 2) / max);
+}
+
+/// Parses the X11 forms `rgb:r/g/b` (1-4 digits each) and `#rgb`, `#rrggbb`, ...
+pub fn parse(s: []const u8) ?Rgb {
+    if (std.mem.startsWith(u8, s, "rgb:")) {
+        var it = std.mem.splitScalar(u8, s[4..], '/');
+        const r = channel(it.next() orelse return null) orelse return null;
+        const g = channel(it.next() orelse return null) orelse return null;
+        const b = channel(it.next() orelse return null) orelse return null;
+        return if (it.next() == null) .{ .r = r, .g = g, .b = b } else null;
+    }
+    if (s.len < 4 or s[0] != '#' or (s.len - 1) % 3 != 0) return null;
+    const n = (s.len - 1) / 3;
+    return .{
+        .r = channel(s[1..][0..n]) orelse return null,
+        .g = channel(s[1 + n ..][0..n]) orelse return null,
+        .b = channel(s[1 + 2 * n ..][0..n]) orelse return null,
+    };
+}

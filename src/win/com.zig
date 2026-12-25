@@ -1,0 +1,25 @@
+//! Small COM helpers. IIDs are spelled out so that no GUID library is needed.
+const c = @import("c");
+
+pub const Error = error{Com};
+
+pub fn check(hr: c.HRESULT) Error!void {
+    if (hr < 0) {
+        @import("std").log.err("HRESULT 0x{x:0>8}", .{@as(u32, @bitCast(hr))});
+        return error.Com;
+    }
+}
+
+pub fn release(p: anytype) void {
+    if (p != null) _ = p.*.lpVtbl.*.Release.?(p);
+}
+
+fn guid(a: u32, b: u16, d: u16, e: [8]u8) c.GUID {
+    return .{ .Data1 = a, .Data2 = b, .Data3 = d, .Data4 = e };
+}
+
+pub const IID_ID3D11Texture2D = guid(0x6f15aaf2, 0xd208, 0x4e89, .{ 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c });
+pub const IID_IDXGIFactory2 = guid(0x50c83a1c, 0xe072, 0x4c48, .{ 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 });
+pub const IID_IDXGIDevice = guid(0x54ec77fa, 0x1377, 0x44e6, .{ 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c });
+pub const IID_IDXGISwapChain2 = guid(0xa8be2ac4, 0x199f, 0x4946, .{ 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7 });
+pub const IID_IDWriteFactory2 = guid(0x0439fc60, 0xca44, 0x4994, .{ 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec });
