@@ -25,6 +25,63 @@ pub fn commandLine(gpa: std.mem.Allocator, argv: []const []const u8) ![:0]u16 {
     return std.unicode.utf8ToUtf16LeAllocZ(gpa, out.items);
 }
 
+fn asciiLessInsensitive(_: void, a: [2][]const u8, b: [2][]const u8) bool {
+    const n = @min(a[0].len, b[0].len);
+    for (0..n) |i| {
+        const ca = std.ascii.toLower(a[0][i]);
+        const cb = std.ascii.toLower(b[0][i]);
+        if (ca != cb) return ca < cb;
+    }
+    return a[0].len < b[0].len;
+}
+
+fn eqInsensitive(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn buildEnvBlock(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, extra: []const [2][]const u8) ![]u16 {
+    var entries: std.ArrayList([2][]const u8) = .empty;
+    defer entries.deinit(gpa);
+
+    for (env.keys(), env.values()) |k, v| {
+        var overridden = false;
+        for (extra) |ex| {
+            if (eqInsensitive(k, ex[0])) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) try entries.append(gpa, .{ k, v });
+    }
+    for (extra) |ex| {
+        var replaced = false;
+        for (entries.items) |*item| {
+            if (eqInsensitive(item[0], ex[0])) {
+                item.* = ex;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) try entries.append(gpa, ex);
+    }
+    std.mem.sort([2][]const u8, entries.items, {}, asciiLessInsensitive);
+
+    var out: std.ArrayList(u16) = .empty;
+    errdefer out.deinit(gpa);
+    for (entries.items) |kv| {
+        const k16 = try std.unicode.utf8ToUtf16LeAlloc(gpa, kv[0]);
+        defer gpa.free(k16);
+        const v16 = try std.unicode.utf8ToUtf16LeAlloc(gpa, kv[1]);
+        defer gpa.free(v16);
+        try out.appendSlice(gpa, k16);
+        try out.append(gpa, '=');
+        try out.appendSlice(gpa, v16);
+        try out.append(gpa, 0);
+    }
+    try out.append(gpa, 0);
+    return out.toOwnedSlice(gpa);
+}
+
 pub const Pty = struct {
     gpa: std.mem.Allocator,
     console: c.HPCON = null,
@@ -32,25 +89,49 @@ pub const Pty = struct {
     input: c.HANDLE = null,
     output: c.HANDLE = null,
     process: c.HANDLE = null,
+    writer_thread: c.HANDLE = null,
+    stopping: std.atomic.Value(bool) = .init(false),
     lock: c.SRWLOCK = std.mem.zeroes(c.SRWLOCK),
     ready: c.CONDITION_VARIABLE = std.mem.zeroes(c.CONDITION_VARIABLE),
     queue: std.ArrayList(u8) = .empty,
 
-    /// The child inherits the environment of this process, so `env` is not needed here.
-    pub fn spawn(gpa: std.mem.Allocator, _: *const std.process.Environ.Map, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
+    /// The child inherits the environment of this process.
+    pub fn spawn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
+        return spawnWithEnv(gpa, env, &.{}, argv, cwd, cols, lines);
+    }
+
+    pub fn spawnWithEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, extra_env: []const [2][]const u8, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
         const command = try commandLine(gpa, argv);
         defer gpa.free(command);
         const dir: ?[:0]u16 = if (cwd) |d| try std.unicode.utf8ToUtf16LeAllocZ(gpa, d) else null;
         defer if (dir) |d| gpa.free(d);
+        const env_block: ?[]u16 = if (extra_env.len > 0) try buildEnvBlock(gpa, env, extra_env) else null;
+        defer if (env_block) |eb| gpa.free(eb);
+
         var p: Pty = .{ .gpa = gpa };
         var child_in: c.HANDLE = null;
         var child_out: c.HANDLE = null;
         if (c.CreatePipe(&child_in, &p.input, null, 0) == 0) return error.Pipe;
-        if (c.CreatePipe(&p.output, &child_out, null, 1 << 20) == 0) return error.Pipe;
+        errdefer if (p.input != null) {
+            _ = c.CloseHandle(p.input);
+            p.input = null;
+        };
+        if (c.CreatePipe(&p.output, &child_out, null, 1 << 20) == 0) {
+            _ = c.CloseHandle(child_in);
+            return error.Pipe;
+        }
+        errdefer if (p.output != null) {
+            _ = c.CloseHandle(p.output);
+            p.output = null;
+        };
         const hr = c.CreatePseudoConsole(coord(cols, lines), child_in, child_out, 0, &p.console);
         _ = c.CloseHandle(child_in);
         _ = c.CloseHandle(child_out);
         if (hr < 0) return error.PseudoConsole;
+        errdefer if (p.console != null) {
+            c.ClosePseudoConsole(p.console);
+            p.console = null;
+        };
 
         var size: c.SIZE_T = 0;
         _ = c.InitializeProcThreadAttributeList(null, 1, 0, &size);
@@ -68,7 +149,8 @@ pub const Pty = struct {
 
         var pi = std.mem.zeroes(c.PROCESS_INFORMATION);
         const flags = c.EXTENDED_STARTUPINFO_PRESENT | c.CREATE_UNICODE_ENVIRONMENT;
-        if (c.CreateProcessW(null, command.ptr, null, null, 0, flags, null, if (dir) |d| d.ptr else null, &si.StartupInfo, &pi) == 0) return error.CreateProcess;
+        const env_ptr: ?*anyopaque = if (env_block) |eb| @ptrCast(eb.ptr) else null;
+        if (c.CreateProcessW(null, command.ptr, null, null, 0, flags, env_ptr, if (dir) |d| d.ptr else null, &si.StartupInfo, &pi) == 0) return error.CreateProcess;
         _ = c.CloseHandle(pi.hThread);
         p.process = pi.hProcess;
         return p;
@@ -78,7 +160,34 @@ pub const Pty = struct {
     pub fn start(p: *Pty) !void {
         const h = c.CreateThread(null, 0, writer, p, 0, null);
         if (h == null) return error.Thread;
-        _ = c.CloseHandle(h);
+        p.writer_thread = h;
+    }
+
+    pub fn close(p: *Pty) void {
+        p.stopping.store(true, .release);
+        c.WakeConditionVariable(&p.ready);
+        if (p.console != null) {
+            c.ClosePseudoConsole(p.console);
+            p.console = null;
+        }
+        if (p.input != null) {
+            _ = c.CloseHandle(p.input);
+            p.input = null;
+        }
+        if (p.output != null) {
+            _ = c.CloseHandle(p.output);
+            p.output = null;
+        }
+        if (p.writer_thread != null) {
+            _ = c.WaitForSingleObject(p.writer_thread, 1000);
+            _ = c.CloseHandle(p.writer_thread);
+            p.writer_thread = null;
+        }
+        if (p.process != null) {
+            _ = c.CloseHandle(p.process);
+            p.process = null;
+        }
+        p.queue.deinit(p.gpa);
     }
 
     fn coord(cols: usize, lines: usize) c.COORD {
@@ -86,18 +195,18 @@ pub const Pty = struct {
     }
 
     pub fn resize(p: *Pty, cols: usize, lines: usize) void {
-        _ = c.ResizePseudoConsole(p.console, coord(cols, lines));
+        if (p.console != null) _ = c.ResizePseudoConsole(p.console, coord(cols, lines));
     }
 
     pub fn read(p: *Pty, buf: []u8) ?[]u8 {
         var n: c.DWORD = 0;
-        if (c.ReadFile(p.output, buf.ptr, @intCast(buf.len), &n, null) == 0 or n == 0) return null;
+        if (p.output == null or c.ReadFile(p.output, buf.ptr, @intCast(buf.len), &n, null) == 0 or n == 0) return null;
         return buf[0..n];
     }
 
     /// Queues bytes for the child. Never blocks on the pipe, so a big paste cannot freeze the UI.
     pub fn write(p: *Pty, bytes: []const u8) void {
-        if (bytes.len == 0) return;
+        if (bytes.len == 0 or p.stopping.load(.acquire)) return;
         c.AcquireSRWLockExclusive(&p.lock);
         p.queue.appendSlice(p.gpa, bytes) catch {};
         c.ReleaseSRWLockExclusive(&p.lock);
@@ -107,13 +216,21 @@ pub const Pty = struct {
     fn writer(arg: ?*anyopaque) callconv(.c) c.DWORD {
         const p: *Pty = @ptrCast(@alignCast(arg.?));
         var batch: std.ArrayList(u8) = .empty;
+        defer batch.deinit(p.gpa);
         while (true) {
             c.AcquireSRWLockExclusive(&p.lock);
-            while (p.queue.items.len == 0) _ = c.SleepConditionVariableSRW(&p.ready, &p.lock, c.INFINITE, 0);
+            while (p.queue.items.len == 0 and !p.stopping.load(.acquire)) {
+                _ = c.SleepConditionVariableSRW(&p.ready, &p.lock, c.INFINITE, 0);
+            }
+            if (p.queue.items.len == 0 and p.stopping.load(.acquire)) {
+                c.ReleaseSRWLockExclusive(&p.lock);
+                return 0;
+            }
             std.mem.swap(std.ArrayList(u8), &batch, &p.queue);
             c.ReleaseSRWLockExclusive(&p.lock);
             var rest: []const u8 = batch.items;
             while (rest.len > 0) {
+                if (p.input == null) return 0;
                 var n: c.DWORD = 0;
                 if (c.WriteFile(p.input, rest.ptr, @intCast(@min(rest.len, 1 << 16)), &n, null) == 0) return 0;
                 rest = rest[n..];
