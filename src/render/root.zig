@@ -14,6 +14,8 @@ const CursorStyle = core.terminal.CursorStyle;
 const Selection = core.selection.Selection;
 const Point = core.selection.Point;
 const Search = core.search.Search;
+const UrlSpan = core.url.Span;
+const UrlHint = core.url.Hint;
 const Rgb = palette.Rgb;
 
 pub const atlas_size = 2048;
@@ -26,8 +28,38 @@ pub const Bitmap = struct {
     y: i32,
     w: u32,
     h: u32,
-    /// RGB subpixel coverage, 3 bytes per pixel. Valid until the next call.
+    /// When false: RGB subpixel coverage (3 bytes/px). When true: straight RGBA (4 bytes/px).
+    color: bool = false,
+    /// Valid until the next call.
     data: []const u8,
+};
+
+pub const ShapedGlyph = struct {
+    gid: u32,
+    face_hash: u32,
+    col_start: usize,
+    span: u32,
+    x_off: i16,
+    y_off: i16,
+};
+
+pub const OverlayItem = struct {
+    label: []const u8,
+    shortcut: []const u8 = "",
+    selected: bool = false,
+};
+
+pub const Overlay = struct {
+    title: []const u8,
+    prompt: ?[]const u8 = null,
+    items: []const OverlayItem = &.{},
+    footer: ?[]const u8 = null,
+};
+
+pub const TabInfo = struct {
+    title: []const u8,
+    active: bool = false,
+    zoomed: bool = false,
 };
 
 /// GPU instance layout, shared with the shaders.
@@ -42,9 +74,9 @@ pub const Quad = extern struct {
     period: u16 = 1,
     color: [4]u8,
 };
-pub const Kind = enum(u16) { solid, glyph, curly, dashed };
+pub const Kind = enum(u16) { solid, glyph, curly, dashed, color_glyph };
 
-const Glyph = struct { x: i16 = 0, y: i16 = 0, w: u16 = 0, h: u16 = 0, u: u16 = 0, v: u16 = 0 };
+const Glyph = struct { x: i16 = 0, y: i16 = 0, w: u16 = 0, h: u16 = 0, u: u16 = 0, v: u16 = 0, color: bool = false };
 
 const CursorKey = struct {
     show: bool = false,
@@ -63,6 +95,7 @@ const RowCache = struct {
     had_cursor: bool = false,
     had_vi_cursor: bool = false,
     had_selection: bool = false,
+    had_hover: bool = false,
     had_status: bool = false,
     back: std.ArrayList(Quad) = .empty,
     front: std.ArrayList(Quad) = .empty,
@@ -85,8 +118,53 @@ pub const Frame = struct {
     pad_y: i32,
     vi_cursor: ?Point = null,
     search: ?*const Search = null,
+    hovered_url: ?UrlSpan = null,
+    url_hints: []const UrlHint = &.{},
+    hints_gen: u64 = 0,
     status_bar: ?[]const u8 = null,
+    progress: core.terminal.Progress = .{},
+    preedit: ?[]const u8 = null,
+    overlay: ?*const Overlay = null,
+    overlay_gen: u64 = 0,
+    boxdraw_opts: boxdraw.Options = .{},
+    row_cache_enabled: bool = true,
 };
+
+fn isLigatureChar(cp: u32) bool {
+    if (cp >= 128) return false;
+    return switch (@as(u8, @intCast(cp))) {
+        '!', '#', '$', '%', '&', '*', '+', '-', '.', '/', ':', ';', '<', '=', '>', '?', '@', '\\', '^', '|', '~', '_' => true,
+        else => false,
+    };
+}
+
+fn isLigatureRun(cps: []const u21) bool {
+    var streak: usize = 0;
+    for (cps) |cp| {
+        if (isLigatureChar(cp)) {
+            streak += 1;
+            if (streak >= 2) return true;
+        } else streak = 0;
+    }
+    return false;
+}
+
+fn rowNeedsShaping(row: *const core.grid.Row, end: usize) bool {
+    var streak: usize = 0;
+    for (0..end) |x| {
+        const c = row.cellAt(x);
+        if (c.flags.tail or c.flags.filler) continue;
+        if (c.extra != 0) return true;
+        if (c.cp >= 0x0590 and c.cp <= 0x1fff) return true; // complex scripts
+        if (isLigatureChar(c.cp)) {
+            streak += 1;
+            if (streak >= 2) return true;
+        } else {
+            streak = 0;
+        }
+    }
+    return false;
+}
 
 fn hashBytes(s: ?[]const u8) u64 {
     const data = s orelse return 0;
@@ -101,6 +179,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         gpu: Gpu,
         ascii: [4][128]?Glyph = @splat(@splat(null)),
         glyphs: std.AutoHashMapUnmanaged(u32, Glyph) = .empty,
+        shaped_glyphs: std.AutoHashMapUnmanaged(u64, Glyph) = .empty,
+        shaped_buf: std.ArrayList(ShapedGlyph) = .empty,
+        run_cps: std.ArrayList(u21) = .empty,
         shelf_x: u32 = 0,
         shelf_y: u32 = 0,
         shelf_h: u32 = 0,
@@ -122,8 +203,15 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         last_vi_cursor: ?Point = null,
         last_search_gen: u64 = 0,
         last_has_search: bool = false,
+        last_hovered_url: ?UrlSpan = null,
+        last_hints_gen: u64 = 0,
         last_status_hash: u64 = 0,
         last_has_status: bool = false,
+        last_progress: core.terminal.Progress = .{},
+        last_preedit_hash: u64 = 0,
+        last_overlay_gen: u64 = 0,
+        last_has_overlay: bool = false,
+        last_boxdraw_opts: boxdraw.Options = .{},
         last_colors: palette.Palette = .{},
         /// Number of rows rebuilt during the most recent `build` call.
         rebuilt_rows: usize = 0,
@@ -132,6 +220,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             for (r.rows.items) |*c| c.deinit(r.gpa);
             r.rows.deinit(r.gpa);
             r.glyphs.deinit(r.gpa);
+            r.shaped_glyphs.deinit(r.gpa);
+            r.shaped_buf.deinit(r.gpa);
+            r.run_cps.deinit(r.gpa);
             r.rgba_buf.deinit(r.gpa);
             r.box_buf.deinit(r.gpa);
             r.back.deinit(r.gpa);
@@ -147,11 +238,66 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         pub fn clearAtlas(r: *Renderer) void {
             r.ascii = @splat(@splat(null));
             r.glyphs.clearRetainingCapacity();
+            r.shaped_glyphs.clearRetainingCapacity();
             r.shelf_x = 0;
             r.shelf_y = 0;
             r.shelf_h = 0;
             r.atlas_full = false;
             r.cache_valid = false;
+        }
+
+        fn packBitmap(r: *Renderer, b: Bitmap) Glyph {
+            if (b.w == 0 or b.h == 0 or b.w > atlas_size or b.h > atlas_size) return .{};
+            if (r.shelf_x + b.w > atlas_size) {
+                r.shelf_x = 0;
+                r.shelf_y += r.shelf_h + 1;
+                r.shelf_h = 0;
+            }
+            if (r.shelf_y + b.h > atlas_size) {
+                r.atlas_full = true;
+                return .{};
+            }
+            if (b.color) {
+                r.gpu.upload(r.shelf_x, r.shelf_y, b.w, b.h, b.data);
+            } else {
+                r.rgba_buf.resize(r.gpa, b.w * b.h * 4) catch return .{};
+                for (0..b.w * b.h) |i| {
+                    r.rgba_buf.items[i * 4 ..][0..3].* = b.data[i * 3 ..][0..3].*;
+                    r.rgba_buf.items[i * 4 + 3] = 255;
+                }
+                r.gpu.upload(r.shelf_x, r.shelf_y, b.w, b.h, r.rgba_buf.items);
+            }
+            const g: Glyph = .{
+                .x = @intCast(b.x),
+                .y = @intCast(b.y),
+                .w = @intCast(b.w),
+                .h = @intCast(b.h),
+                .u = @intCast(r.shelf_x),
+                .v = @intCast(r.shelf_y),
+                .color = b.color,
+            };
+            r.shelf_x += b.w + 1;
+            r.shelf_h = @max(r.shelf_h, b.h);
+            return g;
+        }
+
+        fn addGlyph(r: *Renderer, font: *Font, cp: u21, style: FontStyle, cells: u32) Glyph {
+            const b_opt: ?Bitmap = if (cells == 1 and boxdraw.isBoxWith(cp, r.last_boxdraw_opts))
+                boxdraw.rasterize(r.gpa, &r.box_buf, cp, font.cell_w, font.cell_h, font.baseline) catch return .{}
+            else
+                font.rasterize(cp, style, cells) catch return .{};
+            const b = b_opt orelse return .{};
+            return r.packBitmap(b);
+        }
+
+        fn shapedGlyph(r: *Renderer, font: *Font, gid: u32, face_hash: u32, style: FontStyle, cells: u32) Glyph {
+            const key: u64 = @as(u64, face_hash) << 32 | @as(u64, gid) | (@as(u64, @backingInt(style)) << 28) | (@as(u64, @min(cells, 7)) << 24);
+            if (r.shaped_glyphs.get(key)) |g| return g;
+            const b_opt = font.rasterizeGlyphId(gid, style, cells) catch return .{};
+            const b = b_opt orelse return .{};
+            const g = r.packBitmap(b);
+            if (!r.atlas_full) r.shaped_glyphs.put(r.gpa, key, g) catch {};
+            return g;
         }
 
         fn glyph(r: *Renderer, font: *Font, cp: u21, style: FontStyle, cells: u32) Glyph {
@@ -166,41 +312,6 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             if (r.glyphs.get(key)) |g| return g;
             const g = r.addGlyph(font, cp, style, cells);
             if (!r.atlas_full) r.glyphs.put(r.gpa, key, g) catch {};
-            return g;
-        }
-
-        fn addGlyph(r: *Renderer, font: *Font, cp: u21, style: FontStyle, cells: u32) Glyph {
-            const b_opt: ?Bitmap = if (cells == 1 and boxdraw.isBox(cp))
-                boxdraw.rasterize(r.gpa, &r.box_buf, cp, font.cell_w, font.cell_h, font.baseline) catch return .{}
-            else
-                font.rasterize(cp, style, cells) catch return .{};
-            const b = b_opt orelse return .{};
-            if (b.w > atlas_size or b.h > atlas_size) return .{};
-            if (r.shelf_x + b.w > atlas_size) {
-                r.shelf_x = 0;
-                r.shelf_y += r.shelf_h + 1;
-                r.shelf_h = 0;
-            }
-            if (r.shelf_y + b.h > atlas_size) {
-                r.atlas_full = true;
-                return .{};
-            }
-            r.rgba_buf.resize(r.gpa, b.w * b.h * 4) catch return .{};
-            for (0..b.w * b.h) |i| {
-                r.rgba_buf.items[i * 4 ..][0..3].* = b.data[i * 3 ..][0..3].*;
-                r.rgba_buf.items[i * 4 + 3] = 255;
-            }
-            r.gpu.upload(r.shelf_x, r.shelf_y, b.w, b.h, r.rgba_buf.items);
-            const g: Glyph = .{
-                .x = @intCast(b.x),
-                .y = @intCast(b.y),
-                .w = @intCast(b.w),
-                .h = @intCast(b.h),
-                .u = @intCast(r.shelf_x),
-                .v = @intCast(r.shelf_y),
-            };
-            r.shelf_x += b.w + 1;
-            r.shelf_h = @max(r.shelf_h, b.h);
             return g;
         }
 
@@ -255,9 +366,22 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             const has_status = f.status_bar != null;
             const status_hash = hashBytes(f.status_bar);
             const status_changed = has_status != r.last_has_status or status_hash != r.last_status_hash;
+            const hover_changed = !std.meta.eql(f.hovered_url, r.last_hovered_url);
+            const hints_changed = f.hints_gen != r.last_hints_gen;
             const vi_changed = !std.meta.eql(f.vi_cursor, r.last_vi_cursor);
+            const preedit_hash = hashBytes(f.preedit);
+            const preedit_changed = preedit_hash != r.last_preedit_hash;
+            const has_overlay = f.overlay != null;
+            const overlay_changed = has_overlay != r.last_has_overlay or f.overlay_gen != r.last_overlay_gen;
 
+            const boxdraw_changed = !std.meta.eql(f.boxdraw_opts, r.last_boxdraw_opts);
+            if (boxdraw_changed) {
+                r.last_boxdraw_opts = f.boxdraw_opts;
+                r.glyphs.clearRetainingCapacity();
+                r.cache_valid = false;
+            }
             const invalidate_all = !r.cache_valid or
+                !f.row_cache_enabled or
                 r.rows.items.len != g.lines or
                 r.last_cols != g.cols or
                 r.last_pad_x != f.pad_x or
@@ -265,6 +389,8 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 r.last_cell_h != font.cell_h or
                 r.last_alt != t.alt_active or
                 search_changed or
+                hints_changed or
+                preedit_changed or
                 !std.meta.eql(r.last_colors, t.colors);
 
             try r.resizeRows(g.lines);
@@ -303,6 +429,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const is_status_row = has_status and y + 1 == g.lines;
                 const row_has_sel = if (f.selection) |s| row_id >= s.start.row and row_id <= s.end.row else false;
                 const row_has_search = if (f.search) |s| s.rowHasMatch(row_id) else false;
+                const row_has_hover = if (f.hovered_url) |h| h.intersectsRow(row_id) else false;
                 const c = &r.rows.items[y];
 
                 const need_rebuild = invalidate_all or
@@ -315,13 +442,14 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     (!is_vi_row and c.had_vi_cursor) or
                     (is_status_row and (!c.had_status or status_changed)) or
                     (!is_status_row and c.had_status) or
+                    (hover_changed and (c.had_hover or row_has_hover)) or
                     (sel_changed and (c.had_selection or row_has_sel));
 
                 if (need_rebuild) {
                     if (is_status_row) {
                         try r.buildStatusRow(c, t, font, f.status_bar.?, f.pad_x, py, cw, ch, g.cols);
                     } else {
-                        try r.buildRow(c, t, font, f, row, row_id, y, py, cw, ch, is_cur_row, is_vi_row, row_has_sel, row_has_search, g.cols);
+                        try r.buildRow(c, t, font, f, row, row_id, y, py, cw, ch, is_cur_row, is_vi_row, row_has_sel, row_has_search, row_has_hover, g.cols);
                     }
                     c.cells_ptr = row.cells.ptr;
                     c.row_id = row_id;
@@ -329,6 +457,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     c.had_cursor = is_cur_row;
                     c.had_vi_cursor = is_vi_row;
                     c.had_status = is_status_row;
+                    c.had_hover = row_has_hover;
                     c.had_selection = row_has_sel;
                     if (!r.atlas_full) row.dirty = false;
                     r.rebuilt_rows += 1;
@@ -343,6 +472,22 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 try r.front.appendSlice(r.gpa, c.front.items);
             }
 
+            // Overlays appended on top of cached rows so they do not invalidate row caches.
+            if (f.progress.state != .hidden) {
+                try r.drawProgressBar(&r.front, f.progress, f.pad_x, f.pad_y, @as(i32, @intCast(g.cols)) * cw, t.colors);
+            }
+            if (f.preedit) |pe| if (pe.len > 0 and f.offset == 0) {
+                const px = f.pad_x + @as(i32, @intCast(t.cur.pos.x)) * cw;
+                const py = f.pad_y + @as(i32, @intCast(t.cur.pos.y)) * ch;
+                try r.drawPreedit(&r.front, font, pe, px, py, @as(i32, @intCast(g.cols)) * cw + f.pad_x, t.colors);
+            };
+            if (f.overlay) |ov| {
+                const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
+                const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
+                try r.drawOverlay(&r.front, font, ov, 0, 0, area_w, area_h, t.colors);
+            }
+            _ = overlay_changed;
+
             r.cache_valid = !r.atlas_full;
             r.last_cols = g.cols;
             r.last_pad_x = f.pad_x;
@@ -355,9 +500,211 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.last_vi_cursor = f.vi_cursor;
             r.last_search_gen = search_gen;
             r.last_has_search = has_search;
+            r.last_hovered_url = f.hovered_url;
+            r.last_hints_gen = f.hints_gen;
             r.last_status_hash = status_hash;
             r.last_has_status = has_status;
+            r.last_progress = f.progress;
+            r.last_preedit_hash = preedit_hash;
+            r.last_overlay_gen = f.overlay_gen;
+            r.last_has_overlay = has_overlay;
             r.last_colors = t.colors;
+        }
+
+        /// Begins a multi-pane / tab-bar frame that shares this renderer's glyph atlas.
+        pub fn beginMulti(r: *Renderer) void {
+            r.back.clearRetainingCapacity();
+            r.front.clearRetainingCapacity();
+            r.rebuilt_rows = 0;
+        }
+
+        /// Draws one pane inside `(rect_x, rect_y, rect_w, rect_h)` without invalidating the shared glyph atlas.
+        pub fn addPane(
+            r: *Renderer,
+            t: *Terminal,
+            font: *Font,
+            f: Frame,
+            rect_x: i32,
+            rect_y: i32,
+            rect_w: i32,
+            rect_h: i32,
+            draw_border: bool,
+        ) !void {
+            const g = t.screen();
+            const cw: i32 = @intCast(font.cell_w);
+            const ch: i32 = @intCast(font.cell_h);
+            const first = g.history() - @min(f.offset, g.history());
+            const first_id = g.evicted + first;
+            const show_cursor = t.modes.cursor_visible and f.offset == 0 and f.vi_cursor == null;
+            const has_status = f.status_bar != null;
+
+            // Fill pane background if distinct from clear bg.
+            try r.back.append(r.gpa, solid(rect_x, rect_y, rect_w, rect_h, t.colors.bg));
+
+            var tmp: RowCache = .{};
+            defer tmp.deinit(r.gpa);
+            for (0..g.lines) |y| {
+                const row = g.abs(first + y);
+                const row_id = first_id + y;
+                const py: i32 = f.pad_y + @as(i32, @intCast(y)) * ch;
+                const is_cur_row = show_cursor and y == t.cur.pos.y;
+                const is_vi_row = if (f.vi_cursor) |vp| vp.row == row_id else false;
+                const is_status_row = has_status and y + 1 == g.lines;
+                const row_has_sel = if (f.selection) |s| row_id >= s.start.row and row_id <= s.end.row else false;
+                const row_has_search = if (f.search) |s| s.rowHasMatch(row_id) else false;
+                const row_has_hover = if (f.hovered_url) |h| h.intersectsRow(row_id) else false;
+                if (is_status_row) {
+                    try r.buildStatusRow(&tmp, t, font, f.status_bar.?, f.pad_x, py, cw, ch, g.cols);
+                } else {
+                    try r.buildRow(&tmp, t, font, f, row, row_id, y, py, cw, ch, is_cur_row, is_vi_row, row_has_sel, row_has_search, row_has_hover, g.cols);
+                }
+                try r.back.appendSlice(r.gpa, tmp.back.items);
+                try r.front.appendSlice(r.gpa, tmp.front.items);
+                r.rebuilt_rows += 1;
+            }
+            if (f.progress.state != .hidden) {
+                try r.drawProgressBar(&r.front, f.progress, rect_x, rect_y, rect_w, t.colors);
+            }
+            if (f.preedit) |pe| if (pe.len > 0 and f.offset == 0) {
+                const px = f.pad_x + @as(i32, @intCast(t.cur.pos.x)) * cw;
+                const py = f.pad_y + @as(i32, @intCast(t.cur.pos.y)) * ch;
+                try r.drawPreedit(&r.front, font, pe, px, py, rect_x + rect_w, t.colors);
+            };
+            if (draw_border) {
+                const bcol = if (f.focused) palette.hex(0x6a9fb5) else palette.hex(0x3a3a3a);
+                try r.outline(&r.front, rect_x, rect_y, rect_w, rect_h, bcol);
+            }
+            if (f.overlay) |ov| {
+                try r.drawOverlay(&r.front, font, ov, rect_x, rect_y, rect_w, rect_h, t.colors);
+            }
+        }
+
+        /// Draws a compact tab bar at the top of the window when multiple tabs exist.
+        pub fn addTabBar(r: *Renderer, font: *Font, tabs: []const TabInfo, width: i32, bar_h: i32, colors: palette.Palette) !void {
+            if (tabs.len <= 1) return;
+            const cw: i32 = @intCast(font.cell_w);
+            const ch: i32 = @intCast(font.cell_h);
+            const bg_bar = palette.hex(0x202020);
+            const bg_act = colors.bg;
+            const accent = palette.hex(0x6a9fb5);
+            try r.front.append(r.gpa, solid(0, 0, width, bar_h, bg_bar));
+            const tw = @max(1, @divTrunc(width, @as(i32, @intCast(tabs.len))));
+            for (tabs, 0..) |tab, i| {
+                const tx: i32 = @as(i32, @intCast(i)) * tw;
+                const w = if (i + 1 == tabs.len) width - tx else tw;
+                if (tab.active) {
+                    try r.front.append(r.gpa, solid(tx, 0, w, bar_h, bg_act));
+                    try r.front.append(r.gpa, solid(tx, bar_h - 2, w, 2, accent));
+                }
+                if (i > 0) try r.front.append(r.gpa, solid(tx, 2, 1, bar_h - 4, palette.hex(0x3a3a3a)));
+                const ty = @divTrunc(bar_h - ch, 2);
+                const max_chars: usize = @intCast(@max(0, @divTrunc(w - cw, cw)));
+                var buf: [128]u8 = undefined;
+                const txt = std.fmt.bufPrint(&buf, "{d}: {s}{s}", .{
+                    i + 1,
+                    tab.title,
+                    if (tab.zoomed) " [Z]" else "",
+                }) catch tab.title;
+                try r.drawText(&r.front, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) colors.fg else palette.hex(0x9a9a9a));
+            }
+        }
+
+        fn drawText(r: *Renderer, list: *std.ArrayList(Quad), font: *Font, text: []const u8, x: i32, y: i32, max_cols: usize, fg: Rgb) !void {
+            const cw: i32 = @intCast(font.cell_w);
+            var col: usize = 0;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (col >= max_cols) break;
+                if (cp > ' ') {
+                    try r.putGlyph(list, font, cp, .regular, 1, x + @as(i32, @intCast(col)) * cw, y, fg);
+                }
+                col += 1;
+            }
+        }
+
+        fn drawProgressBar(r: *Renderer, list: *std.ArrayList(Quad), prog: core.terminal.Progress, x: i32, y: i32, w: i32, colors: palette.Palette) !void {
+            if (w <= 0) return;
+            const h: i32 = 3;
+            const col: Rgb = switch (prog.state) {
+                .hidden => return,
+                .normal => palette.hex(0x6a9fb5),
+                .@"error" => palette.hex(0xac4242),
+                .paused => palette.hex(0xf4bf75),
+                .indeterminate => palette.hex(0x90a959),
+            };
+            try list.append(r.gpa, solid(x, y, w, h, colors.bg));
+            const frac: i32 = if (prog.state == .indeterminate) @divTrunc(w, 3) else @divTrunc(w * @as(i32, prog.value), 100);
+            const bw = @max(if (prog.value > 0 or prog.state == .indeterminate) @as(i32, 4) else 0, frac);
+            if (bw > 0) try list.append(r.gpa, solid(x, y, @min(w, bw), h, col));
+        }
+
+        fn drawPreedit(r: *Renderer, list: *std.ArrayList(Quad), font: *Font, text: []const u8, x: i32, y: i32, max_x: i32, colors: palette.Palette) !void {
+            const cw: i32 = @intCast(font.cell_w);
+            const ch: i32 = @intCast(font.cell_h);
+            const max_cols: usize = @intCast(@max(0, @divTrunc(max_x - x, cw)));
+            if (max_cols == 0) return;
+            var nchars: usize = 0;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |_| {
+                if (nchars >= max_cols) break;
+                nchars += 1;
+            }
+            const pw = @as(i32, @intCast(nchars)) * cw;
+            try list.append(r.gpa, solid(x, y, pw, ch, palette.hex(0x2d2d44)));
+            try r.drawText(list, font, text, x, y, max_cols, colors.fg);
+            try list.append(r.gpa, solid(x, y + font.underline_y, pw, @intCast(@max(1, font.line_h)), palette.hex(0xf4bf75)));
+        }
+
+        fn drawOverlay(r: *Renderer, list: *std.ArrayList(Quad), font: *Font, ov: *const Overlay, area_x: i32, area_y: i32, area_w: i32, area_h: i32, colors: palette.Palette) !void {
+            _ = colors;
+            const cw: i32 = @intCast(font.cell_w);
+            const ch: i32 = @intCast(font.cell_h);
+            const pad_x: i32 = cw;
+            const pad_y: i32 = @divTrunc(ch, 2);
+            const box_cols: i32 = @intCast(std.math.clamp(@divTrunc(area_w * 3, 4 * @max(1, cw)), 24, 72));
+            const box_w = @min(area_w - 8, box_cols * cw + pad_x * 2);
+            const line_rows: i32 = 1 + @as(i32, if (ov.prompt != null) 1 else 0) + @as(i32, @intCast(ov.items.len)) + @as(i32, if (ov.footer != null) 1 else 0);
+            const box_h = @min(area_h - 8, line_rows * (ch + 2) + pad_y * 2 + 4);
+            const bx = area_x + @divTrunc(area_w - box_w, 2);
+            const by = area_y + @divTrunc(area_h - box_h, 4);
+
+            const bg_panel = palette.hex(0x1f2229);
+            const bg_sel = palette.hex(0x364964);
+            const border = palette.hex(0x6a9fb5);
+            const fg_hi = palette.hex(0xffffff);
+            const fg_dim = palette.hex(0x9aa5b1);
+            const max_chars: usize = @intCast(@max(4, @divTrunc(box_w - pad_x * 2, cw)));
+
+            try list.append(r.gpa, solid(bx, by, box_w, box_h, bg_panel));
+            try r.outline(list, bx, by, box_w, box_h, border);
+
+            var cy = by + pad_y;
+            try r.drawText(list, font, ov.title, bx + pad_x, cy, max_chars, palette.hex(0xf4bf75));
+            cy += ch + 2;
+            if (ov.prompt) |pr| {
+                try list.append(r.gpa, solid(bx + 4, cy - 1, box_w - 8, ch + 1, palette.hex(0x14171d)));
+                try r.drawText(list, font, pr, bx + pad_x, cy, max_chars, fg_hi);
+                cy += ch + 3;
+            }
+            for (ov.items) |it| {
+                if (cy + ch > by + box_h - pad_y) break;
+                if (it.selected) {
+                    try list.append(r.gpa, solid(bx + 2, cy - 1, box_w - 4, ch + 2, bg_sel));
+                }
+                const sc_cols: usize = if (it.shortcut.len > 0) @min(it.shortcut.len + 2, max_chars / 2) else 0;
+                const lbl_cols = max_chars -| sc_cols;
+                try r.drawText(list, font, it.label, bx + pad_x, cy, lbl_cols, if (it.selected) fg_hi else palette.hex(0xd8d8d8));
+                if (it.shortcut.len > 0 and sc_cols > 2) {
+                    const sx = bx + box_w - pad_x - @as(i32, @intCast(it.shortcut.len)) * cw;
+                    try r.drawText(list, font, it.shortcut, sx, cy, it.shortcut.len, fg_dim);
+                }
+                cy += ch + 2;
+            }
+            if (ov.footer) |ft| {
+                if (cy + ch <= by + box_h) {
+                    try r.drawText(list, font, ft, bx + pad_x, cy, max_chars, fg_dim);
+                }
+            }
         }
 
         fn buildStatusRow(
@@ -403,11 +750,50 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             is_vi_row: bool,
             row_has_sel: bool,
             row_has_search: bool,
+            row_has_hover: bool,
             cols: usize,
         ) !void {
             out.back.clearRetainingCapacity();
             out.front.clearRetainingCapacity();
-            const end = if (is_cur_row or is_vi_row or row_has_sel or row_has_search) cols else @min(row.used, row.cells.len);
+            const row_has_hints = f.url_hints.len > 0;
+            const end = if (is_cur_row or is_vi_row or row_has_sel or row_has_search or row_has_hover or row_has_hints) cols else @min(row.used, row.cells.len);
+            const use_shaping = comptime @hasDecl(Font, "shapeRun");
+            var row_shaped: bool = false;
+            if (use_shaping) {
+                if (font.ligaturesEnabled() and rowNeedsShaping(row, end)) {
+                    r.shaped_buf.clearRetainingCapacity();
+                    r.run_cps.clearRetainingCapacity();
+                    var run_cols: std.ArrayList(usize) = .empty;
+                    defer run_cols.deinit(r.gpa);
+                    var sx: usize = 0;
+                    while (sx < end) {
+                        const c0 = row.cellAt(sx);
+                        if (c0.cp <= ' ' or c0.flags.tail or c0.flags.wide or boxdraw.isBox(@intCast(c0.cp))) {
+                            sx += 1;
+                            continue;
+                        }
+                        const st0: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(c0.flags.bold)) | @as(u2, @intFromBool(c0.flags.italic)) << 1));
+                        const rstart = sx;
+                        r.run_cps.clearRetainingCapacity();
+                        run_cols.clearRetainingCapacity();
+                        while (sx < end) {
+                            const cc = row.cellAt(sx);
+                            const stc: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cc.flags.bold)) | @as(u2, @intFromBool(cc.flags.italic)) << 1));
+                            if (cc.cp <= ' ' or cc.flags.tail or cc.flags.wide or stc != st0 or boxdraw.isBox(@intCast(cc.cp))) break;
+                            r.run_cps.append(r.gpa, @intCast(cc.cp)) catch break;
+                            run_cols.append(r.gpa, sx) catch break;
+                            sx += 1;
+                        }
+                        if (r.run_cps.items.len >= 2 and isLigatureRun(r.run_cps.items)) {
+                            const start_len = r.shaped_buf.items.len;
+                            if (font.shapeRun(r.run_cps.items, st0, rstart, &r.shaped_buf) catch false) {
+                                _ = start_len;
+                                row_shaped = true;
+                            }
+                        }
+                    }
+                }
+            }
             var run_x: usize = 0;
             var run_bg = t.colors.bg;
             for (0..end) |x| {
@@ -465,13 +851,58 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const span: u32 = if (cell.flags.wide) 2 else 1;
                 if (cell.cp > ' ') {
                     const style: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cell.flags.bold)) | @as(u2, @intFromBool(cell.flags.italic)) << 1));
-                    try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, px, py, fg);
-                    if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
-                        if (m == 0) break;
-                        if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, px, py, fg);
-                    };
+                    var emitted_shaped = false;
+                    if (use_shaping and row_shaped) {
+                        for (r.shaped_buf.items) |sg| {
+                            if (x == sg.col_start) {
+                                const gg = r.shapedGlyph(font, sg.gid, sg.face_hash, style, sg.span);
+                                if (gg.w > 0) {
+                                    try out.front.append(r.gpa, .{
+                                        .x = @intCast(px + gg.x + sg.x_off),
+                                        .y = @intCast(py + font.baseline + gg.y + sg.y_off),
+                                        .w = gg.w,
+                                        .h = gg.h,
+                                        .u = gg.u,
+                                        .v = gg.v,
+                                        .kind = if (gg.color) .color_glyph else .glyph,
+                                        .color = rgba(fg),
+                                    });
+                                    emitted_shaped = true;
+                                }
+                                break;
+                            } else if (x > sg.col_start and x < sg.col_start + sg.span) {
+                                emitted_shaped = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!emitted_shaped) {
+                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, px, py, fg);
+                        if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
+                            if (m == 0) break;
+                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, px, py, fg);
+                        };
+                    }
                 }
                 try r.decorate(&out.front, t, font, cell, px, py, cw * @as(i32, @intCast(span)), fg);
+                if (row_has_hover) if (f.hovered_url) |h| if (h.contains(row_id, x) and cell.flags.underline == .none) {
+                    const lh: i32 = @intCast(font.line_h);
+                    try out.front.append(r.gpa, solid(px, py + font.underline_y, cw * @as(i32, @intCast(span)), lh, fg));
+                };
+                if (row_has_hints) {
+                    for (f.url_hints) |hint| {
+                        if (!hint.span.contains(row_id, x)) continue;
+                        if (cell.flags.underline == .none) {
+                            const lh: i32 = @intCast(font.line_h);
+                            try out.front.append(r.gpa, solid(px, py + font.underline_y, cw * @as(i32, @intCast(span)), lh, palette.hex(0xe3c401)));
+                        }
+                        if (hint.span.start.row == row_id and hint.span.start.x == x) {
+                            try out.front.append(r.gpa, solid(px, py, cw, ch, palette.hex(0xe3c401)));
+                            try r.putGlyph(&out.front, font, hint.label, .bold, 1, px, py, palette.hex(0x000000));
+                        }
+                        break;
+                    }
+                }
             }
             try r.background(&out.back, t, f, run_x, end, py, cw, ch, run_bg);
         }
@@ -505,7 +936,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 .h = g.h,
                 .u = g.u,
                 .v = g.v,
-                .kind = .glyph,
+                .kind = if (g.color) .color_glyph else .glyph,
                 .color = rgba(col),
             });
         }
@@ -620,6 +1051,36 @@ test "incremental row cache, box drawing, vi cursor, and search overlays" {
     try expectSame(gpa, &r, &t, &font, frame);
     try std.testing.expectEqual(after_box_calls, font.font_calls);
 
+    // Powerline symbols (U+E0B0..U+E0BF) must be drawn by boxdraw, not font.rasterize
+    p.feed(&t, "\x1b[1;1H\u{e0b0}\u{e0b2}\u{e0b4}\u{e0b6}");
+    try expectSame(gpa, &r, &t, &font, frame);
+    try std.testing.expectEqual(after_box_calls, font.font_calls);
+
+    // Progress bar, preedit, and overlay render cleanly without cache mismatch
+    frame.progress = .{ .state = .normal, .value = 50 };
+    frame.preedit = "abc";
+    const ov_items = [_]OverlayItem{.{ .label = "Test Cmd", .shortcut = "Ctrl+T", .selected = true }};
+    const ov: Overlay = .{ .title = "Palette", .prompt = "> te", .items = &ov_items, .footer = "Enter" };
+    frame.overlay = &ov;
+    frame.overlay_gen = 1;
+    try expectSame(gpa, &r, &t, &font, frame);
+    frame.progress = .{};
+    frame.preedit = null;
+    frame.overlay = null;
+    frame.overlay_gen = 2;
+    try expectSame(gpa, &r, &t, &font, frame);
+
+    // Multi-pane + tab bar
+    r.beginMulti();
+    try r.addPane(&t, &font, frame, 0, 24, 400, 300, true);
+    try r.addTabBar(&font, &.{
+        .{ .title = "tab1", .active = true },
+        .{ .title = "tab2", .active = false, .zoomed = true },
+    }, 800, 24, t.colors);
+    try std.testing.expect(r.front.items.len > 0);
+    r.cache_valid = false;
+    try expectSame(gpa, &r, &t, &font, frame);
+
     // No changes -> 0 rebuilt rows
     try expectSame(gpa, &r, &t, &font, frame);
     try std.testing.expectEqual(@as(usize, 0), r.rebuilt_rows);
@@ -669,6 +1130,22 @@ test "incremental row cache, box drawing, vi cursor, and search overlays" {
     frame.status_bar = null;
     try expectSame(gpa, &r, &t, &font, frame);
 
+    // Hovered URL underline & URL hints badge
+    frame.hovered_url = .{ .start = .{ .row = t.main.evicted + 1, .x = 0 }, .end = .{ .row = t.main.evicted + 2, .x = 3 } };
+    try expectSame(gpa, &r, &t, &font, frame);
+    frame.hovered_url = null;
+    try expectSame(gpa, &r, &t, &font, frame);
+
+    const hints = [_]UrlHint{
+        .{ .label = 'a', .span = .{ .start = .{ .row = t.main.evicted + 1, .x = 0 }, .end = .{ .row = t.main.evicted + 1, .x = 4 } } },
+    };
+    frame.url_hints = &hints;
+    frame.hints_gen = 1;
+    try expectSame(gpa, &r, &t, &font, frame);
+    frame.url_hints = &.{};
+    frame.hints_gen = 2;
+    try expectSame(gpa, &r, &t, &font, frame);
+
     // Selection start, extend, clear
     const first_id = t.main.evicted;
     frame.selection = Selection.init(&t.main, .simple, .{ .row = first_id, .x = 0 }, core.selection.default_separators);
@@ -687,7 +1164,7 @@ test "incremental row cache, box drawing, vi cursor, and search overlays" {
     try t.resize(20, 8);
     try expectSame(gpa, &r, &t, &font, frame);
     font.fill_atlas = true;
-    p.feed(&t, "Z");
+    p.feed(&t, "~");
     try r.build(&t, &font, frame);
     try std.testing.expect(r.atlas_full);
     try std.testing.expect(!r.cache_valid);

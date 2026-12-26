@@ -384,8 +384,77 @@ test "grapheme ZWJ emoji and skin tone modifiers attach to previous cell" {
     try expectEqual(@as(u32, 'y'), f.t.main.row(1).cells[2].cp);
 }
 
+test "OSC 9/9;4/99/777, OSC 133;D + output range, CSI ?2031/?996n, 14t/16t, DA1, Kitty & Sixel" {
+    var f = try Fixture.init(40, 10, 20);
+    defer f.deinit();
+
+    // OSC 9;4 progress bar
+    f.feed("\x1b]9;4;1;65\x07");
+    try expectEqual(true, f.t.events.progress);
+    try expectEqual(@as(u8, 65), f.t.progress.value);
+    try expectEqual(.normal, f.t.progress.state);
+
+    // OSC 9 notification
+    f.feed("\x1b]9;Build done\x07");
+    try expectEqual(true, f.t.events.notification);
+    try expectStr("Build done", f.t.notification.body.items);
+
+    // OSC 99 multi-part Kitty notification with base64 body
+    f.t.events.notification = false;
+    f.feed("\x1b]99;i=1:d=0:p=title;Cargo\x1b\\\x1b]99;i=1:d=1:p=body:u=2:e=1;b2s=\x1b\\");
+    try expectEqual(true, f.t.events.notification);
+    try expectStr("Cargo", f.t.notification.title.items);
+    try expectStr("ok", f.t.notification.body.items);
+    try expectEqual(@as(u8, 2), f.t.notification.urgency);
+
+    // OSC 777 notification
+    f.t.events.notification = false;
+    f.feed("\x1b]777;notify;Title;Hello\x07");
+    try expectEqual(true, f.t.events.notification);
+    try expectStr("Title", f.t.notification.title.items);
+    try expectStr("Hello", f.t.notification.body.items);
+
+    // OSC 133 A/B/C/D and lastCommandOutputRange
+    f.feed("\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07alpha\r\nbeta\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    try expectEqual(true, f.t.events.cmd_started);
+    try expectEqual(true, f.t.events.cmd_finished);
+    try expectEqual(@as(?i32, 0), f.t.last_exit_code);
+    const rng = f.t.main.lastCommandOutputRange().?;
+    var extracted: std.ArrayList(u8) = .empty;
+    defer extracted.deinit(std.testing.allocator);
+    try f.t.main.extractRangeText(&f.t.extras, rng[0], rng[1], std.testing.allocator, &extracted);
+    try expectStr("alpha\nbeta", extracted.items);
+
+    // CSI ?2031 + ?996n color scheme reporting
+    f.feed("\x1b[?2031h\x1b[?996n");
+    try expectStr("\x1b[?997;1n", f.t.reply.items);
+    f.t.reply.clearRetainingCapacity();
+    f.t.setColorScheme(false);
+    try expectStr("\x1b[?997;2n", f.t.reply.items);
+
+    // CSI 14t / 16t / DA1 Sixel flag
+    f.t.cell_w = 9;
+    f.t.cell_h = 18;
+    f.t.win_w = 720;
+    f.t.win_h = 432;
+    f.t.reply.clearRetainingCapacity();
+    f.feed("\x1b[14t\x1b[16t\x1b[c");
+    try expectStr("\x1b[4;432;720t\x1b[6;18;9t\x1b[?62;4;22c", f.t.reply.items);
+
+    // Kitty APC and Sixel DCS via parser
+    f.t.reply.clearRetainingCapacity();
+    f.feed("\x1b_Ga=T,i=9,f=32,s=1,v=1;/////w==\x1b\\");
+    try expectStr("\x1b_Gi=9;OK\x1b\\", f.t.reply.items);
+    try expectEqual(@as(usize, 1), f.t.graphics.images.count());
+    f.feed("\x1bPq#0;2;100;0;0#0!5~\x1b\\");
+    try expectEqual(@as(usize, 2), f.t.graphics.images.count());
+}
+
 test {
     _ = @import("toml.zig");
+    _ = @import("graphics.zig");
+    _ = @import("hints.zig");
     _ = @import("search.zig");
     _ = @import("selection.zig");
+    _ = @import("url.zig");
 }

@@ -95,17 +95,23 @@ fn waylandProto(b: *std.Build, xml_path: []const u8, name: []const u8) struct { 
 }
 
 fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
-    const xdg_shell = waylandProto(b, "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml", "xdg-shell");
-    const xdg_deco = waylandProto(b, "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", "xdg-decoration-unstable-v1");
+    const protos = [_]struct { xml: []const u8, name: []const u8 }{
+        .{ .xml = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml", .name = "xdg-shell" },
+        .{ .xml = "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", .name = "xdg-decoration-unstable-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/unstable/primary-selection/primary-selection-unstable-v1.xml", .name = "primary-selection-unstable-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml", .name = "fractional-scale-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml", .name = "viewporter" },
+        .{ .xml = "/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml", .name = "text-input-unstable-v3" },
+        .{ .xml = "/usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml", .name = "ext-background-effect-v1" },
+    };
 
     const bindings = b.addTranslateC(.{
         .root_source_file = b.path("src/linux/c.h"),
         .target = target,
         .optimize = optimize,
     });
-    bindings.addIncludePath(xdg_shell.hdr.dirname());
-    bindings.addIncludePath(xdg_deco.hdr.dirname());
     bindings.addSystemIncludePath(.{ .cwd_relative = "/usr/include/freetype2" });
+    bindings.addSystemIncludePath(.{ .cwd_relative = "/usr/include/harfbuzz" });
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/linux/main.zig"),
@@ -113,13 +119,25 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
         .link_libc = true,
     });
+    for (protos) |pr| {
+        const gen = waylandProto(b, pr.xml, pr.name);
+        bindings.addIncludePath(gen.hdr.dirname());
+        mod.addIncludePath(gen.hdr.dirname());
+        mod.addCSourceFile(.{ .file = gen.src, .flags = &.{} });
+    }
     mod.addImport("c", bindings.createModule());
     Shared.init(b, target, optimize).addTo(mod);
-    mod.addIncludePath(xdg_shell.hdr.dirname());
-    mod.addIncludePath(xdg_deco.hdr.dirname());
-    mod.addCSourceFile(.{ .file = xdg_shell.src, .flags = &.{} });
-    mod.addCSourceFile(.{ .file = xdg_deco.src, .flags = &.{} });
-    for ([_][]const u8{ "wayland-client", "wayland-cursor", "xkbcommon", "freetype", "fontconfig" }) |lib| {
+    for ([_][]const u8{
+        "wayland-client",
+        "wayland-cursor",
+        "wayland-egl",
+        "EGL",
+        "GLESv2",
+        "xkbcommon",
+        "freetype",
+        "fontconfig",
+        "harfbuzz",
+    }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 

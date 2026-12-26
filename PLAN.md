@@ -1,13 +1,63 @@
 # План zterm
 
-Мета: усі можливості Alacritty і більше, без втрати швидкодії.
+Мета: усі можливості Alacritty і більше, без втрати швидкодії, з повністю модульною архітектурою.
 
 ## Правила
 
 - Спільні модулі не залежать від ОС. Нова функція спершу з'являється в них.
+- **Кожна функція — окремий модуль**, який можна налаштовувати або повністю вимикати в конфігу (`~/.config/zterm/zterm.toml` або `~/.config/alacritty/alacritty.toml`) без накладних витрат у вимкненому стані. Повний довідник: [docs/CONFIG.md](docs/CONFIG.md), приклад: [docs/zterm.example.toml](docs/zterm.example.toml).
 - Платформа й рендер підставляються під час компіляції, без віртуальних викликів у гарячих місцях.
 - Кожна зміна в ядрі чи рендері перевіряється бенчмарком до і після.
 - Тести мають проходити на Windows і Linux.
+
+## Модульна архітектура (`[modules]`)
+
+Усі підсистеми описані в `src/config/modules.zig` і мають власний прапор `enabled = true|false` та тонкі параметри. Можна вибрати базовий пресет (`preset = "full"` або `preset = "minimal"`), а далі точково увімкнути або вимкнути потрібні модулі:
+
+```toml
+[modules]
+preset = "minimal"          # вимикає всі опційні модулі, лишаючи чисте VT-ядро + SHM-рендер
+
+[modules.links]
+enabled = true
+direct_click = true         # прямий клік без Ctrl (на активному вікні без drag)
+ctrl_click = true
+
+[modules.graphics]
+enabled = true
+kitty = true
+sixel = false               # вимкнути лише Sixel
+max_memory_mb = 32
+```
+
+Живе керування без перезапуску через IPC:
+- `zterm msg modules` — показати стан усіх модулів (`on`/`off`).
+- `zterm msg module <name> on|off|toggle` — увімкнути, вимкнути або перемкнути модуль на льоту.
+
+| Модуль | Секція конфігу | Ключові параметри |
+|---|---|---|
+| `links` | `[modules.links]` | `enabled`, `direct_click`, `ctrl_click`, `underline_on_hover`, `osc8`, `plain_urls` |
+| `hints` | `[modules.hints]` | `enabled`, `urls`, `paths`, `git_sha`, `ips`, `uuids`, `alphabet` |
+| `search` | `[modules.search]` | `enabled`, `regex`, `smart_case` |
+| `vi_mode` | `[modules.vi_mode]` | `enabled` |
+| `command_palette` | `[modules.command_palette]` | `enabled`, `max_items` |
+| `mux` | `[modules.mux]` | `enabled`, `tabs`, `splits`, `show_tab_bar` (`auto`/`always`/`never`), `split_gap` |
+| `shell_integration` | `[modules.shell_integration]` | `enabled`, `prompt_jumps`, `copy_last_output`, `pipe_pager` |
+| `notifications` | `[modules.notifications]` | `enabled`, `osc9`, `osc99`, `osc777`, `progress_bar`, `long_command_sec`, `only_unfocused` |
+| `paste_guard` | `[modules.paste_guard]` | `enabled`, `confirm_multiline`, `strip_escape` |
+| `graphics` | `[modules.graphics]` | `enabled`, `kitty`, `sixel`, `max_memory_mb` |
+| `boxdraw` | `[modules.boxdraw]` | `enabled`, `box_drawing`, `block_elements`, `powerline` |
+| `ligatures` | `[modules.ligatures]` | `enabled` |
+| `color_emoji` | `[modules.color_emoji]` | `enabled` |
+| `primary_selection` | `[modules.primary_selection]` | `enabled`, `copy_on_select`, `middle_click_paste` |
+| `fractional_scale` | `[modules.fractional_scale]` | `enabled` |
+| `ime` | `[modules.ime]` | `enabled` |
+| `appearance` | `[modules.appearance]` | `enabled`, `opacity`, `opacity_cells`, `blur` |
+| `theme` | `[modules.theme]` | `enabled`, `mode` (`dark`/`light`), `color_scheme_reporting` |
+| `ipc` | `[modules.ipc]` | `enabled`, `standalone_socket` |
+| `font_cache` | `[modules.font_cache]` | `enabled`, `max_idle_fonts`, `max_cached_glyphs` |
+| `renderer` | `[modules.renderer]` | `enabled`, `backend` (`shm`/`gpu`/`auto`), `row_cache`, `frame_coalesce_lower_us`, `frame_coalesce_upper_us` |
+| `kitty_keyboard` | `[modules.kitty_keyboard]` | `enabled` |
 
 ## Зроблено
 
@@ -15,11 +65,9 @@
 - [x] Екран та історія в кільцевому буфері, перенесення рядків при зміні розміру
 - [x] SGR, 24-бітні кольори, стилі підкреслення, OSC 8 і 52, синхронізований вивід
 - [x] Windows: ConPTY, Direct3D 11, DirectWrite, запасні шрифти
-- [x] `alacritty.toml` з імпортом, прив'язки клавіш, перезавантаження на льоту
+- [x] `zterm.toml` / `alacritty.toml` з імпортом, автовизначення оболонки (`$SHELL` / `ZTERM_SHELL` / `pwsh.exe`), прив'язки клавіш, перезавантаження на льоту
 - [x] Виділення: просте, слово, рядок, блок
-- [x] Модульна будова, Linux PTY
-
-Ще не перевірено у вікні: буфер обміну, миша в програмах, перезавантаження конфігу, повний екран, зміна масштабу.
+- [x] Повністю модульна архітектура (`[modules]` / `preset = "full" | "minimal"` / живе `zterm msg module`)
 
 ## 1. Спільний модуль `app`
 
@@ -30,23 +78,30 @@
 
 - [x] Пошук в історії з регулярними виразами (smart-case літерал + базовий regex)
 - [x] Vi-режим
-- [ ] Підказки (hints) і відкриття URL без OSC 8
+- [x] Підказки (hints) і відкриття URL без OSC 8 (прямий клік, Ctrl+клік, `Ctrl+Shift+O`)
 - [x] Прив'язки з полем `mode`, прив'язки миші
 - [x] Протокол клавіатури kitty (стан і кодування клавіш)
-- [ ] Прозорість і розмиття вікна
-- [x] Вбудовані символи рамок і блоків (U+2500..U+259F)
+- [x] Прозорість і розмиття вікна (`opacity`, `opacity_cells`, `Ctrl+Shift+PageUp/PageDown`, `ext-background-effect-v1` на Wayland, Mica/Acrylic + layered alpha на Windows)
+- [x] Вбудовані символи рамок, блоків (U+2500..U+259F) і Powerline (U+E0B0..U+E0BF)
+- [x] Вікно IME біля курсора (`zwp_text_input_v3` preedit/commit)
 - [ ] Окремі шрифти для жирного й курсиву, `font.offset` (Linux вже підбирає через fontconfig)
-- [ ] Вікно IME біля курсора
 - [ ] Дзвінок, решта параметрів `alacritty.toml`
 
 ## 3. Понад Alacritty
 
-- [ ] Вкладки
-- [ ] Панелі
-- [ ] Лігатури
-- [x] Базове об'єднання ZWJ-послідовностей і модифікаторів тону шкіри (рендер кольорових емодзі ще попереду)
-- [ ] Зображення: kitty graphics і sixel
-- [x] Перехід між командами: позначки OSC 133 (`Ctrl+Shift+Z` / `Ctrl+Shift+X`)
+- [x] Вкладки (`Ctrl+Shift+T`, `Ctrl+Tab`, `Ctrl+Shift+Tab`)
+- [x] Спліт-панелі та zoom (`Ctrl+Shift+D`, `Ctrl+Shift+R`, `Ctrl+Shift+M`, `Alt+Shift+стрілки`, `Ctrl+Shift+W`)
+- [x] Command Palette (`Ctrl+Shift+P`) із нечітким пошуком усіх дій
+- [x] Розширені Hints / QuickSelect (`Ctrl+Shift+U`): URL, шляхи `file:line:col`, git SHA, IPv4/IPv6, UUID
+- [x] Швидкі дії з виводом останньої команди (`OSC 133;D`): `Ctrl+Shift+Y` (копіювати), `Ctrl+Shift+G` / `Ctrl+Shift+E` (пейджер/редактор)
+- [x] Сповіщення (`OSC 9`, `OSC 99`, `OSC 777` + таймер довгих команд) і смужка прогресу (`OSC 9;4`)
+- [x] Захист від небезпечного багаторядкового paste без `bracketed paste`
+- [x] Лігатури (HarfBuzz із fast-path для звичайного тексту)
+- [x] ZWJ-послідовності, модифікатори тону шкіри та кольорові емодзі (BGRA-атлас `FT_LOAD_COLOR`)
+- [x] Зображення: Kitty Graphics Protocol (RGBA/RGB/zlib/PNG/chunked/t=f,t) і Sixel
+- [x] Перемикання теми (`Ctrl+Shift+L`) і `CSI ?2031` / `CSI ?996n` color-scheme reporting
+- [x] Primary Selection (`zwp_primary_selection_v1`), Fractional Scaling (`wp_fractional_scale_v1` + `wp_viewporter`)
+- [x] IPC / Remote Control (`zterm msg ...`)
 
 ## 4. Швидкодія
 
@@ -54,13 +109,15 @@
 - [x] Перебудовувати лише змінені рядки кадру
 - [x] Прискорити кирилицю та CJK у ядрі
 - [x] Таймер коалесингу кадрів (`delayed-render`) і daemon-режим (`--server` / `--client`) на Linux
+- [x] Спільний `FontCache` + кеш гліфів між вікнами в `--server`
+- [x] Опційний GPU-бекенд на Linux (EGL/GLES2 via `--renderer=gpu|auto` із fallback на `wl_shm`)
 - [ ] Перевірити новіший ConPTY з Windows Terminal
 
 ## 5. Linux
 
-- [x] Вікно та ввід: Wayland (`xdg-shell`, `xdg-decoration`, `xkbcommon`, буфер обміну, миша)
-- [x] Рендер: `wl_shm` із damage-трекінгом (Vulkan/OpenGL — опційно пізніше)
-- [x] Шрифти: FreeType, fontconfig (HarfBuzz — для лігатур пізніше)
+- [x] Вікно та ввід: Wayland (`xdg-shell`, `xdg-decoration`, `xkbcommon`, буфер обміну, primary selection, fractional scale, IME, blur, миша)
+- [x] Рендер: `wl_shm` із damage-трекінгом та опційний EGL/GLES2
+- [x] Шрифти: FreeType, fontconfig, HarfBuzz, кольорові емодзі
 
 ## Заміри
 
@@ -72,8 +129,4 @@ Ryzen 7 9700X, RX 6800 XT, Windows 11, грудень 2026, медіани.
 | Кольоровий текст, 3,1 МіБ | 263 мс | 299 мс | 247 мс |
 | Запуск і закриття | 91 мс | 280 мс | |
 
-Стеля: вивід ConPTY читається й відкидається. Різниця до 5% лежить у межах розкиду.
-
-Linux (Debian у WSL, без вікна): `zterm` 63 МіБ/с, стеля PTY 69–71 МіБ/с.
-
-Ядро без вікна: довгі рядки ASCII 946 МіБ/с, короткі рядки 212, кольори 530, кирилиця 228, CJK 236.
+Linux (headless `cage`, i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).

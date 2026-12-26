@@ -22,6 +22,7 @@ pub const Gpu = struct {
     globals: [*c]c.ID3D11Buffer = null,
     width: u32 = 0,
     height: u32 = 0,
+    opacity: f32 = 1.0,
 
     const swap_flags = c.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
@@ -221,7 +222,7 @@ pub const Gpu = struct {
             @memcpy(dst[0..16], std.mem.asBytes(&v));
             r.unmap(r.globals);
         }
-        const clear = [4]f32{ @as(f32, @floatFromInt(bg.r)) / 255, @as(f32, @floatFromInt(bg.g)) / 255, @as(f32, @floatFromInt(bg.b)) / 255, 1 };
+        const clear = [4]f32{ @as(f32, @floatFromInt(bg.r)) / 255, @as(f32, @floatFromInt(bg.g)) / 255, @as(f32, @floatFromInt(bg.b)) / 255, r.opacity };
         // Flip-model presentation unbinds the target every frame.
         cv.*.OMSetRenderTargets.?(r.ctx, 1, &r.target, null);
         cv.*.ClearRenderTargetView.?(r.ctx, r.target, &clear);

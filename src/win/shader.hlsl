@@ -43,6 +43,12 @@ Output ps(Varying i) {
         o.cover = float4(t, max(t.r, max(t.g, t.b)));
         return o;
     }
+    if (i.kind.x == 4) { // color RGBA glyph (emoji)
+        float4 px = atlas.Load(int3(i.uv, 0));
+        o.color = float4(px.rgb, 1);
+        o.cover = px.a * a;
+        return o;
+    }
     float period = i.kind.y;
     if (i.kind.x == 2) { // curly underline
         float mid = i.size.y * 0.5;

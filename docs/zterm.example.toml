@@ -1,0 +1,125 @@
+# Приклад конфігурації zterm (~/.config/zterm/zterm.toml)
+# Повна документація: docs/CONFIG.md
+
+[general]
+live_config_reload = true
+# import = ["~/.config/zterm/colors.toml"]
+
+[terminal]
+# Якщо не вказано, zterm автоматично використовує $ZTERM_SHELL -> $SHELL -> /bin/sh
+# (на Windows: ZTERM_SHELL -> pwsh.exe -> powershell.exe).
+# shell = "/usr/bin/fish"
+
+# Або з аргументами (наприклад, login shell):
+# [terminal.shell]
+# program = "/usr/bin/zsh"
+# args = ["-l"]
+
+confirm_multiline_paste = true
+
+[window]
+dimensions = { columns = 100, lines = 30 }
+padding = { x = 6, y = 6 }
+opacity = 0.90
+opacity_cells = false
+blur = false
+renderer = "shm"        # "shm" (найлегший) | "gpu" (EGL/GLES2) | "auto"
+dynamic_title = true
+title = "zterm"
+startup_mode = "Windowed"
+
+[font]
+normal = { family = "monospace" }
+size = 11.25
+ligatures = true
+
+[scrolling]
+history = 10000
+multiplier = 3
+
+[cursor]
+style = { shape = "Block", blinking = "Off" }
+blink_interval = 750
+unfocused_hollow = true
+
+[selection]
+save_to_clipboard = false
+
+[notifications]
+threshold_sec = 10
+
+[colors]
+theme = "dark"          # "dark" | "light"
+
+[colors.primary]
+foreground = "#d8d8d8"
+background = "#181818"
+
+[colors.light.primary]
+foreground = "#1e1e2e"
+background = "#f7f7f7"
+
+# --- Модульна архітектура ---
+# preset = "full" (усі увімкнені) або "minimal" (лише VT-ядро + SHM-рендер).
+# Будь-який модуль можна окремо увімкнути/вимкнути та налаштувати нижче.
+[modules]
+preset = "full"
+
+[modules.links]
+enabled = true
+direct_click = true
+ctrl_click = true
+underline_on_hover = true
+osc8 = true
+plain_urls = true
+
+[modules.hints]
+enabled = true
+urls = true
+paths = true
+git_sha = true
+ips = true
+uuids = true
+
+[modules.appearance]
+enabled = true
+opacity = 0.90
+opacity_cells = false
+blur = false
+
+[modules.graphics]
+enabled = true
+kitty = true
+sixel = true
+max_memory_mb = 64
+
+[modules.mux]
+enabled = true
+tabs = true
+splits = true
+show_tab_bar = "auto"   # "auto" | "always" | "never"
+split_gap = 2
+
+[modules.boxdraw]
+enabled = true
+box_drawing = true
+block_elements = true
+powerline = true
+
+[modules.font_cache]
+enabled = true
+max_idle_fonts = 4
+max_cached_glyphs = 8192
+
+[modules.renderer]
+enabled = true
+backend = "shm"
+row_cache = true
+frame_coalesce_lower_us = 500
+frame_coalesce_upper_us = 8000
+
+# Приклад власної прив'язки клавіш
+[[keyboard.bindings]]
+key = "R"
+mods = "Control|Shift|Alt"
+action = "ReloadConfig"

@@ -3,21 +3,30 @@ const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core");
 const input = @import("input");
+pub const modules = @import("modules.zig");
 const toml = core.toml;
 const palette = core.palette;
 
 const windows = builtin.os.tag == .windows;
 const Allocator = std.mem.Allocator;
 
+pub const RendererMode = modules.RendererMode;
+pub const Theme = modules.Theme;
+
 pub const Config = struct {
     font_family: []const u8 = if (windows) "Consolas" else "monospace",
     /// Points.
     font_size: f32 = 11.25,
+    ligatures: bool = true,
     cols: usize = 80,
     lines: usize = 24,
     pad_x: i32 = 0,
     pad_y: i32 = 0,
     dynamic_padding: bool = false,
+    opacity: f32 = 1.0,
+    opacity_cells: bool = false,
+    blur: bool = false,
+    renderer: RendererMode = .shm,
     title: []const u8 = "zterm",
     dynamic_title: bool = true,
     start_maximized: bool = false,
@@ -28,9 +37,15 @@ pub const Config = struct {
     blink_interval: u32 = 750,
     unfocused_hollow: bool = true,
     copy_on_select: bool = false,
+    confirm_multiline_paste: bool = true,
+    notify_threshold_sec: u32 = 10,
     separators: []const u8 = core.selection.default_separators,
     colors: palette.Palette = .{},
+    colors_light: ?palette.Palette = null,
+    theme: Theme = .dark,
+    modules: modules.Modules = .{},
     shell: []const []const u8 = &.{if (windows) "powershell.exe" else "/bin/sh"},
+    shell_explicit: bool = false,
     cwd: ?[]const u8 = null,
     live_reload: bool = true,
     env: []const [2][]const u8 = &.{},
@@ -55,13 +70,18 @@ pub const System = struct {
     env: *const std.process.Environ.Map,
 };
 
-/// Path of the configuration file, whether or not it exists.
+/// Path of the configuration file: prefers `zterm/zterm.toml` if present, else `alacritty/alacritty.toml`.
 pub fn defaultPath(arena: Allocator, sys: System) ![]const u8 {
     if (windows) {
-        return std.mem.concat(arena, u8, &.{ sys.env.get("APPDATA") orelse ".", "\\alacritty\\alacritty.toml" });
+        const base = sys.env.get("APPDATA") orelse ".";
+        const zp = try std.mem.concat(arena, u8, &.{ base, "\\zterm\\zterm.toml" });
+        if (modified(sys, zp) != null) return zp;
+        return std.mem.concat(arena, u8, &.{ base, "\\alacritty\\alacritty.toml" });
     }
-    if (sys.env.get("XDG_CONFIG_HOME")) |d| return std.mem.concat(arena, u8, &.{ d, "/alacritty/alacritty.toml" });
-    return std.mem.concat(arena, u8, &.{ sys.env.get("HOME") orelse ".", "/.config/alacritty/alacritty.toml" });
+    const base = sys.env.get("XDG_CONFIG_HOME") orelse try std.mem.concat(arena, u8, &.{ sys.env.get("HOME") orelse ".", "/.config" });
+    const zp = try std.mem.concat(arena, u8, &.{ base, "/zterm/zterm.toml" });
+    if (modified(sys, zp) != null) return zp;
+    return std.mem.concat(arena, u8, &.{ base, "/alacritty/alacritty.toml" });
 }
 
 /// Last write time, null if the file does not exist.
@@ -98,9 +118,52 @@ fn loadTree(arena: Allocator, sys: System, path: []const u8, depth: u8) anyerror
     return merged;
 }
 
+/// Determines the default shell from environment (`ZTERM_SHELL`, `SHELL`, or `pwsh.exe` on Windows).
+pub fn defaultShell(arena: Allocator, sys: System) []const []const u8 {
+    if (sys.env.get("ZTERM_SHELL")) |s| if (s.len > 0) {
+        const dup = arena.dupe(u8, s) catch return &.{if (windows) "powershell.exe" else "/bin/sh"};
+        const slice = arena.alloc([]const u8, 1) catch return &.{dup};
+        slice[0] = dup;
+        return slice;
+    };
+    if (windows) {
+        if (sys.env.get("PATH")) |path_env| {
+            var it = std.mem.tokenizeScalar(u8, path_env, ';');
+            while (it.next()) |dir| {
+                const cand = std.mem.concat(arena, u8, &.{ dir, "\\pwsh.exe" }) catch continue;
+                if (modified(sys, cand) != null) {
+                    const slice = arena.alloc([]const u8, 1) catch return &.{"pwsh.exe"};
+                    slice[0] = "pwsh.exe";
+                    return slice;
+                }
+            }
+        }
+        return &.{"powershell.exe"};
+    }
+    if (sys.env.get("SHELL")) |s| if (s.len > 0) {
+        const dup = arena.dupe(u8, s) catch return &.{"/bin/sh"};
+        const slice = arena.alloc([]const u8, 1) catch return &.{dup};
+        slice[0] = dup;
+        return slice;
+    };
+    return &.{"/bin/sh"};
+}
+
+pub fn defaultConfig(arena: Allocator, sys: System) Config {
+    var cfg: Config = .{};
+    cfg.shell = defaultShell(arena, sys);
+    return cfg;
+}
+
 /// All memory comes from `arena` and lives as long as the returned configuration.
 pub fn load(arena: Allocator, sys: System, path: []const u8) !Config {
-    return fromToml(arena, try loadTree(arena, sys, path, 0));
+    var cfg = try fromToml(arena, try loadTree(arena, sys, path, 0));
+    if (!cfg.shell_explicit) cfg.shell = defaultShell(arena, sys);
+    return cfg;
+}
+
+pub fn loadOrDefault(arena: Allocator, sys: System, path: []const u8) Config {
+    return load(arena, sys, path) catch defaultConfig(arena, sys);
 }
 fn color(v: toml.Value, path: []const u8) ?palette.Rgb {
     const s = v.str(path) orelse return null;
@@ -123,6 +186,7 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (v.num("font.size")) |n| if (n >= 1 and n <= 200) {
         cfg.font_size = @floatCast(n);
     };
+    if (v.boolAt("font.ligatures")) |b| cfg.ligatures = b;
     if (int(usize, v, "window.dimensions.columns", 0, 1000)) |n| if (n >= 2) {
         cfg.cols = n;
     };
@@ -132,6 +196,14 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (int(i32, v, "window.padding.x", 0, 500)) |n| cfg.pad_x = n;
     if (int(i32, v, "window.padding.y", 0, 500)) |n| cfg.pad_y = n;
     if (v.boolAt("window.dynamic_padding")) |b| cfg.dynamic_padding = b;
+    if (v.num("window.opacity")) |n| if (!std.math.isNan(n)) {
+        cfg.opacity = @floatCast(std.math.clamp(n, 0.0, 1.0));
+    };
+    if (v.boolAt("window.opacity_cells")) |b| cfg.opacity_cells = b;
+    if (v.boolAt("window.blur")) |b| cfg.blur = b;
+    if (v.str("window.renderer")) |s| {
+        if (std.mem.eql(u8, s, "gpu")) cfg.renderer = .gpu else if (std.mem.eql(u8, s, "auto")) cfg.renderer = .auto else if (std.mem.eql(u8, s, "shm")) cfg.renderer = .shm;
+    }
     if (v.boolAt("window.dynamic_title")) |b| cfg.dynamic_title = b;
     if (v.str("window.title")) |s| cfg.title = s;
     if (v.str("window.startup_mode")) |s| {
@@ -142,6 +214,13 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (int(i32, v, "scrolling.multiplier", 0, 1000)) |n| cfg.scroll_multiplier = n;
     if (v.boolAt("selection.save_to_clipboard")) |b| cfg.copy_on_select = b;
     if (v.str("selection.semantic_escape_chars")) |s| cfg.separators = s;
+    if (v.boolAt("terminal.confirm_multiline_paste")) |b| cfg.confirm_multiline_paste = b;
+    if (v.boolAt("paste.confirm_multiline")) |b| cfg.confirm_multiline_paste = b;
+    if (int(u32, v, "bell.notify_threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
+    if (int(u32, v, "notifications.threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
+    if (v.str("colors.theme")) |s| {
+        if (std.mem.eql(u8, s, "light")) cfg.theme = .light else if (std.mem.eql(u8, s, "dark")) cfg.theme = .dark;
+    }
     if (v.boolAt("general.live_config_reload")) |b| cfg.live_reload = b;
     if (v.str("general.working_directory")) |s| {
         if (!std.mem.eql(u8, s, "None")) cfg.cwd = s;
@@ -169,10 +248,22 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
         const i = int(usize, e, "index", 0, 255) orelse continue;
         p.table[i] = color(e, "color") orelse continue;
     }
+    if (v.get("colors.light") != null) {
+        var lp = palette.lightDefault();
+        if (color(v, "colors.light.primary.foreground")) |x| lp.fg = x;
+        if (color(v, "colors.light.primary.background")) |x| lp.bg = x;
+        if (color(v, "colors.light.cursor.cursor")) |x| lp.cursor = x;
+        inline for (names, 0..) |n, i| {
+            if (color(v, "colors.light.normal." ++ n)) |x| lp.table[i] = x;
+            if (color(v, "colors.light.bright." ++ n)) |x| lp.table[i + 8] = x;
+        }
+        cfg.colors_light = lp;
+    }
 
     const shell = v.get("terminal.shell") orelse v.get("shell");
     if (shell) |s| if (try command(arena, s)) |argv| {
         cfg.shell = argv;
+        cfg.shell_explicit = true;
     };
     if (v.get("env")) |e| if (e == .table) {
         var list: std.ArrayList([2][]const u8) = .empty;
@@ -201,6 +292,28 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
         if (try mouseBinding(arena, muser[mi])) |b| try mall.append(arena, b);
     }
     cfg.mouse_bindings = mall.items;
+
+    // Seed module defaults from legacy alacritty.toml keys, then let [modules.*] override them.
+    cfg.modules.ligatures.enabled = cfg.ligatures;
+    cfg.modules.appearance.opacity = cfg.opacity;
+    cfg.modules.appearance.opacity_cells = cfg.opacity_cells;
+    cfg.modules.appearance.blur = cfg.blur;
+    cfg.modules.renderer.backend = cfg.renderer;
+    cfg.modules.paste_guard.confirm_multiline = cfg.confirm_multiline_paste;
+    cfg.modules.notifications.long_command_sec = cfg.notify_threshold_sec;
+    cfg.modules.theme.mode = cfg.theme;
+
+    cfg.modules = modules.parseFromToml(v, cfg.modules);
+
+    // Sync convenience top-level mirrors from resolved module config.
+    cfg.ligatures = cfg.modules.ligatures.enabled;
+    cfg.opacity = if (cfg.modules.appearance.enabled) cfg.modules.appearance.opacity else 1.0;
+    cfg.opacity_cells = cfg.modules.appearance.enabled and cfg.modules.appearance.opacity_cells;
+    cfg.blur = cfg.modules.appearance.enabled and cfg.modules.appearance.blur;
+    cfg.renderer = cfg.modules.renderer.backend;
+    cfg.confirm_multiline_paste = cfg.modules.paste_guard.enabled and cfg.modules.paste_guard.confirm_multiline;
+    cfg.notify_threshold_sec = cfg.modules.notifications.long_command_sec;
+    cfg.theme = cfg.modules.theme.mode;
     return cfg;
 }
 
@@ -256,12 +369,24 @@ test "settings from TOML" {
         \\args = ["-c", "a b"]
         \\[window]
         \\dimensions = { columns = 100, lines = 0 }
+        \\opacity = 0.85
+        \\blur = true
+        \\renderer = "auto"
         \\[font]
         \\normal = { family = "Test Mono" }
+        \\ligatures = false
+        \\[terminal]
+        \\confirm_multiline_paste = false
+        \\[notifications]
+        \\threshold_sec = 5
         \\[cursor]
         \\style = { shape = "Beam", blinking = "On" }
+        \\[colors]
+        \\theme = "light"
         \\[colors.normal]
         \\red = "#010203"
+        \\[colors.light.primary]
+        \\background = "#fafafa"
         \\[[keyboard.bindings]]
         \\key = "N"
         \\mods = "Control|Shift"
@@ -288,11 +413,91 @@ test "settings from TOML" {
     try eq(24, cfg.lines);
     try eq(.beam, cfg.cursor.shape);
     try eq(palette.hex(0x010203), cfg.colors.table[1]);
+    try eq(false, cfg.ligatures);
+    try eq(true, cfg.blur);
+    try eq(.auto, cfg.renderer);
+    try eq(false, cfg.confirm_multiline_paste);
+    try eq(@as(u32, 5), cfg.notify_threshold_sec);
+    try eq(.light, cfg.theme);
+    try eq(palette.hex(0xfafafa), cfg.colors_light.?.bg);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), cfg.opacity, 0.001);
     const mods: input.Mods = .{ .ctrl = true, .shift = true };
     try eq(.new_window, std.meta.activeTag(cfg.action(.char('N'), mods, .{}).?));
     try eq(.none, std.meta.activeTag(cfg.action(.char('V'), mods, .{}).?));
     try eq(.copy, std.meta.activeTag(cfg.action(.char('C'), mods, .{}).?));
     try eq(.scroll_line_up, std.meta.activeTag(cfg.action(.char('K'), .{}, .{ .vi = true }).?));
     try eq(null, cfg.action(.char('K'), .{}, .{ .vi = true, .alt = true }));
+    try eq(.middle, input.parseMouseButton("Middle").?);
     try eq(.paste, std.meta.activeTag(cfg.mouseAction(.middle, .{ .ctrl = true }, .{}).?));
+}
+
+test "modular config: minimal preset, overrides, setEnabled, and formatStatus" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[modules]
+        \\preset = "minimal"
+        \\[modules.links]
+        \\enabled = true
+        \\direct_click = false
+        \\[modules.graphics]
+        \\enabled = true
+        \\sixel = false
+        \\max_memory_mb = 32
+        \\[modules.renderer]
+        \\backend = "auto"
+        \\row_cache = false
+    };
+    const cfg = try fromToml(arena, try p.parse());
+    try std.testing.expect(cfg.modules.links.enabled);
+    try std.testing.expect(!cfg.modules.links.direct_click);
+    try std.testing.expect(cfg.modules.graphics.enabled);
+    try std.testing.expect(!cfg.modules.graphics.sixel);
+    try std.testing.expectEqual(@as(u32, 32), cfg.modules.graphics.max_memory_mb);
+    try std.testing.expect(!cfg.modules.vi_mode.enabled);
+    try std.testing.expect(!cfg.modules.command_palette.enabled);
+    try std.testing.expect(!cfg.modules.ligatures.enabled);
+    try std.testing.expectEqual(RendererMode.auto, cfg.renderer);
+    try std.testing.expect(!cfg.modules.renderer.row_cache);
+
+    var m = cfg.modules;
+    try std.testing.expect(m.setEnabled("vi_mode", .on));
+    try std.testing.expect(m.vi_mode.enabled);
+    try std.testing.expect(m.setEnabled("vi_mode", .toggle));
+    try std.testing.expect(!m.vi_mode.enabled);
+    try std.testing.expect(!m.setEnabled("nonexistent", .on));
+
+    var status: std.ArrayList(u8) = .empty;
+    defer status.deinit(std.testing.allocator);
+    try m.formatStatus(std.testing.allocator, &status);
+    try std.testing.expect(std.mem.find(u8, status.items, "links: on\n") != null);
+    try std.testing.expect(std.mem.find(u8, status.items, "vi_mode: off\n") != null);
+}
+
+test "default shell selection and opacity_cells" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("SHELL", "/usr/bin/zsh");
+    const sys: System = .{ .io = std.testing.io, .env = &env };
+    try std.testing.expectEqualStrings("/usr/bin/zsh", defaultShell(arena, sys)[0]);
+
+    try env.put("ZTERM_SHELL", "/usr/bin/fish");
+    try std.testing.expectEqualStrings("/usr/bin/fish", defaultShell(arena, sys)[0]);
+
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[window]
+        \\opacity = 0.75
+        \\opacity_cells = true
+        \\[terminal.shell]
+        \\program = "nu"
+    };
+    const cfg = try fromToml(arena, try p.parse());
+    try std.testing.expect(cfg.shell_explicit);
+    try std.testing.expectEqualStrings("nu", cfg.shell[0]);
+    try std.testing.expect(cfg.opacity_cells);
+    try std.testing.expect(cfg.modules.appearance.opacity_cells);
 }

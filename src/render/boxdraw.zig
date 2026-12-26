@@ -1,10 +1,25 @@
-//! Built-in pixel-exact rasteriser for Unicode Box Drawing (U+2500..U+257F)
-//! and Block Elements (U+2580..U+259F).
+//! Built-in pixel-exact rasteriser for Unicode Box Drawing (U+2500..U+257F),
+//! Block Elements (U+2580..U+259F), and Powerline symbols (U+E0B0..U+E0BF).
 const std = @import("std");
 const Bitmap = @import("root.zig").Bitmap;
 
+pub const Options = struct {
+    enabled: bool = true,
+    box_drawing: bool = true,
+    block_elements: bool = true,
+    powerline: bool = true,
+};
+
 pub inline fn isBox(cp: u21) bool {
-    return cp >= 0x2500 and cp <= 0x259f;
+    return (cp >= 0x2500 and cp <= 0x259f) or (cp >= 0xe0b0 and cp <= 0xe0bf);
+}
+
+pub inline fn isBoxWith(cp: u21, opts: Options) bool {
+    if (!opts.enabled) return false;
+    if (cp >= 0x2500 and cp <= 0x257f) return opts.box_drawing;
+    if (cp >= 0x2580 and cp <= 0x259f) return opts.block_elements;
+    if (cp >= 0xe0b0 and cp <= 0xe0bf) return opts.powerline;
+    return false;
 }
 
 const Weight = enum(u2) { none, light, heavy, double };
@@ -175,6 +190,11 @@ pub fn rasterize(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u21, cw: u
     const hmy: i32 = @divTrunc(ih - ht, 2);
     const gap: i32 = lt;
 
+    if (cp >= 0xe0b0 and cp <= 0xe0bf) {
+        rasterizePowerline(out, cp, cw, ch);
+        return .{ .x = 0, .y = -baseline, .w = cw, .h = ch, .data = out };
+    }
+
     if (cp >= 0x2580 and cp <= 0x259f) {
         switch (cp) {
             0x2580 => fillRect(out, cw, ch, 0, 0, iw, @divTrunc(ih, 2), 255), // upper half
@@ -309,4 +329,66 @@ pub fn rasterize(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u21, cw: u
     }
 
     return .{ .x = 0, .y = -baseline, .w = cw, .h = ch, .data = out };
+}
+
+fn powerlineInside(cp: u21, u: f32, v: f32, stroke: f32) bool {
+    // u, v in [0, 1] across the cell.
+    return switch (cp) {
+        0xe0b0 => u <= 1.0 - @abs(2.0 * v - 1.0), // right solid triangle
+        0xe0b1 => @abs(u - (1.0 - @abs(2.0 * v - 1.0))) <= stroke, // right thin chevron
+        0xe0b2 => u >= @abs(2.0 * v - 1.0), // left solid triangle
+        0xe0b3 => @abs(u - @abs(2.0 * v - 1.0)) <= stroke, // left thin chevron
+        0xe0b4 => blk: { // right solid semicircle
+            const dy = (v - 0.5) * 2.0;
+            break :blk u * u + dy * dy <= 1.0;
+        },
+        0xe0b5 => blk: { // right thin arc
+            const dy = (v - 0.5) * 2.0;
+            const d = @sqrt(u * u + dy * dy);
+            break :blk @abs(d - (1.0 - stroke * 0.5)) <= stroke;
+        },
+        0xe0b6 => blk: { // left solid semicircle
+            const dx = 1.0 - u;
+            const dy = (v - 0.5) * 2.0;
+            break :blk dx * dx + dy * dy <= 1.0;
+        },
+        0xe0b7 => blk: { // left thin arc
+            const dx = 1.0 - u;
+            const dy = (v - 0.5) * 2.0;
+            const d = @sqrt(dx * dx + dy * dy);
+            break :blk @abs(d - (1.0 - stroke * 0.5)) <= stroke;
+        },
+        0xe0b8 => u <= v, // lower-left solid triangle
+        0xe0b9 => @abs(u - v) <= stroke, // diagonal backslash thin
+        0xe0ba => u >= 1.0 - v, // lower-right solid triangle
+        0xe0bb => @abs(u - (1.0 - v)) <= stroke, // diagonal slash thin
+        0xe0bc => u <= 1.0 - v, // upper-left solid triangle
+        0xe0bd => @abs(u - (1.0 - v)) <= stroke, // upper-left diagonal thin
+        0xe0be => u >= v, // upper-right solid triangle
+        0xe0bf => @abs(u - v) <= stroke, // upper-right diagonal thin
+        else => false,
+    };
+}
+
+fn rasterizePowerline(out: []u8, cp: u21, cw: u32, ch: u32) void {
+    const fw: f32 = @floatFromInt(cw);
+    const fh: f32 = @floatFromInt(ch);
+    const stroke: f32 = @max(0.06, 1.0 / @max(fw, 1.0));
+    const sub: usize = 4;
+    const inv_sub: f32 = 1.0 / @as(f32, @floatFromInt(sub));
+    const inv_total: f32 = 255.0 / @as(f32, @floatFromInt(sub * sub));
+    for (0..ch) |y| {
+        for (0..cw) |x| {
+            var hits: u32 = 0;
+            for (0..sub) |sy| {
+                const v = (@as(f32, @floatFromInt(y)) + (@as(f32, @floatFromInt(sy)) + 0.5) * inv_sub) / fh;
+                for (0..sub) |sx| {
+                    const u = (@as(f32, @floatFromInt(x)) + (@as(f32, @floatFromInt(sx)) + 0.5) * inv_sub) / fw;
+                    if (powerlineInside(cp, u, v, stroke)) hits += 1;
+                }
+            }
+            const cov: u8 = @intFromFloat(@min(255.0, @round(@as(f32, @floatFromInt(hits)) * inv_total)));
+            setPix(out, cw, @intCast(x), @intCast(y), cov);
+        }
+    }
 }

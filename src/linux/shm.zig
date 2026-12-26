@@ -1,5 +1,6 @@
-//! Wayland SHM software renderer backend with triple buffering, RAM glyph atlas,
-//! stripe-level dirty damage tracking, and subpixel RGB blending.
+//! Wayland SHM software renderer backend with triple buffering, RGBA glyph atlas
+//! (LCD subpixel + BGRA color emoji), premultiplied opacity, Kitty/Sixel image blitting,
+//! and stripe-level dirty damage tracking.
 const std = @import("std");
 const linux = std.os.linux;
 const c = @import("c");
@@ -11,6 +12,23 @@ const atlas_size = render.atlas_size;
 
 pub const DamageRect = struct { x: i32, y: i32, w: i32, h: i32 };
 
+pub const DrawImage = struct {
+    id: u32,
+    gen: u64,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+    rgba: []const u8,
+    z_index: i32,
+};
+
 const stripe_h: u32 = 16;
 
 const Slot = struct {
@@ -20,6 +38,7 @@ const Slot = struct {
     fd: linux.fd_t = -1,
     width: u32 = 0,
     height: u32 = 0,
+    alpha: bool = false,
     busy: bool = false,
     stripe_hash: []u64 = &.{},
     valid: bool = false,
@@ -52,17 +71,20 @@ pub const ShmGpu = struct {
     shm: *c.wl_shm,
     width: u32,
     height: u32,
+    opacity: f32 = 1.0,
+    opacity_cells: bool = false,
     atlas: []u8,
     slots: [3]Slot = @splat(.{}),
     last_slot: usize = 0,
     pending_damage: std.ArrayList(DamageRect) = .empty,
     stripe_lists_back: std.ArrayList(std.ArrayList(u32)) = .empty,
     stripe_lists_front: std.ArrayList(std.ArrayList(u32)) = .empty,
+    stripe_lists_img: std.ArrayList(std.ArrayList(u32)) = .empty,
     stripe_hashes: std.ArrayList(u64) = .empty,
     log_timer: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, shm: *c.wl_shm, width: u32, height: u32, log_timer: bool) !ShmGpu {
-        const atlas = try gpa.alloc(u8, atlas_size * atlas_size * 3);
+        const atlas = try gpa.alloc(u8, atlas_size * atlas_size * 4);
         @memset(atlas, 0);
         return .{
             .gpa = gpa,
@@ -80,9 +102,20 @@ pub const ShmGpu = struct {
         g.stripe_lists_back.deinit(g.gpa);
         for (g.stripe_lists_front.items) |*l| l.deinit(g.gpa);
         g.stripe_lists_front.deinit(g.gpa);
+        for (g.stripe_lists_img.items) |*l| l.deinit(g.gpa);
+        g.stripe_lists_img.deinit(g.gpa);
         g.stripe_hashes.deinit(g.gpa);
         g.pending_damage.deinit(g.gpa);
         g.gpa.free(g.atlas);
+    }
+
+    pub fn setOpacity(g: *ShmGpu, opacity: f32, opacity_cells: bool) void {
+        const clamped = std.math.clamp(opacity, 0.0, 1.0);
+        if (@abs(clamped - g.opacity) > 0.001 or opacity_cells != g.opacity_cells) {
+            g.opacity = clamped;
+            g.opacity_cells = opacity_cells;
+            for (&g.slots) |*s| s.valid = false;
+        }
     }
 
     pub fn resize(g: *ShmGpu, w: u32, h: u32) !void {
@@ -98,18 +131,13 @@ pub const ShmGpu = struct {
 
     pub fn upload(g: *ShmGpu, x: u32, y: u32, w: u32, h: u32, rgba: []const u8) void {
         for (0..h) |row| {
-            const dst_off = ((y + row) * atlas_size + x) * 3;
-            for (0..w) |col| {
-                const si = (row * w + col) * 4;
-                const di = dst_off + col * 3;
-                g.atlas[di] = rgba[si];
-                g.atlas[di + 1] = rgba[si + 1];
-                g.atlas[di + 2] = rgba[si + 2];
-            }
+            const dst_off = ((y + row) * atlas_size + x) * 4;
+            const src_off = row * w * 4;
+            @memcpy(g.atlas[dst_off..][0 .. w * 4], rgba[src_off..][0 .. w * 4]);
         }
     }
 
-    fn allocSlot(g: *ShmGpu, s: *Slot, stripes: usize) !void {
+    fn allocSlot(g: *ShmGpu, s: *Slot, stripes: usize, use_alpha: bool) !void {
         s.destroy(g.gpa);
         const stride = g.width * 4;
         const size: usize = @as(usize, stride) * g.height;
@@ -125,7 +153,8 @@ pub const ShmGpu = struct {
 
         const pool = c.wl_shm_create_pool(g.shm, fd, @intCast(size)) orelse return error.ShmPool;
         errdefer c.wl_shm_pool_destroy(pool);
-        const buf = c.wl_shm_pool_create_buffer(pool, 0, @intCast(g.width), @intCast(g.height), @intCast(stride), c.WL_SHM_FORMAT_XRGB8888) orelse return error.ShmBuffer;
+        const fmt: u32 = if (use_alpha) c.WL_SHM_FORMAT_ARGB8888 else c.WL_SHM_FORMAT_XRGB8888;
+        const buf = c.wl_shm_pool_create_buffer(pool, 0, @intCast(g.width), @intCast(g.height), @intCast(stride), fmt) orelse return error.ShmBuffer;
         _ = c.wl_buffer_add_listener(buf, &buffer_listener, s);
 
         const hashes = try g.gpa.alloc(u64, stripes);
@@ -138,6 +167,7 @@ pub const ShmGpu = struct {
             .fd = fd,
             .width = g.width,
             .height = g.height,
+            .alpha = use_alpha,
             .busy = false,
             .stripe_hash = hashes,
             .valid = false,
@@ -145,11 +175,12 @@ pub const ShmGpu = struct {
     }
 
     pub fn acquireBuffer(g: *ShmGpu) !*Slot {
+        const use_alpha = g.opacity < 0.999;
         const stripes = (g.height + stripe_h - 1) / stripe_h;
         for (&g.slots, 0..) |*s, idx| {
             if (s.busy) continue;
-            if (s.buf == null or s.width != g.width or s.height != g.height) {
-                try g.allocSlot(s, stripes);
+            if (s.buf == null or s.width != g.width or s.height != g.height or s.alpha != use_alpha) {
+                try g.allocSlot(s, stripes, use_alpha);
             }
             g.last_slot = idx;
             return s;
@@ -169,9 +200,11 @@ pub const ShmGpu = struct {
         while (g.stripe_lists_back.items.len < n) {
             try g.stripe_lists_back.append(g.gpa, .empty);
             try g.stripe_lists_front.append(g.gpa, .empty);
+            try g.stripe_lists_img.append(g.gpa, .empty);
         }
         for (g.stripe_lists_back.items[0..n]) |*l| l.clearRetainingCapacity();
         for (g.stripe_lists_front.items[0..n]) |*l| l.clearRetainingCapacity();
+        for (g.stripe_lists_img.items[0..n]) |*l| l.clearRetainingCapacity();
         try g.stripe_hashes.resize(g.gpa, n);
     }
 
@@ -180,13 +213,16 @@ pub const ShmGpu = struct {
     }
 
     pub fn present(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
+        return g.presentWithImages(bg, back, front, &.{});
+    }
+
+    pub fn presentWithImages(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
         const t0 = if (g.log_timer) nowNs() else 0;
         const slot = try g.acquireBuffer();
         const stripes: usize = (g.height + stripe_h - 1) / stripe_h;
         try g.ensureStripes(stripes);
         g.pending_damage.clearRetainingCapacity();
 
-        // Bucket quads by pixel stripe.
         for (back, 0..) |q, qi| {
             if (q.w == 0 or q.h == 0) continue;
             const y0 = @max(0, @as(i32, q.y));
@@ -205,9 +241,22 @@ pub const ShmGpu = struct {
             const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
             for (s0..s1 + 1) |si| try g.stripe_lists_front.items[si].append(g.gpa, @intCast(qi));
         }
+        for (images, 0..) |im, ii| {
+            if (im.dst_w <= 0 or im.dst_h <= 0) continue;
+            const y0 = @max(0, im.dst_y);
+            const y1 = @min(@as(i32, @intCast(g.height)), im.dst_y + im.dst_h);
+            if (y0 >= y1) continue;
+            const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
+            const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
+            for (s0..s1 + 1) |si| try g.stripe_lists_img.items[si].append(g.gpa, @intCast(ii));
+        }
 
         const pixels: [*]u32 = @ptrCast(@alignCast(slot.mem.ptr));
-        const bg_u32: u32 = (@as(u32, 0xff) << 24) | (@as(u32, bg.r) << 16) | (@as(u32, bg.g) << 8) | bg.b;
+        const bg_a: u32 = if (slot.alpha) @intFromFloat(@round(g.opacity * 255.0)) else 255;
+        const bg_r: u32 = (bg.r * bg_a + 127) / 255;
+        const bg_g: u32 = (bg.g * bg_a + 127) / 255;
+        const bg_b: u32 = (bg.b * bg_a + 127) / 255;
+        const bg_u32: u32 = (bg_a << 24) | (bg_r << 16) | (bg_g << 8) | bg_b;
         const w = g.width;
         const h = g.height;
 
@@ -218,6 +267,17 @@ pub const ShmGpu = struct {
             for (g.stripe_lists_back.items[si].items) |qi| hashQuad(&wh, back[qi]);
             wh.update(&.{0xaa});
             for (g.stripe_lists_front.items[si].items) |qi| hashQuad(&wh, front[qi]);
+            wh.update(&.{0x55});
+            for (g.stripe_lists_img.items[si].items) |ii| {
+                const im = images[ii];
+                wh.update(std.mem.asBytes(&im.id));
+                wh.update(std.mem.asBytes(&im.gen));
+                wh.update(std.mem.asBytes(&im.dst_x));
+                wh.update(std.mem.asBytes(&im.dst_y));
+                wh.update(std.mem.asBytes(&im.dst_w));
+                wh.update(std.mem.asBytes(&im.dst_h));
+                wh.update(std.mem.asBytes(&im.z_index));
+            }
             const sh = wh.final();
             g.stripe_hashes.items[si] = sh;
 
@@ -236,8 +296,14 @@ pub const ShmGpu = struct {
             if (run_start == null) run_start = sy0;
 
             @memset(pixels[sy0 * w .. sy1 * w], bg_u32);
-            for (g.stripe_lists_back.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, back[qi]);
-            for (g.stripe_lists_front.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, front[qi]);
+            for (g.stripe_lists_back.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, back[qi], bg, bg_a, true);
+            for (g.stripe_lists_img.items[si].items) |ii| {
+                if (images[ii].z_index < 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+            }
+            for (g.stripe_lists_front.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, front[qi], bg, bg_a, false);
+            for (g.stripe_lists_img.items[si].items) |ii| {
+                if (images[ii].z_index >= 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+            }
         }
         if (run_start) |rs| {
             try g.pending_damage.append(g.gpa, .{ .x = 0, .y = @intCast(rs), .w = @intCast(w), .h = @intCast(h - rs) });
@@ -246,8 +312,8 @@ pub const ShmGpu = struct {
 
         if (g.log_timer) {
             const elapsed_us = (nowNs() - t0) / 1000;
-            std.debug.print("frame rendered in {d} us (damage rects={d}, back={d}, front={d})\n", .{
-                elapsed_us, g.pending_damage.items.len, back.len, front.len,
+            std.debug.print("frame rendered in {d} us (damage rects={d}, back={d}, front={d}, imgs={d})\n", .{
+                elapsed_us, g.pending_damage.items.len, back.len, front.len, images.len,
             });
         }
     }
@@ -256,7 +322,52 @@ pub const ShmGpu = struct {
         return ((dst * (255 - a) + src * a + 128) * 257) >> 16;
     }
 
-    fn blitQuad(g: *const ShmGpu, pixels: [*]u32, fb_w: u32, sy0: u32, sy1: u32, q: Quad) void {
+    fn blitImage(g: *const ShmGpu, pixels: [*]u32, fb_w: u32, sy0: u32, sy1: u32, im: DrawImage) void {
+        _ = g;
+        if (im.dst_w <= 0 or im.dst_h <= 0 or im.img_w == 0 or im.img_h == 0) return;
+        const x0 = @max(0, im.dst_x);
+        const x1 = @min(@as(i32, @intCast(fb_w)), im.dst_x + im.dst_w);
+        const y0 = @max(@as(i32, @intCast(sy0)), im.dst_y);
+        const y1 = @min(@as(i32, @intCast(sy1)), im.dst_y + im.dst_h);
+        if (x0 >= x1 or y0 >= y1) return;
+
+        const sw = if (im.src_w > 0) @min(im.src_w, im.img_w -| im.src_x) else im.img_w -| im.src_x;
+        const sh = if (im.src_h > 0) @min(im.src_h, im.img_h -| im.src_y) else im.img_h -| im.src_y;
+        if (sw == 0 or sh == 0) return;
+
+        var y: i32 = y0;
+        while (y < y1) : (y += 1) {
+            const sy = im.src_y + @as(u32, @intCast(@divTrunc(@as(i64, y - im.dst_y) * sh, im.dst_h)));
+            if (sy >= im.img_h) continue;
+            const row_px = pixels[@as(u32, @intCast(y)) * fb_w ..];
+            var x: i32 = x0;
+            while (x < x1) : (x += 1) {
+                const sx = im.src_x + @as(u32, @intCast(@divTrunc(@as(i64, x - im.dst_x) * sw, im.dst_w)));
+                if (sx >= im.img_w) continue;
+                const si = (@as(usize, sy) * im.img_w + sx) * 4;
+                if (si + 4 > im.rgba.len) continue;
+                const sr: u32 = im.rgba[si];
+                const sg: u32 = im.rgba[si + 1];
+                const sb: u32 = im.rgba[si + 2];
+                const sa: u32 = im.rgba[si + 3];
+                if (sa == 0) continue;
+                const ux: u32 = @intCast(x);
+                if (sa == 255) {
+                    row_px[ux] = 0xff000000 | (sr << 16) | (sg << 8) | sb;
+                } else {
+                    const d = row_px[ux];
+                    const da = (d >> 24) & 0xff;
+                    const rr = blendChan((d >> 16) & 0xff, sr, sa);
+                    const rg = blendChan((d >> 8) & 0xff, sg, sa);
+                    const rb = blendChan(d & 0xff, sb, sa);
+                    const oa = sa + ((da * (255 - sa) + 127) / 255);
+                    row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
+                }
+            }
+        }
+    }
+
+    fn blitQuad(g: *const ShmGpu, pixels: [*]u32, fb_w: u32, sy0: u32, sy1: u32, q: Quad, bg_col: Rgb, bg_a: u32, is_back: bool) void {
         const x0: i32 = @max(0, @as(i32, q.x));
         const x1: i32 = @min(@as(i32, @intCast(fb_w)), @as(i32, q.x) + @as(i32, q.w));
         const y0: i32 = @max(@as(i32, @intCast(sy0)), @as(i32, q.y));
@@ -272,9 +383,14 @@ pub const ShmGpu = struct {
 
         switch (q.kind) {
             .solid => {
+                const translucent = bg_a < 255 and ((is_back and g.opacity_cells) or (fg_r == bg_col.r and fg_g == bg_col.g and fg_b == bg_col.b));
+                const fill = if (translucent)
+                    (bg_a << 24) | (((fg_r * bg_a + 127) / 255) << 16) | (((fg_g * bg_a + 127) / 255) << 8) | ((fg_b * bg_a + 127) / 255)
+                else
+                    col_u32;
                 var y: u32 = @intCast(y0);
                 while (y < @as(u32, @intCast(y1))) : (y += 1) {
-                    @memset(pixels[y * fb_w + ux0 .. y * fb_w + ux1], col_u32);
+                    @memset(pixels[y * fb_w + ux0 .. y * fb_w + ux1], fill);
                 }
             },
             .glyph => {
@@ -287,7 +403,7 @@ pub const ShmGpu = struct {
                     while (x < x1) : (x += 1) {
                         const u: u32 = @intCast(@as(i32, q.u) + (x - @as(i32, q.x)));
                         if (u >= atlas_size) continue;
-                        const ai = (v * atlas_size + u) * 3;
+                        const ai = (v * atlas_size + u) * 4;
                         const ar: u32 = g.atlas[ai];
                         const ag: u32 = g.atlas[ai + 1];
                         const ab: u32 = g.atlas[ai + 2];
@@ -297,13 +413,44 @@ pub const ShmGpu = struct {
                             row_px[ux] = col_u32;
                         } else {
                             const d = row_px[ux];
-                            const dr = (d >> 16) & 0xff;
-                            const dg = (d >> 8) & 0xff;
-                            const db = d & 0xff;
-                            const rr = blendChan(dr, fg_r, ar);
-                            const rg = blendChan(dg, fg_g, ag);
-                            const rb = blendChan(db, fg_b, ab);
-                            row_px[ux] = 0xff000000 | (rr << 16) | (rg << 8) | rb;
+                            const da = (d >> 24) & 0xff;
+                            const amax = @max(ar, @max(ag, ab));
+                            const rr = blendChan((d >> 16) & 0xff, fg_r, ar);
+                            const rg = blendChan((d >> 8) & 0xff, fg_g, ag);
+                            const rb = blendChan(d & 0xff, fg_b, ab);
+                            const oa = if (da == 255) 255 else amax + ((da * (255 - amax) + 127) / 255);
+                            row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
+                        }
+                    }
+                }
+            },
+            .color_glyph => {
+                var y: i32 = y0;
+                while (y < y1) : (y += 1) {
+                    const v: u32 = @intCast(@as(i32, q.v) + (y - @as(i32, q.y)));
+                    if (v >= atlas_size) continue;
+                    const row_px = pixels[@as(u32, @intCast(y)) * fb_w ..];
+                    var x: i32 = x0;
+                    while (x < x1) : (x += 1) {
+                        const u: u32 = @intCast(@as(i32, q.u) + (x - @as(i32, q.x)));
+                        if (u >= atlas_size) continue;
+                        const ai = (v * atlas_size + u) * 4;
+                        const sr: u32 = g.atlas[ai];
+                        const sg: u32 = g.atlas[ai + 1];
+                        const sb: u32 = g.atlas[ai + 2];
+                        const sa: u32 = g.atlas[ai + 3];
+                        if (sa == 0) continue;
+                        const ux: u32 = @intCast(x);
+                        if (sa == 255) {
+                            row_px[ux] = 0xff000000 | (sr << 16) | (sg << 8) | sb;
+                        } else {
+                            const d = row_px[ux];
+                            const da = (d >> 24) & 0xff;
+                            const rr = blendChan((d >> 16) & 0xff, sr, sa);
+                            const rg = blendChan((d >> 8) & 0xff, sg, sa);
+                            const rb = blendChan(d & 0xff, sb, sa);
+                            const oa = sa + ((da * (255 - sa) + 127) / 255);
+                            row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
                         }
                     }
                 }
@@ -340,10 +487,12 @@ pub const ShmGpu = struct {
                         } else {
                             const a: u32 = @intFromFloat(cov * 255.0);
                             const d = row_px[ux];
+                            const da = (d >> 24) & 0xff;
                             const rr = blendChan((d >> 16) & 0xff, fg_r, a);
                             const rg = blendChan((d >> 8) & 0xff, fg_g, a);
                             const rb = blendChan(d & 0xff, fg_b, a);
-                            row_px[ux] = 0xff000000 | (rr << 16) | (rg << 8) | rb;
+                            const oa = if (da == 255) 255 else a + ((da * (255 - a) + 127) / 255);
+                            row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
                         }
                     }
                 }

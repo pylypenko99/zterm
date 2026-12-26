@@ -1,9 +1,10 @@
 //! Active screen (L2-hot contiguous cells) plus compact FIFO scrollback chunks.
 //! Scrolling rotates the small screen ring instead of copying cells.
 const std = @import("std");
-const Cell = @import("cell.zig").Cell;
+const cell_mod = @import("cell.zig");
+const Cell = cell_mod.Cell;
 
-pub const Mark = enum(u8) { none, prompt, command, output };
+pub const Mark = enum(u8) { none, prompt, command, output, done };
 
 pub const Row = struct {
     cells: []Cell,
@@ -386,6 +387,65 @@ pub const Grid = struct {
             }
         }
         return null;
+    }
+
+    /// Returns `[start_abs, end_abs)` for the most recent command's output (OSC 133).
+    pub fn lastCommandOutputRange(g: *const Grid) ?[2]usize {
+        if (g.len == 0) return null;
+        // Prefer explicit OSC 133 C (.output) marker.
+        var i = g.len;
+        while (i > 0) {
+            i -= 1;
+            if (g.abs(i).mark == .output) {
+                var end = i + 1;
+                while (end < g.len) : (end += 1) {
+                    const m = g.abs(end).mark;
+                    if (m == .prompt or m == .done) break;
+                }
+                while (end > i + 1 and contentLen(g.abs(end - 1)) == 0) end -= 1;
+                return .{ i, end };
+            }
+        }
+        // Fallback: lines between the previous two prompt marks.
+        const last_p = g.findPrompt(g.len, false) orelse return null;
+        const prev_p = g.findPrompt(last_p, false) orelse return null;
+        const start = prev_p + 1;
+        if (start >= last_p) return null;
+        var end = last_p;
+        while (end > start and contentLen(g.abs(end - 1)) == 0) end -= 1;
+        return if (end > start) .{ start, end } else null;
+    }
+
+    /// Extracts UTF-8 text (including combining marks) across `[start_abs, end_abs)`.
+    pub fn extractRangeText(
+        g: *const Grid,
+        extras: *const cell_mod.Extras,
+        start_abs: usize,
+        end_abs: usize,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+    ) !void {
+        const hi = @min(end_abs, g.len);
+        if (start_abs >= hi) return;
+        var r = start_abs;
+        while (r < hi) : (r += 1) {
+            const row_ptr = g.abs(r);
+            const n = if (row_ptr.wrapped) g.cols else contentLen(row_ptr);
+            var utf8: [4]u8 = undefined;
+            for (0..n) |x| {
+                const c = row_ptr.cellAt(x);
+                if (c.flags.tail or c.flags.filler) continue;
+                const cp: u21 = if (c.cp == 0) ' ' else @intCast(c.cp);
+                const len = std.unicode.utf8Encode(cp, &utf8) catch continue;
+                try out.appendSlice(gpa, utf8[0..len]);
+                if (c.extra != 0) for (extras.get(c.extra).combining) |m| {
+                    if (m == 0) break;
+                    const mlen = std.unicode.utf8Encode(@intCast(m), &utf8) catch continue;
+                    try out.appendSlice(gpa, utf8[0..mlen]);
+                };
+            }
+            if (!row_ptr.wrapped and r + 1 < hi) try out.append(gpa, '\n');
+        }
     }
 
     /// Resizes, rewrapping logical lines when `reflow` is set. `cur` follows its cell.

@@ -1,0 +1,97 @@
+//! Unified Linux renderer backend wrapping either `ShmGpu` (default, ultra-light)
+//! or optional `EglGpu` (hardware GLES2 when requested via `--renderer=gpu|auto`).
+const std = @import("std");
+const c = @import("c");
+const core = @import("core");
+const config = @import("config");
+const render = @import("render");
+const shm = @import("shm.zig");
+const egl = @import("egl.zig");
+
+pub const DamageRect = shm.DamageRect;
+pub const DrawImage = shm.DrawImage;
+
+pub const LinuxGpu = union(enum) {
+    shm: shm.ShmGpu,
+    egl: egl.EglGpu,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        mode: config.RendererMode,
+        wl_dpy: *c.wl_display,
+        wl_surf: *c.wl_surface,
+        wl_shm: *c.wl_shm,
+        w: u32,
+        h: u32,
+        log_timer: bool,
+    ) !LinuxGpu {
+        if (mode == .gpu or mode == .auto) {
+            if (egl.EglGpu.init(gpa, wl_dpy, wl_surf, w, h)) |eg| {
+                return .{ .egl = eg };
+            } else |err| {
+                std.log.warn("EGL backend unavailable ({t}), falling back to wl_shm", .{err});
+            }
+        }
+        return .{ .shm = try shm.ShmGpu.init(gpa, wl_shm, w, h, log_timer) };
+    }
+
+    pub fn deinit(g: *LinuxGpu) void {
+        switch (g.*) {
+            .shm => |*s| s.deinit(),
+            .egl => |*e| e.deinit(),
+        }
+    }
+
+    pub fn isEgl(g: *const LinuxGpu) bool {
+        return g.* == .egl;
+    }
+
+    pub fn getWidth(g: *const LinuxGpu) u32 {
+        return switch (g.*) {
+            .shm => |*s| s.width,
+            .egl => |*e| e.width,
+        };
+    }
+
+    pub fn getHeight(g: *const LinuxGpu) u32 {
+        return switch (g.*) {
+            .shm => |*s| s.height,
+            .egl => |*e| e.height,
+        };
+    }
+
+    pub fn setOpacity(g: *LinuxGpu, opacity: f32, opacity_cells: bool) void {
+        switch (g.*) {
+            .shm => |*s| s.setOpacity(opacity, opacity_cells),
+            .egl => |*e| e.setOpacity(opacity, opacity_cells),
+        }
+    }
+
+    pub fn resize(g: *LinuxGpu, w: u32, h: u32) !void {
+        switch (g.*) {
+            .shm => |*s| try s.resize(w, h),
+            .egl => |*e| try e.resize(w, h),
+        }
+    }
+
+    pub fn upload(g: *LinuxGpu, x: u32, y: u32, w: u32, h: u32, rgba: []const u8) void {
+        switch (g.*) {
+            .shm => |*s| s.upload(x, y, w, h, rgba),
+            .egl => |*e| e.upload(x, y, w, h, rgba),
+        }
+    }
+
+    pub fn present(g: *LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad) !void {
+        switch (g.*) {
+            .shm => |*s| try s.present(bg, back, front),
+            .egl => |*e| try e.present(bg, back, front),
+        }
+    }
+
+    pub fn presentWithImages(g: *LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad, images: []const DrawImage) !void {
+        switch (g.*) {
+            .shm => |*s| try s.presentWithImages(bg, back, front, images),
+            .egl => |*e| try e.presentWithImages(bg, back, front, images),
+        }
+    }
+};

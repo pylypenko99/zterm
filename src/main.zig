@@ -13,6 +13,7 @@ const Config = config.Config;
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 extern "user32" fn LoadCursorW(?*anyopaque, usize) callconv(.winapi) c.HCURSOR;
+extern "user32" fn SetLayeredWindowAttributes(c.HWND, c.COLORREF, c.BYTE, c.DWORD) callconv(.winapi) c.WINBOOL;
 
 const App = struct {
     gpa: std.mem.Allocator,
@@ -118,6 +119,11 @@ const App = struct {
             _ = c.SetWindowTextW(a.hwnd, w.ptr);
         }
         if (e.clipboard_set) a.setClipboard(a.state.term.clipboard.items);
+        if (e.notification and a.state.cfg.modules.notifications.enabled) {
+            if (!a.state.cfg.modules.notifications.only_unfocused or !a.state.focused) {
+                _ = c.MessageBeep(0);
+            }
+        }
     }
 
     fn setClipboard(a: *App, text: []const u8) void {
@@ -142,9 +148,14 @@ const App = struct {
         const text = std.unicode.utf16LeToUtf8Alloc(a.gpa, std.mem.span(src)) catch return;
         defer a.gpa.free(text);
         a.acquire();
+        const safe = a.state.submitPaste(text);
         const bracketed = a.state.term.modes.bracketed_paste;
-        a.state.resetToBottom();
+        if (safe) a.state.resetToBottom();
         a.unlock();
+        if (!safe) {
+            a.redraw();
+            return;
+        }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a.gpa);
         appmod.State.formatPaste(a.gpa, text, bracketed, &out) catch return;
@@ -161,9 +172,61 @@ const App = struct {
         if (ok) a.setClipboard(out.items);
     }
 
+    fn applyOpacity(a: *App) void {
+        const eff_op = if (a.state.cfg.modules.appearance.enabled) a.state.cfg.opacity else 1.0;
+        a.renderer.gpu.opacity = eff_op;
+        if (!a.state.cfg.blur) {
+            const ex = c.GetWindowLongPtrW(a.hwnd, c.GWL_EXSTYLE);
+            if (eff_op < 0.999) {
+                _ = c.SetWindowLongPtrW(a.hwnd, c.GWL_EXSTYLE, ex | c.WS_EX_LAYERED);
+                _ = SetLayeredWindowAttributes(a.hwnd, 0, @intFromFloat(@round(eff_op * 255.0)), 2);
+            } else if ((ex & c.WS_EX_LAYERED) != 0) {
+                _ = c.SetWindowLongPtrW(a.hwnd, c.GWL_EXSTYLE, ex & ~@as(c.LONG_PTR, c.WS_EX_LAYERED));
+            }
+        }
+    }
+
     fn applyEffects(a: *App, fx: *appmod.Effects) void {
         if (fx.write_len > 0) a.pty.write(fx.writeSlice());
         if (fx.copy) a.copy();
+        if (fx.copyText()) |txt| a.setClipboard(txt);
+        if (fx.copy_last_output) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a.gpa);
+            a.acquire();
+            const ok = a.state.extractLastOutput(a.gpa, &out) catch false;
+            a.unlock();
+            if (ok) a.setClipboard(out.items);
+        }
+        if (fx.confirm_paste_raw or fx.confirm_paste_flat) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a.gpa);
+            a.acquire();
+            const ok = if (a.state.takePendingPaste(a.gpa, fx.confirm_paste_flat, &out)) true else |_| false;
+            a.state.resetToBottom();
+            a.unlock();
+            if (ok) a.pty.write(out.items);
+            a.redraw();
+        }
+        if (fx.toggle_theme) {
+            var tfx: appmod.Effects = .{};
+            a.acquire();
+            a.state.toggleTheme(&tfx);
+            a.unlock();
+            if (tfx.write_len > 0) a.pty.write(tfx.writeSlice());
+            a.redraw();
+        }
+        if (fx.reload_config) a.checkConfig();
+        if (fx.opacity_delta != 0) {
+            a.state.cfg.opacity = std.math.clamp(a.state.cfg.opacity + fx.opacity_delta, 0.10, 1.0);
+            a.applyOpacity();
+            a.redraw();
+        }
+        if (fx.opacity_reset) {
+            a.state.cfg.opacity = a.state.cfg.modules.appearance.opacity;
+            a.applyOpacity();
+            a.redraw();
+        }
         if (fx.paste) a.paste();
         if (fx.font_size) |sz| a.setFontSize(sz);
         if (fx.fullscreen) a.toggleFullscreen();
@@ -180,7 +243,7 @@ const App = struct {
             }
         }
         if (fx.quit) _ = c.DestroyWindow(a.hwnd);
-        if (fx.open_url) |uri| a.openLink(uri);
+        if (fx.openUrl()) |uri| a.openLink(uri);
         if (fx.command) |argv| a.launch(argv);
         if (fx.redraw) a.redraw();
     }
@@ -443,6 +506,13 @@ const App = struct {
                 a.render();
             },
             c.WM_ERASEBKGND => return 1,
+            c.WM_SETCURSOR => if ((@as(usize, @bitCast(lp)) & 0xffff) == c.HTCLIENT) {
+                a.acquire();
+                const over_url = a.state.hovered_url != null;
+                a.unlock();
+                _ = c.SetCursor(LoadCursorW(null, if (over_url) 32649 else 32513));
+                return 1;
+            } else return null,
             c.WM_CHAR => a.char(@truncate(wp), false),
             c.WM_SYSCHAR => if (wp == ' ') return null else a.char(@truncate(wp), true),
             c.WM_MOUSEWHEEL => a.wheelMoved(@as(i16, @bitCast(@as(u16, @truncate(wp >> 16)))), lp),
@@ -521,7 +591,7 @@ pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     const sys: config.System = .{ .io = init.io, .env = init.environ_map };
     const path = try config.defaultPath(gpa, sys);
-    const cfg = config.load(arena.allocator(), sys, path) catch Config{};
+    const cfg = config.loadOrDefault(arena.allocator(), sys, path);
     const title = try std.unicode.utf8ToUtf16LeAllocZ(gpa, cfg.title);
     _ = c.SetProcessDpiAwarenessContext(@ptrFromInt(@as(usize, @bitCast(@as(isize, -4)))));
 
@@ -538,6 +608,11 @@ pub fn main(init: std.process.Init) !void {
     if (hwnd == null) return error.CreateWindow;
     var dark: c.WINBOOL = 1;
     _ = c.DwmSetWindowAttribute(hwnd, 20, &dark, @sizeOf(c.WINBOOL));
+    if (cfg.modules.appearance.enabled and (cfg.blur or cfg.opacity < 1.0)) {
+        // Windows 11 DWMWA_SYSTEMBACKDROP_TYPE (38): 3 = Acrylic, 2 = Mica.
+        var backdrop: c_int = if (cfg.blur) 3 else 2;
+        _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(c_int));
+    }
 
     const dpi = c.GetDpiForWindow(hwnd);
     const font = try Font.init(gpa, cfg.font_family, fontPixels(cfg.font_size, dpi));
@@ -585,6 +660,7 @@ pub fn main(init: std.process.Init) !void {
     const h = c.CreateThread(null, 0, App.reader, &app, 0, null);
     if (h == null) return error.Thread;
     app_live = true;
+    app.applyOpacity();
     _ = c.ShowWindow(hwnd, if (cfg.start_maximized) c.SW_MAXIMIZE else c.SW_SHOWDEFAULT);
     if (cfg.start_fullscreen) app.toggleFullscreen();
     _ = c.SetTimer(hwnd, 1, cfg.blink_interval, null);

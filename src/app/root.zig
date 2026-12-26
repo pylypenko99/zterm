@@ -5,6 +5,8 @@ const core = @import("core");
 const input = @import("input");
 const config = @import("config");
 const render = @import("render");
+pub const mux = @import("mux.zig");
+pub const palette_ui = @import("palette_ui.zig");
 
 const Terminal = core.terminal.Terminal;
 const Parser = core.parser.Parser;
@@ -20,18 +22,72 @@ pub const Effects = struct {
     write_len: usize = 0,
     redraw: bool = false,
     copy: bool = false,
+    primary_copy: bool = false,
     paste: bool = false,
+    primary_paste: bool = false,
+    confirm_paste_raw: bool = false,
+    confirm_paste_flat: bool = false,
+    copy_last_output: bool = false,
+    pipe_last_output: bool = false,
+    pipe_scrollback: bool = false,
+    toggle_theme: bool = false,
+    reload_config: bool = false,
+    new_tab: bool = false,
+    close_pane: bool = false,
+    next_tab: bool = false,
+    prev_tab: bool = false,
+    split_horizontal: bool = false,
+    split_vertical: bool = false,
+    focus_pane: ?mux.FocusDir = null,
+    toggle_pane_zoom: bool = false,
+    opacity_delta: f32 = 0,
+    opacity_reset: bool = false,
     font_size: ?f32 = null,
     fullscreen: bool = false,
     maximize: bool = false,
     minimize: bool = false,
     new_window: bool = false,
     quit: bool = false,
-    open_url: ?[]const u8 = null,
+    url_buf: [2048]u8 = undefined,
+    url_len: usize = 0,
+    copy_buf: [2048]u8 = undefined,
+    copy_len: usize = 0,
+    path_buf: [512]u8 = undefined,
+    path_len: usize = 0,
     command: ?[]const []const u8 = null,
     chars: ?[]const u8 = null,
     /// True if the input should be forwarded to the OS text-input path (e.g. IME / char event).
     unhandled: bool = false,
+
+    pub fn openUrl(e: *const Effects) ?[]const u8 {
+        return if (e.url_len > 0) e.url_buf[0..e.url_len] else null;
+    }
+
+    pub fn setOpenUrl(e: *Effects, uri: []const u8) void {
+        if (uri.len == 0 or uri.len > e.url_buf.len) return;
+        @memcpy(e.url_buf[0..uri.len], uri);
+        e.url_len = uri.len;
+    }
+
+    pub fn copyText(e: *const Effects) ?[]const u8 {
+        return if (e.copy_len > 0) e.copy_buf[0..e.copy_len] else null;
+    }
+
+    pub fn setCopyText(e: *Effects, txt: []const u8) void {
+        if (txt.len == 0 or txt.len > e.copy_buf.len) return;
+        @memcpy(e.copy_buf[0..txt.len], txt);
+        e.copy_len = txt.len;
+    }
+
+    pub fn openPath(e: *const Effects) ?[]const u8 {
+        return if (e.path_len > 0) e.path_buf[0..e.path_len] else null;
+    }
+
+    pub fn setOpenPath(e: *Effects, p: []const u8) void {
+        if (p.len == 0 or p.len > e.path_buf.len) return;
+        @memcpy(e.path_buf[0..p.len], p);
+        e.path_len = p.len;
+    }
 
     pub fn writeSlice(e: *Effects) []const u8 {
         return e.write_buf[0..e.write_len];
@@ -43,6 +99,8 @@ pub const Effects = struct {
         e.write_len += bytes.len;
     }
 };
+
+pub const HintsMode = enum(u8) { off, urls, quick_select };
 
 pub const MouseEventKind = enum { press, release, motion };
 
@@ -68,19 +126,88 @@ pub const State = struct {
     vi_pos: Point = .{ .row = 0, .x = 0 },
     vi_select: bool = false,
     search: Search = .{},
+    hovered_url: ?core.url.Span = null,
+    hovered_uri: std.ArrayList(u8) = .empty,
+    press_focused: bool = false,
+    press_had_selection: bool = false,
+    press_url_span: ?core.url.Span = null,
+    hints_active: bool = false,
+    hints_mode: HintsMode = .off,
+    hints_gen: u64 = 0,
+    visible_hits: std.ArrayList(core.hints.Hit) = .empty,
+    render_hints: std.ArrayList(core.url.Hint) = .empty,
+    palette: palette_ui.Palette = .{},
+    pending_paste_active: bool = false,
+    pending_paste: std.ArrayList(u8) = .empty,
+    pending_paste_lines: usize = 0,
+    overlay_gen: u64 = 0,
+    overlay_buf: render.Overlay = .{ .title = "" },
+    overlay_items_buf: [10]render.OverlayItem = undefined,
+    overlay_prompt_buf: [256]u8 = undefined,
+    overlay_title_buf: [128]u8 = undefined,
+    cmd_start_ms: u64 = 0,
+    notify_buf: [128]u8 = undefined,
+    dark_palette: core.palette.Palette = .{},
+    light_palette: core.palette.Palette = core.palette.lightDefault(),
     status_buf: [256]u8 = undefined,
 
     pub fn init(gpa: std.mem.Allocator, cfg: Config) !State {
-        return .{
+        var term = try Terminal.init(gpa, cfg.cols, cfg.lines, cfg.history);
+        const light = cfg.colors_light orelse core.palette.lightDefault();
+        const is_dark = cfg.modules.theme.mode == .dark;
+        term.is_dark = is_dark;
+        term.base_colors = if (is_dark) cfg.colors else light;
+        term.colors = term.base_colors;
+        var s: State = .{
             .gpa = gpa,
             .cfg = cfg,
             .font_size = cfg.font_size,
-            .term = try Terminal.init(gpa, cfg.cols, cfg.lines, cfg.history),
+            .term = term,
             .parser = .{ .gpa = gpa },
+            .dark_palette = cfg.colors,
+            .light_palette = light,
         };
+        s.syncModules();
+        return s;
+    }
+
+    /// Applies `s.cfg.modules` to terminal feature flags and clears state of newly disabled modules.
+    pub fn syncModules(s: *State) void {
+        const m = s.cfg.modules;
+        s.term.features = .{
+            .osc8 = m.links.enabled and m.links.osc8,
+            .osc9 = m.notifications.enabled and m.notifications.osc9,
+            .osc99 = m.notifications.enabled and m.notifications.osc99,
+            .osc777 = m.notifications.enabled and m.notifications.osc777,
+            .progress_bar = m.notifications.enabled and m.notifications.progress_bar,
+            .shell_integration = m.shell_integration.enabled,
+            .kitty_graphics = m.graphics.enabled and m.graphics.kitty,
+            .sixel = m.graphics.enabled and m.graphics.sixel,
+            .color_scheme_reporting = m.theme.enabled and m.theme.color_scheme_reporting,
+            .kitty_keyboard = m.kitty_keyboard.enabled,
+        };
+        s.term.graphics.max_bytes = @as(usize, @max(1, m.graphics.max_memory_mb)) << 20;
+        if (!m.links.enabled) s.clearHover();
+        if (!m.hints.enabled) s.exitUrlHints();
+        if (!m.search.enabled and s.search.active) s.exitSearch(false);
+        if (!m.vi_mode.enabled and s.vi_mode) {
+            s.vi_mode = false;
+            s.vi_select = false;
+        }
+        if (!m.command_palette.enabled and s.palette.active) s.palette.close();
+        if (!m.paste_guard.enabled and s.pending_paste_active) {
+            s.pending_paste.clearRetainingCapacity();
+            s.pending_paste_active = false;
+        }
     }
 
     pub fn deinit(s: *State) void {
+        core.hints.clearHits(s.gpa, &s.visible_hits);
+        s.visible_hits.deinit(s.gpa);
+        s.render_hints.deinit(s.gpa);
+        s.palette.deinit(s.gpa);
+        s.pending_paste.deinit(s.gpa);
+        s.hovered_uri.deinit(s.gpa);
         s.search.deinit(s.gpa);
         s.parser.deinit();
         s.term.deinit();
@@ -116,8 +243,153 @@ pub const State = struct {
         if (cols == s.term.main.cols and lines == s.term.main.lines) return false;
         try s.term.resize(cols, lines);
         s.selection = null;
+        s.clearHover();
+        s.exitUrlHints();
         s.offset = @min(s.offset, s.term.screen().history());
         return true;
+    }
+
+    pub fn clearHover(s: *State) void {
+        s.hovered_url = null;
+        s.hovered_uri.clearRetainingCapacity();
+    }
+
+    pub fn enterUrlHints(s: *State) void {
+        s.enterHints(.urls);
+    }
+
+    pub fn enterHints(s: *State, mode: HintsMode) void {
+        if (!s.cfg.modules.hints.enabled) return;
+        const g = s.term.screen();
+        const first_abs = g.history() - @min(s.offset, g.history());
+        const filter: core.hints.Filter = if (mode == .urls) .urls_only else .all;
+        const hm = s.cfg.modules.hints;
+        const opts: core.hints.Options = .{
+            .urls = hm.urls,
+            .paths = hm.paths,
+            .git_sha = hm.git_sha,
+            .ips = hm.ips,
+            .uuids = hm.uuids,
+            .alphabet = hm.alphabet,
+        };
+        core.hints.collectWithOptions(s.gpa, &s.term, first_abs, g.lines, filter, opts, &s.visible_hits) catch return;
+        if (s.visible_hits.items.len == 0) {
+            s.exitUrlHints();
+            return;
+        }
+        s.render_hints.clearRetainingCapacity();
+        for (s.visible_hits.items) |h| {
+            s.render_hints.append(s.gpa, .{ .label = h.label, .span = h.span }) catch break;
+        }
+        s.hints_active = true;
+        s.hints_mode = mode;
+        s.hints_gen +%= 1;
+    }
+
+    pub fn exitUrlHints(s: *State) void {
+        if (!s.hints_active and s.render_hints.items.len == 0) return;
+        s.hints_active = false;
+        s.hints_mode = .off;
+        core.hints.clearHits(s.gpa, &s.visible_hits);
+        s.render_hints.clearRetainingCapacity();
+        s.hints_gen +%= 1;
+    }
+
+    pub fn toggleTheme(s: *State, out: ?*Effects) void {
+        const next_dark = !s.term.is_dark;
+        s.setTheme(next_dark, out);
+    }
+
+    pub fn setTheme(s: *State, dark: bool, out: ?*Effects) void {
+        const pal = if (dark) s.dark_palette else s.light_palette;
+        s.term.base_colors = pal;
+        s.term.colors = pal;
+        s.term.setColorScheme(dark);
+        if (out) |fx| {
+            if (s.term.reply.items.len > 0) {
+                fx.appendWrite(s.term.reply.items);
+                s.term.reply.clearRetainingCapacity();
+            }
+            fx.redraw = true;
+        }
+    }
+
+    pub fn extractLastOutput(s: *State, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !bool {
+        const g = s.term.screen();
+        const rng = g.lastCommandOutputRange() orelse return false;
+        try g.extractRangeText(&s.term.extras, rng[0], rng[1], gpa, out);
+        return out.items.len > 0;
+    }
+
+    pub fn extractScrollback(s: *State, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !bool {
+        const g = s.term.screen();
+        if (g.len == 0) return false;
+        try g.extractRangeText(&s.term.extras, 0, g.len, gpa, out);
+        return out.items.len > 0;
+    }
+
+    /// Checks whether pasted text is safe to send immediately.
+    /// Returns false if confirmation overlay was activated (unsafe multi-line paste without bracketed paste).
+    pub fn submitPaste(s: *State, text: []const u8) bool {
+        if (text.len == 0) return true;
+        if (!s.cfg.modules.paste_guard.enabled or !s.cfg.modules.paste_guard.confirm_multiline or s.term.modes.bracketed_paste) return true;
+        var newlines: usize = 0;
+        for (text, 0..) |b, i| {
+            if (b == '\n' or (b == '\r' and (i + 1 >= text.len or text[i + 1] != '\n'))) newlines += 1;
+        }
+        if (newlines == 0) return true;
+        s.pending_paste.clearRetainingCapacity();
+        s.pending_paste.appendSlice(s.gpa, text) catch return true;
+        s.pending_paste_lines = newlines + 1;
+        s.pending_paste_active = true;
+        s.overlay_gen +%= 1;
+        return false;
+    }
+
+    pub fn takePendingPaste(s: *State, gpa: std.mem.Allocator, flatten: bool, out: *std.ArrayList(u8)) !void {
+        defer {
+            s.pending_paste.clearRetainingCapacity();
+            s.pending_paste_active = false;
+            s.overlay_gen +%= 1;
+        }
+        const bracketed = s.term.modes.bracketed_paste;
+        if (flatten) {
+            var flat: std.ArrayList(u8) = .empty;
+            defer flat.deinit(gpa);
+            for (s.pending_paste.items, 0..) |b, i| {
+                if (b == '\r') {
+                    try flat.append(gpa, ' ');
+                } else if (b == '\n') {
+                    if (i == 0 or s.pending_paste.items[i - 1] != '\r') try flat.append(gpa, ' ');
+                } else if (b != 0x1b) {
+                    try flat.append(gpa, b);
+                }
+            }
+            try formatPaste(gpa, flat.items, bracketed, out);
+        } else {
+            try formatPaste(gpa, s.pending_paste.items, bracketed, out);
+        }
+    }
+
+    /// Tracks OSC 133 command start/finish timing and emits a notification summary when a slow command ends unfocused.
+    pub fn pollCommandTiming(s: *State, now_ms: u64, cmd_started: bool, cmd_finished: bool) ?[2][]const u8 {
+        if (!s.cfg.modules.notifications.enabled) return null;
+        if (cmd_started) s.cmd_start_ms = now_ms;
+        if (cmd_finished and s.cmd_start_ms > 0) {
+            const elapsed_ms = now_ms -% s.cmd_start_ms;
+            s.cmd_start_ms = 0;
+            const threshold_ms: u64 = @as(u64, s.cfg.modules.notifications.long_command_sec) * 1000;
+            const focus_ok = !s.cfg.modules.notifications.only_unfocused or !s.focused;
+            if (focus_ok and elapsed_ms >= threshold_ms) {
+                const secs = elapsed_ms / 1000;
+                const body = if (s.term.last_exit_code) |code|
+                    std.fmt.bufPrint(&s.notify_buf, "exit {d} after {d}s", .{ code, secs }) catch "command finished"
+                else
+                    std.fmt.bufPrint(&s.notify_buf, "finished after {d}s", .{secs}) catch "command finished";
+                return .{ "Command finished", body };
+            }
+        }
+        return null;
     }
 
     pub fn resetToBottom(s: *State) void {
@@ -128,7 +400,9 @@ pub const State = struct {
 
     pub fn scroll(s: *State, delta: i64) void {
         const h: i64 = @intCast(s.term.screen().history());
-        s.offset = @intCast(std.math.clamp(@as(i64, @intCast(s.offset)) + delta, 0, h));
+        const next: usize = @intCast(std.math.clamp(@as(i64, @intCast(s.offset)) + delta, 0, h));
+        if (next != s.offset) s.clearHover();
+        s.offset = next;
     }
 
     /// Scrolls so that `row_id` (absolute `evicted + index`) is visible inside the viewport.
@@ -251,11 +525,11 @@ pub const State = struct {
                 s.scroll(std.math.minInt(i32));
                 out.redraw = true;
             },
-            .scroll_prev_prompt => {
+            .scroll_prev_prompt => if (s.cfg.modules.shell_integration.enabled and s.cfg.modules.shell_integration.prompt_jumps) {
                 s.scrollPrompt(false);
                 out.redraw = true;
             },
-            .scroll_next_prompt => {
+            .scroll_next_prompt => if (s.cfg.modules.shell_integration.enabled and s.cfg.modules.shell_integration.prompt_jumps) {
                 s.scrollPrompt(true);
                 out.redraw = true;
             },
@@ -268,17 +542,81 @@ pub const State = struct {
                 s.selection = null;
                 out.redraw = true;
             },
-            .toggle_vi_mode => {
+            .toggle_vi_mode => if (s.cfg.modules.vi_mode.enabled) {
                 s.toggleVi();
                 out.redraw = true;
             },
-            .search_forward => {
+            .search_forward => if (s.cfg.modules.search.enabled) {
                 s.enterSearch(.forward);
                 out.redraw = true;
             },
-            .search_backward => {
+            .search_backward => if (s.cfg.modules.search.enabled) {
                 s.enterSearch(.backward);
                 out.redraw = true;
+            },
+            .show_urls => if (s.cfg.modules.hints.enabled) {
+                s.enterHints(.urls);
+                out.redraw = true;
+            },
+            .quick_select => if (s.cfg.modules.hints.enabled) {
+                s.enterHints(.quick_select);
+                out.redraw = true;
+            },
+            .command_palette => if (s.cfg.modules.command_palette.enabled) {
+                s.palette.open(s.gpa);
+                s.overlay_gen +%= 1;
+                out.redraw = true;
+            },
+            .copy_last_output => if (s.cfg.modules.shell_integration.enabled and s.cfg.modules.shell_integration.copy_last_output) {
+                out.copy_last_output = true;
+            },
+            .pipe_last_output => if (s.cfg.modules.shell_integration.enabled and s.cfg.modules.shell_integration.copy_last_output) {
+                out.pipe_last_output = true;
+            },
+            .pipe_scrollback => out.pipe_scrollback = true,
+            .new_tab => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.new_tab = true;
+            },
+            .close_pane => out.close_pane = true,
+            .next_tab => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.next_tab = true;
+            },
+            .prev_tab => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.prev_tab = true;
+            },
+            .split_horizontal => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.split_horizontal = true;
+            },
+            .split_vertical => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.split_vertical = true;
+            },
+            .focus_pane_left => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.focus_pane = .left;
+            },
+            .focus_pane_right => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.focus_pane = .right;
+            },
+            .focus_pane_up => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.focus_pane = .up;
+            },
+            .focus_pane_down => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.focus_pane = .down;
+            },
+            .toggle_pane_zoom => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.toggle_pane_zoom = true;
+            },
+            .toggle_theme => if (s.cfg.modules.theme.enabled) {
+                out.toggle_theme = true;
+            },
+            .reload_config => out.reload_config = true,
+            .opacity_up => if (s.cfg.modules.appearance.enabled) {
+                out.opacity_delta = 0.05;
+            },
+            .opacity_down => if (s.cfg.modules.appearance.enabled) {
+                out.opacity_delta = -0.05;
+            },
+            .opacity_reset => if (s.cfg.modules.appearance.enabled) {
+                out.opacity_reset = true;
             },
             .font_bigger => out.font_size = s.font_size + 1,
             .font_smaller => out.font_size = s.font_size - 1,
@@ -434,6 +772,85 @@ pub const State = struct {
         kind: input.KeyEventKind,
         out: *Effects,
     ) void {
+        if (s.pending_paste_active) {
+            if (kind == .release) return;
+            switch (key) {
+                .escape, .char('N') => {
+                    s.pending_paste.clearRetainingCapacity();
+                    s.pending_paste_active = false;
+                    s.overlay_gen +%= 1;
+                },
+                .enter, .char('Y') => out.confirm_paste_raw = true,
+                .char('S') => out.confirm_paste_flat = true,
+                else => {},
+            }
+            out.redraw = true;
+            return;
+        }
+
+        if (s.palette.active) {
+            if (kind == .release) return;
+            switch (key) {
+                .escape => s.palette.close(),
+                .enter => {
+                    const act = s.palette.selectedAction();
+                    s.palette.close();
+                    if (act) |a| s.perform(a, out);
+                },
+                .up => s.palette.move(-1),
+                .down => s.palette.move(1),
+                .backspace => s.palette.popChar(s.gpa),
+                .char('N') => if (mods.ctrl) s.palette.move(1) else if (text_cp) |cp| s.palette.pushChar(s.gpa, cp),
+                .char('P') => if (mods.ctrl) s.palette.move(-1) else if (text_cp) |cp| s.palette.pushChar(s.gpa, cp),
+                else => if (!mods.ctrl and !mods.alt and !mods.super) {
+                    if (text_cp) |cp| s.palette.pushChar(s.gpa, cp);
+                },
+            }
+            s.overlay_gen +%= 1;
+            out.redraw = true;
+            return;
+        }
+
+        if (s.hints_active) {
+            if (kind == .release) return;
+            if (key == .escape) {
+                s.exitUrlHints();
+                out.redraw = true;
+                return;
+            }
+            const ch: ?u8 = if (text_cp) |cp|
+                (if (cp < 128) std.ascii.toLower(@intCast(cp)) else null)
+            else blk: {
+                const raw = @backingInt(key);
+                break :blk if (raw < 128) std.ascii.toLower(@intCast(raw)) else null;
+            };
+            if (ch) |label| {
+                for (s.visible_hits.items) |hit| {
+                    if (hit.label == label) {
+                        if (s.hints_mode == .urls) {
+                            out.setOpenUrl(hit.text);
+                        } else if (mods.ctrl) {
+                            switch (hit.kind) {
+                                .url => out.setOpenUrl(hit.text),
+                                .path => out.setOpenPath(hit.text),
+                                else => out.setCopyText(hit.text),
+                            }
+                        } else if (mods.shift) {
+                            out.appendWrite(hit.text);
+                        } else {
+                            out.setCopyText(hit.text);
+                        }
+                        s.exitUrlHints();
+                        out.redraw = true;
+                        return;
+                    }
+                }
+            }
+            s.exitUrlHints();
+            out.redraw = true;
+            return;
+        }
+
         if (s.search.active) {
             s.handleSearchKey(key, text_cp, mods, kind, out);
             return;
@@ -493,7 +910,11 @@ pub const State = struct {
                     s.held = button;
                     return;
                 }
-                if (button == 0) s.selectStart(px, py, at, now_ms, dbl_ms, mods, out);
+                if (button == 0) {
+                    s.selectStart(px, py, at, now_ms, dbl_ms, mods, out);
+                } else if (button == 1 and s.cfg.modules.primary_selection.enabled and s.cfg.modules.primary_selection.middle_click_paste) {
+                    out.primary_paste = true;
+                }
             },
             .release => {
                 if (s.held) |b| {
@@ -503,11 +924,46 @@ pub const State = struct {
                 }
                 if (!s.selecting) return;
                 s.selecting = false;
-                if (s.selection != null and s.cfg.copy_on_select) out.copy = true;
+                if (s.cfg.modules.links.enabled and s.cfg.modules.links.direct_click and s.selection == null and s.clicks == 1 and s.press_focused and !s.press_had_selection) {
+                    if (s.press_url_span) |ps| {
+                        const p = s.pointAt(at[0], at[1]);
+                        var uri_tmp: std.ArrayList(u8) = .empty;
+                        defer uri_tmp.deinit(s.gpa);
+                        if (core.url.detectAt(s.gpa, &s.term, p, &uri_tmp)) |rel_span| {
+                            if (ps.contains(p.row, p.x) and std.meta.eql(ps, rel_span) and core.url.isAllowedScheme(uri_tmp.items)) {
+                                out.setOpenUrl(uri_tmp.items);
+                            }
+                        }
+                    }
+                }
+                s.press_url_span = null;
+                if (s.selection != null) {
+                    if (s.cfg.modules.primary_selection.enabled and s.cfg.modules.primary_selection.copy_on_select) out.primary_copy = true;
+                    if (s.cfg.copy_on_select) out.copy = true;
+                }
             },
             .motion => {
                 if (!s.selecting) {
-                    _ = s.reportMouse(s.held orelse 3, at, .motion, mods, out);
+                    if (s.reportMouse(s.held orelse 3, at, .motion, mods, out)) {
+                        if (s.hovered_url != null) {
+                            s.clearHover();
+                            out.redraw = true;
+                        }
+                        return;
+                    }
+                    if (!s.cfg.modules.links.enabled or !s.cfg.modules.links.underline_on_hover) {
+                        if (s.hovered_url != null) {
+                            s.clearHover();
+                            out.redraw = true;
+                        }
+                        return;
+                    }
+                    const p = s.pointAt(at[0], at[1]);
+                    const new_span = core.url.detectAt(s.gpa, &s.term, p, &s.hovered_uri);
+                    if (!std.meta.eql(new_span, s.hovered_url)) {
+                        s.hovered_url = new_span;
+                        out.redraw = true;
+                    }
                     return;
                 }
                 if (py < 0) s.scroll(1);
@@ -550,14 +1006,28 @@ pub const State = struct {
         s.click_time_ms = now_ms;
         s.click_px = .{ px, py };
         s.click_cell = at;
+        s.press_focused = s.focused;
+        s.press_had_selection = s.selection != null;
+        s.press_url_span = null;
+
+        const p = s.pointAt(at[0], at[1]);
+        var url_span: ?core.url.Span = null;
+        var uri_tmp: std.ArrayList(u8) = .empty;
+        defer uri_tmp.deinit(s.gpa);
+        if (s.cfg.modules.links.enabled) {
+            url_span = core.url.detectAt(s.gpa, &s.term, p, &uri_tmp);
+            if (mods.ctrl and s.clicks == 1 and s.cfg.modules.links.ctrl_click) {
+                if (url_span != null and core.url.isAllowedScheme(uri_tmp.items)) {
+                    out.setOpenUrl(uri_tmp.items);
+                    s.selecting = false;
+                    return;
+                }
+            }
+        }
+
+        s.press_url_span = url_span;
         s.selecting = true;
         out.redraw = true;
-        const p = s.pointAt(at[0], at[1]);
-        if (mods.ctrl and s.clicks == 1) {
-            const g = s.term.screen();
-            const cell = g.abs(@intCast(p.row - g.evicted)).cellAt(p.x);
-            if (s.term.linkUri(s.term.extras.get(cell.extra).link)) |uri| out.open_url = uri;
-        }
         if (mods.shift and s.selection != null) {
             s.selection.?.update(s.term.screen(), p, s.cfg.separators);
             return;
@@ -615,7 +1085,10 @@ pub const State = struct {
     pub fn frame(s: *State, pad_x: i32, pad_y: i32) render.Frame {
         const style = s.term.cursor_style orelse s.cfg.cursor;
         var status: ?[]const u8 = null;
-        if (s.search.active) {
+        if (s.hints_active) {
+            const label = if (s.hints_mode == .urls) "URL hints" else "QuickSelect (key=copy, Shift=paste, Ctrl=open)";
+            status = std.fmt.bufPrint(&s.status_buf, "{s}: {d} found, Esc to cancel", .{ label, s.render_hints.items.len }) catch null;
+        } else if (s.search.active) {
             const prefix: u8 = if (s.search.direction == .backward) '?' else '/';
             const idx = if (s.search.current) |c| c + 1 else 0;
             status = std.fmt.bufPrint(&s.status_buf, "{c}{s}  [{d}/{d}]", .{
@@ -632,6 +1105,40 @@ pub const State = struct {
                 s.vi_pos.x,
             }) catch null;
         }
+
+        var ov: ?*const render.Overlay = null;
+        if (s.pending_paste_active) {
+            const title = std.fmt.bufPrint(&s.overlay_title_buf, "Unsafe multi-line paste ({d} lines)", .{s.pending_paste_lines}) catch "Unsafe paste";
+            s.overlay_items_buf[0] = .{ .label = "Paste as-is", .shortcut = "Enter / Y", .selected = true };
+            s.overlay_items_buf[1] = .{ .label = "Flatten newlines to spaces", .shortcut = "S", .selected = false };
+            s.overlay_items_buf[2] = .{ .label = "Cancel", .shortcut = "Esc / N", .selected = false };
+            const preview_len = @min(s.pending_paste.items.len, 60);
+            var plen: usize = 0;
+            for (s.pending_paste.items[0..preview_len]) |b| {
+                s.overlay_prompt_buf[plen] = if (b == '\n' or b == '\r') ' ' else b;
+                plen += 1;
+            }
+            s.overlay_buf = .{
+                .title = title,
+                .prompt = s.overlay_prompt_buf[0..plen],
+                .items = s.overlay_items_buf[0..3],
+                .footer = "Bracketed paste is OFF for this program",
+            };
+            ov = &s.overlay_buf;
+        } else if (s.palette.active) {
+            const prompt = std.fmt.bufPrint(&s.overlay_prompt_buf, "> {s}", .{s.palette.query.items}) catch "> ";
+            const max_items = @min(s.overlay_items_buf.len, s.cfg.modules.command_palette.max_items);
+            const vis = s.palette.fillItems(s.overlay_items_buf[0..max_items]);
+            s.overlay_buf = .{
+                .title = "Command Palette",
+                .prompt = prompt,
+                .items = vis,
+                .footer = "Up/Down select  Enter run  Esc close",
+            };
+            ov = &s.overlay_buf;
+        }
+
+        const bd = s.cfg.modules.boxdraw;
         return .{
             .offset = s.offset,
             .focused = s.focused,
@@ -643,7 +1150,20 @@ pub const State = struct {
             .pad_y = pad_y,
             .vi_cursor = if (s.vi_mode) s.vi_pos else null,
             .search = if (s.search.matches.items.len > 0 or s.search.active) &s.search else null,
+            .hovered_url = if (s.cfg.modules.links.enabled and s.cfg.modules.links.underline_on_hover) s.hovered_url else null,
+            .url_hints = if (s.hints_active) s.render_hints.items else &.{},
+            .hints_gen = s.hints_gen,
             .status_bar = status,
+            .progress = if (s.cfg.modules.notifications.enabled and s.cfg.modules.notifications.progress_bar) s.term.progress else .{},
+            .overlay = ov,
+            .overlay_gen = s.overlay_gen,
+            .boxdraw_opts = .{
+                .enabled = bd.enabled,
+                .box_drawing = bd.box_drawing,
+                .block_elements = bd.block_elements,
+                .powerline = bd.powerline,
+            },
+            .row_cache_enabled = s.cfg.modules.renderer.row_cache,
         };
     }
 };
@@ -701,4 +1221,153 @@ test "app state: scroll pinning, vi mode, search, prompt jumps, kitty, and paste
     defer pasted.deinit(gpa);
     try State.formatPaste(gpa, "a\x1b[201~\r\nb\nc", true, &pasted);
     try std.testing.expectEqualStrings("\x1b[200~a[201~\rb\rc\x1b[201~", pasted.items);
+}
+
+test "app state: clickable wrapped URLs, hover, drag suppression, and URL hints" {
+    const gpa = std.testing.allocator;
+    var s = try State.init(gpa, .{ .cols = 20, .lines = 6, .history = 20 });
+    defer s.deinit();
+
+    const url = "https://example.com/auth/login?very_long_token=1234567890";
+    s.feed(url);
+
+    var fx: Effects = .{};
+    // Hover over wrapped row 1 detects full URL
+    s.mouseEvent(.motion, 3, 5, 1, 40, 20, 200, 100, 400, .{}, &fx);
+    try std.testing.expect(s.hovered_url != null);
+    try std.testing.expectEqualStrings(url, s.hovered_uri.items);
+    try std.testing.expect(fx.redraw);
+
+    // Unfocused click must NOT open URL
+    s.focused = false;
+    fx = .{};
+    s.mouseEvent(.press, 0, 5, 1, 40, 20, 200, 1000, 400, .{}, &fx);
+    s.mouseEvent(.release, 0, 5, 1, 40, 20, 200, 1050, 400, .{}, &fx);
+    try std.testing.expectEqual(@as(?[]const u8, null), fx.openUrl());
+
+    // Focused plain single click opens full wrapped URL
+    s.focused = true;
+    fx = .{};
+    s.mouseEvent(.press, 0, 5, 1, 40, 20, 200, 2000, 400, .{}, &fx);
+    s.mouseEvent(.release, 0, 5, 1, 40, 20, 200, 2050, 400, .{}, &fx);
+    try std.testing.expectEqualStrings(url, fx.openUrl().?);
+
+    // Drag across URL selects text and does NOT open URL
+    fx = .{};
+    s.mouseEvent(.press, 0, 2, 0, 16, 4, 200, 3000, 400, .{}, &fx);
+    s.mouseEvent(.motion, 0, 8, 0, 64, 4, 200, 3020, 400, .{}, &fx);
+    s.mouseEvent(.release, 0, 8, 0, 64, 4, 200, 3050, 400, .{}, &fx);
+    try std.testing.expect(s.selection != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), fx.openUrl());
+
+    // Ctrl+Click opens immediately even with existing selection
+    fx = .{};
+    s.mouseEvent(.press, 0, 2, 2, 16, 40, 200, 4000, 400, .{ .ctrl = true }, &fx);
+    try std.testing.expectEqualStrings(url, fx.openUrl().?);
+
+    // URL hints (Ctrl+Shift+O -> press 'a')
+    fx = .{};
+    s.keyEvent(.char('O'), 'O', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(s.hints_active);
+    try std.testing.expectEqual(@as(usize, 1), s.render_hints.items.len);
+    fx = .{};
+    s.keyEvent(.char('A'), 'a', .{}, .press, &fx);
+    try std.testing.expect(!s.hints_active);
+    try std.testing.expectEqualStrings(url, fx.openUrl().?);
+}
+
+test "app state: quick select, command palette, unsafe paste guard, last output, theme toggle, primary selection" {
+    const gpa = std.testing.allocator;
+    var s = try State.init(gpa, .{ .cols = 60, .lines = 10, .history = 20 });
+    defer s.deinit();
+
+    // QuickSelect detects file path and copies on label press
+    s.feed("\x1b]133;A\x07$ cat\r\n\x1b]133;C\x07src/main.zig:12\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    var fx: Effects = .{};
+    s.keyEvent(.char('U'), 'U', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(s.hints_active);
+    try std.testing.expectEqual(HintsMode.quick_select, s.hints_mode);
+    fx = .{};
+    s.keyEvent(.char('A'), 'a', .{}, .press, &fx);
+    try std.testing.expectEqualStrings("src/main.zig:12", fx.copyText().?);
+
+    // Copy last output
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expect(try s.extractLastOutput(gpa, &out));
+    try std.testing.expectEqualStrings("src/main.zig:12", out.items);
+
+    // Command palette opens on Ctrl+Shift+P, filters, runs ToggleTheme
+    s.feed("\x1b[?2031h");
+    fx = .{};
+    s.keyEvent(.char('P'), 'P', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(s.palette.active);
+    for ("thm") |ch| s.keyEvent(.char(ch), ch, .{}, .press, &fx);
+    fx = .{};
+    s.keyEvent(.enter, null, .{}, .press, &fx);
+    try std.testing.expect(!s.palette.active);
+    try std.testing.expect(fx.toggle_theme);
+
+    fx = .{};
+    s.toggleTheme(&fx);
+    try std.testing.expect(!s.term.is_dark);
+    try std.testing.expectEqualStrings("\x1b[?997;2n", fx.writeSlice());
+
+    // Unsafe paste guard
+    try std.testing.expect(s.submitPaste("single line"));
+    try std.testing.expect(!s.submitPaste("echo a\necho b"));
+    try std.testing.expect(s.pending_paste_active);
+    fx = .{};
+    s.keyEvent(.char('S'), 's', .{}, .press, &fx);
+    try std.testing.expect(fx.confirm_paste_flat);
+    out.clearRetainingCapacity();
+    try s.takePendingPaste(gpa, true, &out);
+    try std.testing.expectEqualStrings("echo a echo b", out.items);
+    // Allowed directly when bracketed paste is on
+    s.feed("\x1b[?2004h");
+    try std.testing.expect(s.submitPaste("line1\nline2"));
+
+    // Middle-click requests primary paste
+    fx = .{};
+    s.mouseEvent(.press, 1, 0, 0, 0, 0, 200, 100, 400, .{}, &fx);
+    try std.testing.expect(fx.primary_paste);
+}
+
+test "app state: disabled modules suppress all corresponding features" {
+    const gpa = std.testing.allocator;
+    var cfg: Config = .{ .cols = 40, .lines = 6, .history = 20 };
+    cfg.modules = config.modules.Modules.minimal();
+    var s = try State.init(gpa, cfg);
+    defer s.deinit();
+
+    s.feed("https://example.com\r\n\x1b]9;4;1;80\x07\x1b[>1u");
+    try std.testing.expectEqual(core.terminal.ProgressState.hidden, s.term.progress.state);
+    try std.testing.expectEqual(@as(u8, 0), s.term.keyboardFlags());
+
+    var fx: Effects = .{};
+    s.mouseEvent(.motion, 3, 2, 0, 16, 4, 200, 100, 400, .{}, &fx);
+    try std.testing.expect(s.hovered_url == null);
+
+    s.mouseEvent(.press, 0, 2, 0, 16, 4, 200, 200, 400, .{ .ctrl = true }, &fx);
+    try std.testing.expectEqual(@as(?[]const u8, null), fx.openUrl());
+
+    s.keyEvent(.char(' '), ' ', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(!s.vi_mode);
+
+    s.keyEvent(.char('P'), 'P', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(!s.palette.active);
+
+    s.keyEvent(.char('O'), 'O', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(!s.hints_active);
+
+    try std.testing.expect(s.submitPaste("a\nb"));
+
+    fx = .{};
+    s.mouseEvent(.press, 1, 0, 0, 0, 0, 200, 300, 400, .{}, &fx);
+    try std.testing.expect(!fx.primary_paste);
+}
+
+test {
+    _ = @import("mux.zig");
+    _ = @import("palette_ui.zig");
 }

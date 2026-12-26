@@ -15,6 +15,21 @@ pub const Palette = struct {
     cursor: ?Rgb = null,
 };
 
+pub fn lightDefault() Palette {
+    var t = default_table;
+    const base = [16]u24{
+        0xeff1f5, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0x8839ef, 0x179299, 0x4c4f69,
+        0x9ca0b0, 0xe64553, 0x3a9126, 0xc7770d, 0x2a6ff7, 0x994ff2, 0x0f8087, 0x1e1e2e,
+    };
+    for (base, 0..) |c, i| t[i] = hex(c);
+    return .{
+        .table = t,
+        .fg = hex(0x1e1e2e),
+        .bg = hex(0xf7f7f7),
+        .cursor = hex(0x1e66f5),
+    };
+}
+
 const default_table: [256]Rgb = blk: {
     var t: [256]Rgb = undefined;
     const base = [16]u24{

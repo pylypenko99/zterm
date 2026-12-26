@@ -5,6 +5,7 @@ const grid = @import("grid.zig");
 const width = @import("width.zig");
 const palette = @import("palette.zig");
 const parser = @import("parser.zig");
+const graphics = @import("graphics.zig");
 
 const Cell = cell.Cell;
 const Color = cell.Color;
@@ -33,6 +34,39 @@ pub const Modes = struct {
     mouse_utf8: bool = false,
     /// Synchronized output: the renderer keeps the previous frame while set.
     sync: bool = false,
+    /// Color scheme reporting (CSI ?2031).
+    color_scheme_report: bool = false,
+};
+
+pub const ProgressState = enum(u8) { hidden = 0, normal = 1, @"error" = 2, indeterminate = 3, paused = 4 };
+pub const Progress = struct {
+    state: ProgressState = .hidden,
+    value: u8 = 0,
+};
+
+pub const Notification = struct {
+    title: std.ArrayList(u8) = .empty,
+    body: std.ArrayList(u8) = .empty,
+    urgency: u8 = 1,
+    chunk_open: bool = false,
+
+    pub fn deinit(n: *Notification, gpa: std.mem.Allocator) void {
+        n.title.deinit(gpa);
+        n.body.deinit(gpa);
+    }
+};
+
+pub const Features = struct {
+    osc8: bool = true,
+    osc9: bool = true,
+    osc99: bool = true,
+    osc777: bool = true,
+    progress_bar: bool = true,
+    shell_integration: bool = true,
+    kitty_graphics: bool = true,
+    sixel: bool = true,
+    color_scheme_reporting: bool = true,
+    kitty_keyboard: bool = true,
 };
 
 const Cursor = struct {
@@ -75,6 +109,10 @@ pub const Events = struct {
     colors: bool = false,
     clipboard_set: bool = false,
     clipboard_get: bool = false,
+    notification: bool = false,
+    progress: bool = false,
+    cmd_started: bool = false,
+    cmd_finished: bool = false,
 };
 
 pub const Terminal = struct {
@@ -104,6 +142,16 @@ pub const Terminal = struct {
     /// Replies to be written to the PTY.
     reply: std.ArrayList(u8) = .empty,
     events: Events = .{},
+    features: Features = .{},
+    progress: Progress = .{},
+    notification: Notification = .{},
+    graphics: graphics.Store = .{},
+    is_dark: bool = true,
+    last_exit_code: ?i32 = null,
+    cell_w: u32 = 8,
+    cell_h: u32 = 16,
+    win_w: u32 = 640,
+    win_h: u32 = 384,
     last_cp: u21 = 0,
 
     pub fn init(gpa: std.mem.Allocator, cols: usize, lines: usize, history: usize) !Terminal {
@@ -131,6 +179,8 @@ pub const Terminal = struct {
         t.cwd.deinit(gpa);
         t.clipboard.deinit(gpa);
         t.reply.deinit(gpa);
+        t.notification.deinit(gpa);
+        t.graphics.deinit(gpa);
     }
 
     pub inline fn screen(t: *Terminal) *grid.Grid {
@@ -701,7 +751,19 @@ pub const Terminal = struct {
     }
 
     fn deviceAttributes(t: *Terminal) void {
-        t.send("\x1b[?62;22c", .{});
+        // Advertise VT220 (62), optional Sixel (4), and ANSI color (22).
+        if (t.features.sixel) {
+            t.send("\x1b[?62;4;22c", .{});
+        } else {
+            t.send("\x1b[?62;22c", .{});
+        }
+    }
+
+    pub fn setColorScheme(t: *Terminal, dark: bool) void {
+        t.is_dark = dark;
+        if (t.features.color_scheme_reporting and t.modes.color_scheme_report) {
+            t.send("\x1b[?997;{d}n", .{@as(u8, if (dark) 1 else 2)});
+        }
     }
 
     pub fn csi(t: *Terminal, c: Csi) void {
@@ -717,9 +779,16 @@ pub const Terminal = struct {
                 },
                 'J' => return t.eraseDisplay(c.get(0, 0)),
                 'K' => {},
-                'u' => return t.send("\x1b[?{d}u", .{t.keyboardFlags()}),
+                'u' => {
+                    if (t.features.kitty_keyboard) t.send("\x1b[?{d}u", .{t.keyboardFlags()});
+                    return;
+                },
                 'n' => {
-                    if (c.get(0, 0) == 6) t.send("\x1b[?{d};{d}R", .{ t.cur.pos.y + 1, t.cur.pos.x + 1 });
+                    switch (c.get(0, 0)) {
+                        6 => t.send("\x1b[?{d};{d}R", .{ t.cur.pos.y + 1, t.cur.pos.x + 1 }),
+                        996 => if (t.features.color_scheme_reporting) t.send("\x1b[?997;{d}n", .{@as(u8, if (t.is_dark) 1 else 2)}),
+                        else => {},
+                    }
                     return;
                 },
                 else => return,
@@ -809,6 +878,8 @@ pub const Terminal = struct {
             's' => t.saveCursor(),
             'u' => t.restoreCursor(),
             't' => switch (c.get(0, 0)) {
+                14 => t.send("\x1b[4;{d};{d}t", .{ t.win_h, t.win_w }),
+                16 => t.send("\x1b[6;{d};{d}t", .{ t.cell_h, t.cell_w }),
                 18 => t.send("\x1b[8;{d};{d}t", .{ t.main.lines, t.main.cols }),
                 22 => if (t.title_stack.items.len < 64) {
                     const s = t.gpa.dupe(u8, t.title.items) catch return;
@@ -860,7 +931,7 @@ pub const Terminal = struct {
         switch (c.final) {
             'c' => if (c.prefix == '>') t.send("\x1b[>0;100;1c", .{}),
             'q' => if (c.prefix == '>') t.send("\x1bP>|zterm " ++ version ++ "\x1b\\", .{}),
-            'u' => switch (c.prefix) {
+            'u' => if (t.features.kitty_keyboard) switch (c.prefix) {
                 '>' => k.push(flags),
                 '<' => k.pop(c.get(0, 1)),
                 '=' => switch (c.get(1, 1)) {
@@ -908,6 +979,7 @@ pub const Terminal = struct {
             },
             2004 => m.bracketed_paste = on,
             2026 => m.sync = on,
+            2031 => m.color_scheme_report = on,
             else => {},
         }
     }
@@ -930,6 +1002,7 @@ pub const Terminal = struct {
             1007 => m.alt_scroll,
             2004 => m.bracketed_paste,
             2026 => m.sync,
+            2031 => m.color_scheme_report,
             else => null,
         };
     }
@@ -1065,9 +1138,52 @@ pub const Terminal = struct {
                 t.events.cwd = true;
             },
             8 => {
+                if (!t.features.osc8) return;
                 const s = std.mem.findScalar(u8, arg, ';') orelse return;
                 t.cur.extra.link = t.internLink(arg[s + 1 ..]);
                 t.updateExtra();
+            },
+            9 => {
+                if (std.mem.startsWith(u8, arg, "4;")) {
+                    if (!t.features.progress_bar) return;
+                    var it = std.mem.splitScalar(u8, arg[2..], ';');
+                    const st_s = it.next() orelse return;
+                    const st_v = std.fmt.parseInt(u8, st_s, 10) catch return;
+                    const st: ProgressState = if (st_v <= 4) @enumFromInt(st_v) else .hidden;
+                    var val: u8 = t.progress.value;
+                    if (it.next()) |pr_s| {
+                        if (pr_s.len > 0) val = @intCast(@min(100, std.fmt.parseInt(u16, pr_s, 10) catch 0));
+                    } else if (st == .hidden) {
+                        val = 0;
+                    }
+                    t.progress = .{ .state = st, .value = val };
+                    t.events.progress = true;
+                } else {
+                    if (!t.features.osc9) return;
+                    t.setText(&t.notification.title, "zterm");
+                    t.setText(&t.notification.body, arg);
+                    t.notification.urgency = 1;
+                    t.notification.chunk_open = false;
+                    t.events.notification = true;
+                }
+            },
+            99 => if (t.features.osc99) t.handleOsc99(arg),
+            777 => {
+                if (!t.features.osc777) return;
+                if (std.mem.startsWith(u8, arg, "notify;")) {
+                    const rest = arg["notify;".len..];
+                    const s = std.mem.findScalar(u8, rest, ';');
+                    if (s) |idx| {
+                        t.setText(&t.notification.title, rest[0..idx]);
+                        t.setText(&t.notification.body, rest[idx + 1 ..]);
+                    } else {
+                        t.setText(&t.notification.title, rest);
+                        t.notification.body.clearRetainingCapacity();
+                    }
+                    t.notification.urgency = 1;
+                    t.notification.chunk_open = false;
+                    t.events.notification = true;
+                }
             },
             10, 11, 12 => {
                 var it = std.mem.splitScalar(u8, arg, ';');
@@ -1099,14 +1215,29 @@ pub const Terminal = struct {
             110 => t.colors.fg = t.base_colors.fg,
             111 => t.colors.bg = t.base_colors.bg,
             112 => t.colors.cursor = t.base_colors.cursor,
-            133 => if (arg.len > 0) {
+            133 => if (t.features.shell_integration and arg.len > 0) {
                 const row = t.screen().row(t.cur.pos.y);
-                row.mark = switch (arg[0]) {
-                    'A' => .prompt,
-                    'B' => if (row.mark == .prompt) .prompt else .command,
-                    'C' => .output,
-                    else => row.mark,
-                };
+                switch (arg[0]) {
+                    'A' => row.mark = .prompt,
+                    'B' => if (row.mark != .prompt) {
+                        row.mark = .command;
+                    },
+                    'C' => {
+                        row.mark = .output;
+                        t.events.cmd_started = true;
+                    },
+                    'D' => {
+                        if (row.mark == .none) row.mark = .done;
+                        if (arg.len > 2 and arg[1] == ';') {
+                            const end = std.mem.findScalar(u8, arg[2..], ';') orelse arg[2..].len;
+                            t.last_exit_code = std.fmt.parseInt(i32, arg[2..][0..end], 10) catch null;
+                        } else {
+                            t.last_exit_code = null;
+                        }
+                        t.events.cmd_finished = true;
+                    },
+                    else => {},
+                }
             },
             else => {},
         }
@@ -1148,7 +1279,67 @@ pub const Terminal = struct {
         return id;
     }
 
+    fn handleOsc99(t: *Terminal, arg: []const u8) void {
+        const semi = std.mem.findScalar(u8, arg, ';') orelse return;
+        const meta = arg[0..semi];
+        const raw_payload = arg[semi + 1 ..];
+        var part: []const u8 = "title";
+        var encoded = false;
+        var done = true;
+        var urgency: u8 = t.notification.urgency;
+        var it = std.mem.tokenizeScalar(u8, meta, ':');
+        while (it.next()) |kv| {
+            const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
+            const k = kv[0..eq];
+            const v = kv[eq + 1 ..];
+            if (std.mem.eql(u8, k, "p")) {
+                part = v;
+            } else if (std.mem.eql(u8, k, "e")) {
+                encoded = std.mem.eql(u8, v, "1");
+            } else if (std.mem.eql(u8, k, "d")) {
+                done = !std.mem.eql(u8, v, "0");
+            } else if (std.mem.eql(u8, k, "u")) {
+                urgency = @min(2, std.fmt.parseInt(u8, v, 10) catch 1);
+            }
+        }
+        if (!t.notification.chunk_open) {
+            t.notification.title.clearRetainingCapacity();
+            t.notification.body.clearRetainingCapacity();
+            t.notification.urgency = 1;
+        }
+        t.notification.urgency = urgency;
+        var decoded_buf: []u8 = &.{};
+        defer if (decoded_buf.len > 0) t.gpa.free(decoded_buf);
+        const text = if (encoded) blk: {
+            const dec = std.base64.standard.Decoder;
+            const n = dec.calcSizeForSlice(raw_payload) catch return;
+            decoded_buf = t.gpa.alloc(u8, n) catch return;
+            dec.decode(decoded_buf, raw_payload) catch return;
+            break :blk decoded_buf;
+        } else raw_payload;
+
+        if (std.mem.eql(u8, part, "body")) {
+            if (t.notification.body.items.len + text.len <= 8192) t.notification.body.appendSlice(t.gpa, text) catch {};
+        } else {
+            if (t.notification.title.items.len + text.len <= 8192) t.notification.title.appendSlice(t.gpa, text) catch {};
+        }
+        t.notification.chunk_open = !done;
+        if (done) t.events.notification = true;
+    }
+
     pub fn dcs(t: *Terminal, data: []const u8) void {
+        // Sixel sequence: optional digits/semicolons followed by 'q'.
+        var i: usize = 0;
+        while (i < data.len and ((data[i] >= '0' and data[i] <= '9') or data[i] == ';')) : (i += 1) {}
+        if (i < data.len and data[i] == 'q') {
+            if (!t.features.sixel) return;
+            const g = t.screen();
+            const row_id = g.evicted + g.history() + t.cur.pos.y;
+            const adv = t.graphics.handleSixel(t.gpa, data, row_id, t.cur.pos.x);
+            for (0..adv) |_| t.lineFeed();
+            if (adv > 0) t.setCol(0);
+            return;
+        }
         // DECRQSS: report the setting named after "$q".
         if (!std.mem.startsWith(u8, data, "$q")) return;
         const q = data[2..];
@@ -1162,7 +1353,13 @@ pub const Terminal = struct {
     }
 
     pub fn apc(t: *Terminal, data: []const u8) void {
-        _ = t;
-        _ = data;
+        if (data.len > 0 and data[0] == 'G') {
+            if (!t.features.kitty_graphics) return;
+            const g = t.screen();
+            const row_id = g.evicted + g.history() + t.cur.pos.y;
+            const adv = t.graphics.handleKitty(t.gpa, data, row_id, t.cur.pos.x, &t.reply);
+            for (0..adv) |_| t.lineFeed();
+            if (adv > 0) t.setCol(0);
+        }
     }
 };
