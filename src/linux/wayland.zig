@@ -1399,7 +1399,6 @@ pub const WaylandApp = struct {
                         for (w.panes.items) |p| {
                             if (fd == p.wake_fd) {
                                 wl_util.drainFd(fd);
-                                p.dirty.store(false, .release);
                                 w.pty_dirty_seen = true;
                                 w.scheduleRender();
                                 handled_fd = true;
@@ -1414,7 +1413,6 @@ pub const WaylandApp = struct {
                         for (ds.panes.items) |p| {
                             if (fd == p.wake_fd) {
                                 wl_util.drainFd(fd);
-                                p.dirty.store(false, .release);
                                 handled_fd = true;
                                 break;
                             }

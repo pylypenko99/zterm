@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
-# Reproducible headless cage benchmark comparing zterm vs foot across 7 VT payloads.
-# Usage: ./scripts/bench-vs-foot.sh [--mb=16] [--zterm=./zig-out/bin/zterm] [--foot=foot]
+# Reproducible headless cage benchmark comparing zterm vs foot across VT payloads.
+# Usage: ./scripts/bench-vs-foot.sh [--mb=16] [--runs=1] [--scale=1.0] [--payload=all] [--zterm=./zig-out/bin/zterm] [--foot=foot]
 set -euo pipefail
 
 MB=16
+RUNS=1
+SCALE=""
+PAYLOAD="all"
 ZTERM_BIN="./zig-out/bin/zterm"
 FOOT_BIN="foot"
-OUT_FORMAT="markdown"
 
 for arg in "$@"; do
     case "$arg" in
         --mb=*) MB="${arg#--mb=}" ;;
+        --runs=*) RUNS="${arg#--runs=}" ;;
+        --scale=*) SCALE="${arg#--scale=}" ;;
+        --payload=*) PAYLOAD="${arg#--payload=}" ;;
         --zterm=*) ZTERM_BIN="${arg#--zterm=}" ;;
         --foot=*) FOOT_BIN="${arg#--foot=}" ;;
         --help|-h)
-            echo "Usage: $0 [--mb=16] [--zterm=./zig-out/bin/zterm] [--foot=foot]"
+            echo "Usage: $0 [--mb=16] [--runs=1] [--scale=1.25] [--payload=all|short|...] [--zterm=./zig-out/bin/zterm] [--foot=foot]"
             exit 0
             ;;
         *)
@@ -34,6 +39,7 @@ if [[ ! -x "$ZTERM_BIN" ]]; then
     echo "zterm binary not found or not executable: $ZTERM_BIN" >&2
     exit 1
 fi
+ZTERM_BIN="$(realpath "$ZTERM_BIN")"
 if ! command -v "$FOOT_BIN" >/dev/null 2>&1; then
     echo "foot binary not found: $FOOT_BIN" >&2
     exit 1
@@ -110,10 +116,45 @@ int main(int argc, char **argv) {
 EOF
 gcc -O2 "$WORK/feeder.c" -o "$WORK/feeder"
 
-python3 - "$WORK" "$MB" <<'EOF'
-import os, sys
-work, mb = sys.argv[1], int(sys.argv[2])
+cat > "$WORK/measure.py" <<'EOF'
+import glob, os, sys, time
+rlog = sys.argv[1]
+argv = sys.argv[2:]
+clk = os.sysconf("SC_CLK_TCK")
+t0 = time.monotonic()
+pid = os.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+last_threads = {}
+while True:
+    try:
+        for p in glob.glob(f"/proc/{pid}/task/*/stat"):
+            s = open(p).read()
+            i2 = s.rfind(")")
+            rest = s[i2 + 2 :].split()
+            tid = os.path.basename(os.path.dirname(p))
+            last_threads[tid] = (int(rest[11]) / clk, int(rest[12]) / clk)
+    except Exception:
+        pass
+    wpid, _, ru = os.wait4(pid, os.WNOHANG)
+    if wpid == pid:
+        break
+    time.sleep(0.015)
+dt = time.monotonic() - t0
+tu = sum(v[0] for v in last_threads.values())
+ts = sum(v[1] for v in last_threads.values())
+with open(rlog, "w") as out:
+    out.write(f"{tu:.3f} {ts:.3f} {tu + ts:.3f} {ru.ru_utime + ru.ru_stime:.3f} {dt:.3f}\n")
+EOF
+
+python3 - "$WORK" "$MB" "$RUNS" "$SCALE" "$PAYLOAD" "$ZTERM_BIN" "$FOOT_BIN" <<'EOF'
+import os, statistics, subprocess, sys
+
+work, mb_s, runs_s, scale, filt, zterm_bin, foot_bin = sys.argv[1:8]
+mb = int(mb_s)
+runs = max(1, int(runs_s))
 target = mb * 1024 * 1024
+
 payloads = {
     "ascii": b"The quick brown fox jumps over the lazy dog, then runs back again 0123456789\r\n",
     "short": b"y\r\n",
@@ -124,31 +165,61 @@ payloads = {
     "scroll_region": b"\x1b[2;30r\x1b[30;1Hline\n\x1b[r",
 }
 os.makedirs(f"{work}/payloads", exist_ok=True)
-for name, unit in payloads.items():
-    data = unit * (target // len(unit) + 1)
+selected = list(payloads.keys()) if filt == "all" else [p for p in filt.split(",") if p in payloads]
+for name in selected:
+    unit = payloads[name]
     with open(f"{work}/payloads/{name}.bin", "wb") as f:
-        f.write(data[:target])
+        f.write((unit * (target // len(unit) + 1))[:target])
+
+def run_one(term, name, run_idx):
+    payload = f"{work}/payloads/{name}.bin"
+    blog = f"{work}/{term}_{name}_{run_idx}.bench"
+    rlog = f"{work}/{term}_{name}_{run_idx}.ru"
+    if term == "zterm":
+        inner = ["python3", f"{work}/measure.py", rlog, zterm_bin, "-W", "120x32", "--", "sh", "-c", f"{work}/feeder '{payload}' 2>'{blog}'"]
+    else:
+        inner = ["python3", f"{work}/measure.py", rlog, foot_bin, "--window-size-chars=120x32", "-e", "sh", "-c", f"{work}/feeder '{payload}' 2>'{blog}'"]
+    if scale:
+        sh_path = f"{work}/run_{term}_{name}_{run_idx}.sh"
+        with open(sh_path, "w") as f:
+            f.write("#!/bin/sh\n")
+            f.write(f"wlr-randr --output HEADLESS-1 --scale {scale} 2>/dev/null || true\n")
+            f.write("exec " + " ".join(repr(x) for x in inner) + "\n")
+        os.chmod(sh_path, 0o755)
+        cmd = ["cage", "-s", "--", sh_path]
+    else:
+        cmd = ["cage", "-s", "--"] + inner
+
+    env = dict(os.environ)
+    env.pop("WAYLAND_DISPLAY", None)
+    env.update({"WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman", "WLR_LIBINPUT_NO_DEVICES": "1"})
+    try:
+        subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    if not os.path.exists(blog) or not os.path.exists(rlog):
+        return None
+    bparts = open(blog).read().strip().split()
+    rparts = open(rlog).read().strip().split()
+    if len(bparts) < 4 or len(rparts) < 5:
+        return None
+    return (float(bparts[3]), float(rparts[0]), float(rparts[1]), float(rparts[2]), float(rparts[3]))
+
+scale_lbl = f", scale={scale}" if scale else ""
+print(f"| Payload ({mb} MiB, runs={runs}{scale_lbl}) | zterm MiB/s | zterm CPU (u/s/tot) | foot MiB/s | foot CPU (u/s/tot) |")
+print("|---|---:|---:|---:|---:|")
+for name in selected:
+    res = {}
+    for term in ("zterm", "foot"):
+        vals = [v for i in range(runs) if (v := run_one(term, name, i)) is not None]
+        if vals:
+            res[term] = tuple(statistics.median(v[k] for v in vals) for k in range(5))
+        else:
+            res[term] = None
+    def fmt(t):
+        if t is None: return "err", "err"
+        return f"{t[0]:.2f}", f"{t[1]:.2f}/{t[2]:.2f}/{t[3]:.2f}s (all {t[4]:.2f}s)"
+    zm, zc = fmt(res["zterm"])
+    fm, fc = fmt(res["foot"])
+    print(f"| `{name}` | {zm} | {zc} | {fm} | {fc} |")
 EOF
-
-run_one() {
-    local term="$1"
-    local name="$2"
-    local payload="$WORK/payloads/${name}.bin"
-    local log="$WORK/${term}_${name}.log"
-    local cmd=()
-    if [[ "$term" == "zterm" ]]; then
-        cmd=(env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 cage -s -- "$ZTERM_BIN" -W 120x32 -- sh -c "$WORK/feeder '$payload' 2>'$log'")
-    else
-        cmd=(env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 cage -s -- "$FOOT_BIN" --window-size-chars=120x32 -e sh -c "$WORK/feeder '$payload' 2>'$log'")
-    fi
-    timeout 60 "${cmd[@]}" >/dev/null 2>&1 || true
-    awk '/^BENCH /{printf "%.1f", $4}' "$log" 2>/dev/null || echo "err"
-}
-
-echo "| Payload (${MB} MiB) | zterm (MiB/s) | foot (MiB/s) |"
-echo "|---|---:|---:|"
-for name in ascii short sgr cyrillic cjk cursor scroll_region; do
-    zv=$(run_one zterm "$name")
-    fv=$(run_one foot "$name")
-    printf "| \`%s\` | %s | %s |\n" "$name" "$zv" "$fv"
-done

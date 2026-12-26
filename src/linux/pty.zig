@@ -93,7 +93,7 @@ pub const Pty = struct {
         }
         const dir: ?[:0]const u8 = if (cwd) |d| try arena.dupeSentinel(u8, d, 0) else null;
 
-        const master: linux.fd_t = @intCast(try check(linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0)));
+        const master: linux.fd_t = @intCast(try check(linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true }, 0)));
         errdefer _ = linux.close(master);
         var unlock: c_int = 0;
         _ = try check(linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&unlock)));
@@ -123,53 +123,90 @@ pub const Pty = struct {
         _ = linux.ioctl(p.fd, linux.T.IOCSWINSZ, @intFromPtr(&size));
     }
 
-    /// Returns null when the program has closed the terminal.
+    /// Drains available bytes without blocking once data arrives; returns null on EOF/error.
     pub fn read(p: *Pty, buf: []u8) ?[]u8 {
-        while (true) {
-            const rc = linux.read(p.fd, buf.ptr, buf.len);
+        var got: usize = 0;
+        var fds = [1]linux.pollfd{
+            .{ .fd = p.fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        while (got < buf.len) {
+            const rc = linux.read(p.fd, buf.ptr + got, buf.len - got);
             switch (linux.errno(rc)) {
-                .SUCCESS => return if (rc == 0) null else buf[0..rc],
+                .SUCCESS => {
+                    if (rc == 0) return if (got > 0) buf[0..got] else null;
+                    got += rc;
+                },
                 .INTR => continue,
-                else => return null,
+                .AGAIN => {
+                    if (got > 0) return buf[0..got];
+                    fds[0].revents = 0;
+                    const prc = linux.poll(&fds, 1, -1);
+                    switch (linux.errno(prc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        else => return null,
+                    }
+                    if ((fds[0].revents & linux.POLL.IN) != 0) continue;
+                    if ((fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) return null;
+                },
+                else => return if (got > 0) buf[0..got] else null,
             }
         }
+        return buf[0..got];
     }
 
+    /// Drains available PTY bytes up to `buf.len`; polls only on EAGAIN.
     /// Returns null when the program closes the terminal or `stop_fd` becomes readable.
-    pub fn readOrStop(p: *Pty, buf: []u8, stop_fd: linux.fd_t) ?[]u8 {
+    pub fn readOrStop(p: *Pty, buf: []u8, stop_fd: linux.fd_t, stopping: *const std.atomic.Value(bool)) ?[]u8 {
+        var got: usize = 0;
         var fds = [2]linux.pollfd{
             .{ .fd = p.fd, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
         };
-        while (true) {
-            fds[0].revents = 0;
-            fds[1].revents = 0;
-            const prc = linux.poll(&fds, fds.len, -1);
-            switch (linux.errno(prc)) {
-                .SUCCESS => {},
+        while (got < buf.len) {
+            if (stopping.load(.acquire)) return null;
+            const rc = linux.read(p.fd, buf.ptr + got, buf.len - got);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return if (got > 0) buf[0..got] else null;
+                    got += rc;
+                },
                 .INTR => continue,
-                else => return null,
+                .AGAIN => {
+                    if (got > 0) return buf[0..got];
+                    fds[0].revents = 0;
+                    fds[1].revents = 0;
+                    const prc = linux.poll(&fds, fds.len, -1);
+                    switch (linux.errno(prc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        else => return null,
+                    }
+                    if ((fds[1].revents & linux.POLL.IN) != 0 or stopping.load(.acquire)) return null;
+                    if ((fds[0].revents & linux.POLL.IN) != 0) continue;
+                    if ((fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) return null;
+                },
+                else => return if (got > 0) buf[0..got] else null,
             }
-            if ((fds[1].revents & linux.POLL.IN) != 0) return null;
-            if ((fds[0].revents & linux.POLL.IN) != 0) {
-                const rc = linux.read(p.fd, buf.ptr, buf.len);
-                switch (linux.errno(rc)) {
-                    .SUCCESS => return if (rc == 0) null else buf[0..rc],
-                    .INTR => continue,
-                    else => return null,
-                }
-            }
-            if ((fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) return null;
         }
+        return buf[0..got];
     }
 
     pub fn write(p: *Pty, bytes: []const u8) void {
         var rest = bytes;
+        var fds = [1]linux.pollfd{
+            .{ .fd = p.fd, .events = linux.POLL.OUT, .revents = 0 },
+        };
         while (rest.len > 0) {
             const rc = linux.write(p.fd, rest.ptr, rest.len);
             switch (linux.errno(rc)) {
                 .SUCCESS => rest = rest[rc..],
                 .INTR => continue,
+                .AGAIN => {
+                    fds[0].revents = 0;
+                    const prc = linux.poll(&fds, 1, -1);
+                    if (linux.errno(prc) != .SUCCESS and linux.errno(prc) != .INTR) return;
+                },
                 else => return,
             }
         }

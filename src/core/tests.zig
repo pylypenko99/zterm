@@ -725,6 +725,24 @@ test "fuzz parser and terminal with arbitrary bytes, random chunk splits, and re
     }
 }
 
+test "parser collapses repeated CR before LF identically to CRLF" {
+    var a = try Fixture.init(16, 6, 20);
+    defer a.deinit();
+    a.feed("y\r\nhello\r\nworld\nend");
+
+    var b = try Fixture.init(16, 6, 20);
+    defer b.deinit();
+    b.feed("y\r\r\nhello\r\r\r\nworld\nend");
+    try expectTerminalsEqual(&a.t, &b.t);
+
+    var c = try Fixture.init(16, 6, 20);
+    defer c.deinit();
+    c.feed("ab\r\r\rcd\r\n");
+    try c.expectRow(0, "cd");
+    try std.testing.expectEqual(@as(usize, 0), c.t.cur.pos.x);
+    try std.testing.expectEqual(@as(usize, 1), c.t.cur.pos.y);
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("graphics.zig");

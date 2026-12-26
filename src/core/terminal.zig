@@ -255,6 +255,22 @@ pub const Terminal = struct {
         }
         const cols = t.main.cols;
         const x0 = t.cur.pos.x;
+        // Fast single-byte path for very short lines (e.g. "y\r\n").
+        if (text.len == 1 and !t.cur.pending and x0 + 1 < cols) {
+            const row = t.screen().row(t.cur.pos.y);
+            if (row.has_wide) {
+                splitWide(row, x0);
+                splitWide(row, x0 + 1);
+            }
+            var c = t.cur.pen;
+            c.cp = text[0];
+            row.cells[x0] = c;
+            row.touch(x0 + 1);
+            row.dirty = true;
+            t.cur.pos.x = x0 + 1;
+            t.last_cp = text[0];
+            return;
+        }
         // Fast single-row path for the common case (no wrap, no insert, ASCII charset).
         if (!t.cur.pending and x0 + text.len < cols) {
             const row = t.screen().row(t.cur.pos.y);

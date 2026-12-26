@@ -85,13 +85,23 @@ pub const Parser = struct {
                     }
                     const b = bytes[i];
                     if (b >= 0x20 and b < 0x7f) {
-                        const n = asciiRun(bytes[i..]);
+                        const n = if (i + 1 < bytes.len and bytes[i + 1] < 0x20) 1 else asciiRun(bytes[i..]);
                         h.printAscii(bytes[i..][0..n]);
                         i += n;
-                        if (i + 1 < bytes.len and bytes[i] == '\r' and bytes[i + 1] == '\n') {
-                            i += 2;
-                            if (comptime @hasDecl(@TypeOf(h.*), "crlf")) h.crlf() else {
-                                h.execute('\r');
+                        if (i < bytes.len) {
+                            if (bytes[i] == '\r') {
+                                while (i < bytes.len and bytes[i] == '\r') i += 1;
+                                if (i < bytes.len and bytes[i] == '\n') {
+                                    i += 1;
+                                    if (comptime @hasDecl(@TypeOf(h.*), "crlf")) h.crlf() else {
+                                        h.execute('\r');
+                                        h.execute('\n');
+                                    }
+                                } else {
+                                    h.execute('\r');
+                                }
+                            } else if (bytes[i] == '\n') {
+                                i += 1;
                                 h.execute('\n');
                             }
                         }

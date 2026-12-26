@@ -327,8 +327,91 @@ pub const Grid = struct {
         }
     }
 
+    /// Fast steady-state scroll for 1 default-blank full-screen line when scrollback is at cap.
+    inline fn scrollUpOneDefaultAtCap(g: *Grid) void {
+        const hmask = g.hist_ring.len - 1;
+        const old = g.hist_ring[g.hist_head];
+        g.hist_head = (g.hist_head + 1) & hmask;
+        g.evicted += 1;
+        if (old.cells.len > 0) {
+            const cmask = g.chunks.len - 1;
+            const head_chunk = &g.chunks[g.chunk_head];
+            std.debug.assert(@intFromPtr(old.cells.ptr) >= @intFromPtr(head_chunk.data.ptr));
+            std.debug.assert(@intFromPtr(old.cells.ptr) + old.cells.len * @sizeOf(Cell) <= @intFromPtr(head_chunk.data.ptr) + head_chunk.data.len * @sizeOf(Cell));
+            head_chunk.rows -= 1;
+            if (head_chunk.rows == 0) {
+                const data = head_chunk.data;
+                g.chunk_head = (g.chunk_head + 1) & cmask;
+                g.chunk_len -= 1;
+                g.releaseChunk(data);
+            }
+        }
+
+        const rmask = g.screen_ring.len - 1;
+        const head = g.screen_head;
+        var recycled = g.screen_ring[head];
+        const n = @min(recycled.used, recycled.cells.len);
+        var stored: []Cell = &.{};
+        if (n > 0) {
+            const cmask = g.chunks.len -% 1;
+            const need_new = g.chunk_len == 0 or blk: {
+                const t = &g.chunks[(g.chunk_head + g.chunk_len - 1) & cmask];
+                break :blk (t.data.len - t.used) < n;
+            };
+            if (need_new) {
+                g.ensureChunkRing() catch {
+                    recycled.clear(.{});
+                    g.screen_head = (head + 1) & rmask;
+                    g.screen_ring[(g.screen_head + g.lines - 1) & rmask] = recycled;
+                    g.hist_ring[(g.hist_head + g.hist_len - 1) & hmask] = .{ .cells = &.{} };
+                    return;
+                };
+                const data = g.allocChunk(@max(g.cols, chunk_cells)) catch {
+                    recycled.clear(.{});
+                    g.screen_head = (head + 1) & rmask;
+                    g.screen_ring[(g.screen_head + g.lines - 1) & rmask] = recycled;
+                    g.hist_ring[(g.hist_head + g.hist_len - 1) & hmask] = .{ .cells = &.{} };
+                    return;
+                };
+                const idx = (g.chunk_head + g.chunk_len) & (g.chunks.len - 1);
+                g.chunks[idx] = .{ .data = data };
+                g.chunk_len += 1;
+            }
+            const tail = &g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)];
+            if (n == 1) {
+                stored = tail.data[tail.used..][0..1];
+                stored[0] = recycled.cells[0];
+            } else {
+                stored = tail.data[tail.used..][0..n];
+                @memcpy(stored, recycled.cells[0..n]);
+            }
+            tail.used += n;
+            tail.rows += 1;
+        }
+        g.hist_ring[(g.hist_head + g.hist_len - 1) & hmask] = .{
+            .cells = stored,
+            .wrapped = recycled.wrapped,
+            .dirty = false,
+            .used = n,
+            .mark = recycled.mark,
+            .has_wide = recycled.has_wide,
+        };
+        if (n == 1) {
+            recycled.cells[0] = .{};
+            recycled = .{ .cells = recycled.cells };
+        } else {
+            recycled.clear(.{});
+        }
+        g.screen_head = (head + 1) & rmask;
+        g.screen_ring[(g.screen_head + g.lines - 1) & rmask] = recycled;
+    }
+
     /// Scrolls rows top..=bot up. Lines leaving the top of the screen enter history.
     pub fn scrollUp(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
+        if (top == 0 and bot == g.lines - 1 and count == 1 and blank.isDefault() and g.max_history > 0 and g.hist_len == g.max_history) {
+            g.scrollUpOneDefaultAtCap();
+            return;
+        }
         const n = @min(count, bot - top + 1);
         if (top == 0) {
             const ring = g.screen_ring;

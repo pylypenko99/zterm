@@ -61,6 +61,7 @@ pub const Pane = struct {
     mutex: std.Io.Mutex = .init,
     reader_thread: ?std.Thread = null,
     pty_closed: std.atomic.Value(bool) = .init(false),
+    stopping: std.atomic.Value(bool) = .init(false),
     dirty: std.atomic.Value(bool) = .init(false),
     ui_waiting: std.atomic.Value(bool) = .init(false),
     wake_fd: linux.fd_t,
@@ -77,22 +78,17 @@ pub const Pane = struct {
     }
 
     pub fn readerMain(p: *Pane) void {
-        const buf = p.gpa.alloc(u8, 128 << 10) catch return;
+        const buf = p.gpa.alloc(u8, 64 << 10) catch return;
         defer p.gpa.free(buf);
-        while (p.pty.readOrStop(buf, p.stop_fd)) |data| {
-            var i: usize = 0;
-            while (i < data.len) {
-                while (p.ui_waiting.load(.acquire)) std.atomic.spinLoopHint();
-                p.mutex.lockUncancelable(std.Options.debug_io);
-                const end = @min(i + (64 << 10), data.len);
-                p.state.feed(data[i..end]);
-                if (p.state.term.reply.items.len > 0) {
-                    p.pty.write(p.state.term.reply.items);
-                    p.state.term.reply.clearRetainingCapacity();
-                }
-                p.mutex.unlock(std.Options.debug_io);
-                i = end;
+        while (p.pty.readOrStop(buf, p.stop_fd, &p.stopping)) |data| {
+            if (p.ui_waiting.load(.acquire)) _ = linux.sched_yield();
+            p.mutex.lockUncancelable(std.Options.debug_io);
+            p.state.feed(data);
+            if (p.state.term.reply.items.len > 0) {
+                p.pty.write(p.state.term.reply.items);
+                p.state.term.reply.clearRetainingCapacity();
             }
+            p.mutex.unlock(std.Options.debug_io);
             if (!p.dirty.swap(true, .acq_rel)) {
                 const one: u64 = 1;
                 _ = linux.write(p.wake_fd, std.mem.asBytes(&one).ptr, 8);
@@ -157,6 +153,7 @@ pub const Pane = struct {
     pub fn destroy(p: *Pane) i32 {
         wl_util.epollDel(p.app.epfd, p.wake_fd);
         // Signal readerMain to exit FIRST so the last PTY master fd closes cleanly in pty.close().
+        p.stopping.store(true, .release);
         const one: u64 = 1;
         _ = linux.write(p.stop_fd, std.mem.asBytes(&one).ptr, 8);
         if (p.reader_thread) |th| th.join();
@@ -476,6 +473,7 @@ pub const Window = struct {
 
     pub fn scheduleRender(w: *Window) void {
         w.dirty.store(true, .release);
+        if (w.frame_cb != null) return;
         const lo: u64 = @as(u64, w.cfg.modules.renderer.frame_coalesce_lower_us) * 1000;
         const hi: u64 = @as(u64, w.cfg.modules.renderer.frame_coalesce_upper_us) * 1000;
         wl_util.setTimerNs(w.timer_lower, @max(1000, lo), 0);
@@ -569,10 +567,10 @@ pub const Window = struct {
 
         if (single) {
             const p = w.findPane(w.pane_rects.items[0].id) orelse return;
-            if (p.dirty.load(.acquire)) w.pty_dirty_seen = true;
-            p.dirty.store(false, .release);
             p.lock();
+            if (p.dirty.swap(false, .acq_rel)) w.pty_dirty_seen = true;
             if (p.state.syncWait(wl_util.nowMs())) {
+                p.dirty.store(true, .release);
                 p.unlock();
                 wl_util.setTimerNs(w.timer_lower, 2_000_000, 0);
                 return;
@@ -598,9 +596,8 @@ pub const Window = struct {
             const multi_pane = w.pane_rects.items.len > 1;
             for (w.pane_rects.items) |pr| {
                 const p = w.findPane(pr.id) orelse continue;
-                if (p.dirty.load(.acquire)) w.pty_dirty_seen = true;
-                p.dirty.store(false, .release);
                 p.lock();
+                if (p.dirty.swap(false, .acq_rel)) w.pty_dirty_seen = true;
                 w.handlePaneEvents(p, pr.focused);
                 if (pr.focused) {
                     bg = p.state.term.colors.bg;
