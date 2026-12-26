@@ -2,6 +2,7 @@
 const std = @import("std");
 const c = @import("c");
 const appmod = @import("app");
+const core = @import("core");
 const Pty = @import("win/pty.zig").Pty;
 const Font = @import("win/font.zig").Font;
 const Gpu = @import("win/gpu.zig").Gpu;
@@ -100,14 +101,18 @@ const App = struct {
     }
 
     fn origin(a: *const App) c.POINT {
-        var o: c.POINT = .{ .x = a.scaled(a.state.cfg.pad_x), .y = a.scaled(a.state.cfg.pad_y) };
-        if (a.state.cfg.dynamic_padding) {
-            const used_w: i32 = @intCast(a.state.term.main.cols * a.font.cell_w);
-            const used_h: i32 = @intCast(a.state.term.main.lines * a.font.cell_h);
-            o.x = @max(o.x, @divTrunc(@as(i32, @intCast(a.renderer.gpu.width)) - used_w, 2));
-            o.y = @max(o.y, @divTrunc(@as(i32, @intCast(a.renderer.gpu.height)) - used_h, 2));
-        }
-        return o;
+        const eff = appmod.contentPadding(
+            @intCast(a.renderer.gpu.width),
+            @intCast(a.renderer.gpu.height),
+            a.state.term.main.cols,
+            a.state.term.main.lines,
+            a.font.cell_w,
+            a.font.cell_h,
+            a.scaled(a.state.cfg.pad_x),
+            a.scaled(a.state.cfg.pad_y),
+            a.state.cfg.dynamic_padding,
+        );
+        return .{ .x = eff[0], .y = eff[1] };
     }
 
     fn handleEvents(a: *App) void {
@@ -216,7 +221,7 @@ const App = struct {
             if (tfx.write_len > 0) a.pty.write(tfx.writeSlice());
             a.redraw();
         }
-        if (fx.reload_config) a.checkConfig();
+        if (fx.reload_config) a.checkConfig(true);
         if (fx.opacity_delta != 0) {
             a.state.cfg.opacity = std.math.clamp(a.state.cfg.opacity + fx.opacity_delta, 0.10, 1.0);
             a.applyOpacity();
@@ -444,26 +449,36 @@ const App = struct {
         a.resized(a.renderer.gpu.width, a.renderer.gpu.height);
     }
 
-    fn checkConfig(a: *App) void {
-        if (!a.state.cfg.live_reload) return;
+    fn checkConfig(a: *App, force: bool) void {
+        if (!force and !a.state.cfg.live_reload) return;
         const time = config.modified(a.sys, a.cfg_path);
-        if (time == null or time == a.cfg_time) return;
-        a.cfg_time = time;
+        if (!force and (time == null or time == a.cfg_time)) return;
         var arena = std.heap.ArenaAllocator.init(a.gpa);
         const cfg = config.load(arena.allocator(), a.sys, a.cfg_path) catch {
             arena.deinit();
             return;
         };
+        a.cfg_time = time;
         const old = a.cfg_arena;
+        const old_theme_mode = a.state.cfg.modules.theme.mode;
         const size_changed = cfg.font_size != a.state.cfg.font_size;
+        var tfx: appmod.Effects = .{};
         a.acquire();
         a.state.cfg = cfg;
         a.cfg_arena = arena;
         if (size_changed) a.state.font_size = cfg.font_size;
-        a.state.term.base_colors = cfg.colors;
-        a.state.term.colors = cfg.colors;
-        a.state.term.palette_gen +%= 1;
+        a.state.dark_palette = cfg.colors;
+        a.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
+        a.state.syncModules();
+        const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+            cfg.modules.theme.mode == .dark
+        else
+            a.state.term.is_dark;
+        a.state.setTheme(want_dark, &tfx);
+        if (!cfg.cursor.blink) a.state.cursor_on = true;
         a.unlock();
+        if (tfx.write_len > 0) a.pty.write(tfx.writeSlice());
+        a.applyOpacity();
         a.reloadFont();
         old.deinit();
         _ = c.SetTimer(a.hwnd, 1, cfg.blink_interval, null);
@@ -552,7 +567,7 @@ const App = struct {
                 a.redraw();
             },
             c.WM_TIMER => {
-                a.checkConfig();
+                a.checkConfig(false);
                 a.acquire();
                 a.state.cursor_on = !a.state.cursor_on;
                 a.unlock();

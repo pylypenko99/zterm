@@ -37,9 +37,10 @@ session_file = ""      # порожній рядок -> $XDG_STATE_HOME/zterm/se
 ```
 
 - Глибина вкладеності імпортів — до 5 рівнів.
-- Відсутні імпортовані файли пропускаються без помилки (як у Alacritty).
+- Відсутні імпортовані файли пропускаються під час запуску (як у Alacritty), але синтаксичні помилки в наявних імпортах зупиняють перезавантаження та зберігають останню робочу конфігурацію.
 - Значення в головному файлі перевизначають імпортовані.
-- На Linux конфіг можна перезавантажити на льоту командою `zterm msg reload-config` або дією `ReloadConfig`. На Windows працює автоматичне відстеження зміни файлу при `general.live_config_reload = true`.
+- При `general.live_config_reload = true` конфіг і всі його імпорти (включно з атомарною заміною файлу редактором та символічними посиланнями) перезавантажуються автоматично як на Linux (`inotify`), так і на Windows; усі зміни модулів застосовуються в усіх відкритих вікнах і панелях.
+- Також доступні ручне перезавантаження (`zterm msg reload-config` / дія `ReloadConfig`) і перевірка конфігу без відкриття вікна (`zterm --check-config [--config=PATH]`).
 
 ---
 
@@ -121,7 +122,7 @@ blur = true
 | `dimensions.lines` | int | `24` | Початкова висота у рядках (`>= 1`) |
 | `padding.x` | int | `0` | Горизонтальний відступ у px |
 | `padding.y` | int | `0` | Вертикальний відступ у px |
-| `dynamic_padding` | bool | `false` | Центрувати сітку всередині вільного простору (Windows) |
+| `dynamic_padding` | bool | `false` | Рівномірно розподіляти залишкові пікселі навколо сітки (Linux Wayland + Windows) |
 | `opacity` | float | `1.0` | Непрозорість фону (`0.0..1.0`) |
 | `opacity_cells` | bool | `false` | Застосовувати `opacity` до кольорових фонів клітинок |
 | `blur` | bool | `false` | Увімкнути розмиття фону |
@@ -179,6 +180,41 @@ background = "#181818"
 
 [colors.cursor]
 cursor = "#f4bf75"
+
+[colors.selection]
+# Якщо обидва параметри не задані — кольори клітинки інвертуються.
+# Підтримується псевдонім Alacritty `text` замість `foreground`.
+foreground = "#ffffff"
+background = "#008000"
+
+[colors.search.matches]
+foreground = "#ffffff"
+background = "#665500"
+
+[colors.search.focused_match]
+foreground = "#000000"
+background = "#ffa500"
+
+[colors.tabs]
+background = "#202020"
+# active_background / active_foreground — за замовчуванням беруться з colors.primary
+inactive_foreground = "#9a9a9a"
+accent = "#6a9fb5"
+separator = "#3a3a3a"
+
+[colors.pane]
+active_border = "#6a9fb5"
+inactive_border = "#3a3a3a"
+
+[colors.palette]
+background = "#1f2229"
+border = "#6a9fb5"
+title = "#f4bf75"
+prompt_background = "#14171d"
+foreground = "#d8d8d8"
+selected_background = "#364964"
+selected_foreground = "#ffffff"
+dim_foreground = "#9aa5b1"
 
 [colors.normal]
 black = "#181818"
@@ -322,6 +358,7 @@ zterm [опції] -e <команда> [аргументи...]
 | Прапор | Опис |
 |---|---|
 | `--config=<path>` | Вказати файл конфігурації |
+| `--check-config[=<path>]` | Перевірити TOML, імпорти, ключі та значення без відкриття вікна (повертає `0` або ненульовий код із `file:line: причина`) |
 | `--shell=<prog>` | Оболонка для запуску (має пріоритет над конфігом і `$SHELL`) |
 | `-W`, `--window-size-chars=<C>x<L>` | Початковий розмір вікна (напр. `100x30`) |
 | `--history=<N>` | Ліміт рядків scrollback |

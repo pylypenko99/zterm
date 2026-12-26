@@ -174,6 +174,15 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     shm_test_mod.linkSystemLibrary("wayland-client", .{});
     const shm_tests = b.addTest(.{ .name = "test-linux-shm", .root_module = shm_test_mod });
     test_step.dependOn(&b.addRunArtifact(shm_tests).step);
+
+    const watch_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/config_watch.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    const watch_tests = b.addTest(.{ .name = "test-linux-config-watch", .root_module = watch_test_mod });
+    test_step.dependOn(&b.addRunArtifact(watch_tests).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

@@ -323,6 +323,27 @@ pub fn parseMods(s: []const u8) Mods {
     return mods;
 }
 
+pub fn parseModsStrict(s: []const u8) ?Mods {
+    var mods: Mods = .{};
+    var it = std.mem.tokenizeAny(u8, s, "| ");
+    while (it.next()) |m| {
+        if (std.mem.eql(u8, m, "Shift")) {
+            mods.shift = true;
+        } else if (std.mem.eql(u8, m, "Alt") or std.mem.eql(u8, m, "Option")) {
+            mods.alt = true;
+        } else if (std.mem.eql(u8, m, "Control")) {
+            mods.ctrl = true;
+        } else if (std.mem.eql(u8, m, "Super") or std.mem.eql(u8, m, "Command")) {
+            mods.super = true;
+        } else if (std.mem.eql(u8, m, "None")) {
+            // Valid explicit empty modifier.
+        } else {
+            return null;
+        }
+    }
+    return mods;
+}
+
 pub fn parseModeFilter(s: []const u8) ModeFilter {
     var f: ModeFilter = .{};
     var it = std.mem.tokenizeAny(u8, s, "| ");
@@ -335,6 +356,31 @@ pub fn parseModeFilter(s: []const u8) ModeFilter {
         if (std.mem.eql(u8, tok, "Alt")) dst.alt = true;
         if (std.mem.eql(u8, tok, "Vi")) dst.vi = true;
         if (std.mem.eql(u8, tok, "Search")) dst.search = true;
+    }
+    return f;
+}
+
+pub fn parseModeFilterStrict(s: []const u8) ?ModeFilter {
+    var f: ModeFilter = .{};
+    var it = std.mem.tokenizeAny(u8, s, "| ");
+    while (it.next()) |raw| {
+        const neg = raw.len > 0 and raw[0] == '~';
+        const tok = if (neg) raw[1..] else raw;
+        if (tok.len == 0) return null;
+        const dst: *ModeMask = if (neg) &f.forbidden else &f.required;
+        if (std.mem.eql(u8, tok, "AppCursor")) {
+            dst.app_cursor = true;
+        } else if (std.mem.eql(u8, tok, "AppKeypad")) {
+            dst.app_keypad = true;
+        } else if (std.mem.eql(u8, tok, "Alt")) {
+            dst.alt = true;
+        } else if (std.mem.eql(u8, tok, "Vi")) {
+            dst.vi = true;
+        } else if (std.mem.eql(u8, tok, "Search")) {
+            dst.search = true;
+        } else {
+            return null;
+        }
     }
     return f;
 }
@@ -567,6 +613,15 @@ test "kitty keyboard encoding and mode filters" {
     try std.testing.expect(mf.matches(.{ .vi = true, .alt = false }));
     try std.testing.expect(!mf.matches(.{ .vi = true, .alt = true }));
     try std.testing.expect(!mf.matches(.{ .vi = false, .alt = false }));
+
+    // Strict parsers
+    try std.testing.expectEqual(Mods{ .ctrl = true, .shift = true }, parseModsStrict("Control|Shift").?);
+    try std.testing.expectEqual(Mods{}, parseModsStrict("None").?);
+    try std.testing.expectEqual(Mods{}, parseModsStrict("").?);
+    try std.testing.expectEqual(@as(?Mods, null), parseModsStrict("Control|Bogus"));
+    try std.testing.expectEqual(mf, parseModeFilterStrict("~Alt|Vi").?);
+    try std.testing.expectEqual(@as(?ModeFilter, null), parseModeFilterStrict("~Unknown"));
+    try std.testing.expectEqual(@as(?ModeFilter, null), parseModeFilterStrict("~"));
 }
 
 test "mouse encoding" {

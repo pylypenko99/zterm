@@ -571,7 +571,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 try r.drawPreedit(&r.front, font, pe, px, py, rect_x + rect_w, t.colors);
             };
             if (draw_border) {
-                const bcol = if (f.focused) palette.hex(0x6a9fb5) else palette.hex(0x3a3a3a);
+                const bcol = if (f.focused) t.colors.pane.active_border else t.colors.pane.inactive_border;
                 try r.outline(&r.front, rect_x, rect_y, rect_w, rect_h, bcol);
             }
             if (f.overlay) |ov| {
@@ -584,9 +584,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             if (tabs.len <= 1) return;
             const cw: i32 = @intCast(font.cell_w);
             const ch: i32 = @intCast(font.cell_h);
-            const bg_bar = palette.hex(0x202020);
-            const bg_act = colors.bg;
-            const accent = palette.hex(0x6a9fb5);
+            const bg_bar = colors.tabs.bg;
+            const bg_act = colors.tabs.active_bg orelse colors.bg;
+            const fg_act = colors.tabs.active_fg orelse colors.fg;
+            const accent = colors.tabs.accent;
+            const sep = colors.tabs.separator;
             try r.front.append(r.gpa, solid(0, 0, width, bar_h, bg_bar));
             const tw = @max(1, @divTrunc(width, @as(i32, @intCast(tabs.len))));
             for (tabs, 0..) |tab, i| {
@@ -596,7 +598,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     try r.front.append(r.gpa, solid(tx, 0, w, bar_h, bg_act));
                     try r.front.append(r.gpa, solid(tx, bar_h - 2, w, 2, accent));
                 }
-                if (i > 0) try r.front.append(r.gpa, solid(tx, 2, 1, bar_h - 4, palette.hex(0x3a3a3a)));
+                if (i > 0) try r.front.append(r.gpa, solid(tx, 2, 1, bar_h - 4, sep));
                 const ty = @divTrunc(bar_h - ch, 2);
                 const max_chars: usize = @intCast(@max(0, @divTrunc(w - cw, cw)));
                 var buf: [128]u8 = undefined;
@@ -605,7 +607,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     tab.title,
                     if (tab.zoomed) " [Z]" else "",
                 }) catch tab.title;
-                try r.drawText(&r.front, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) colors.fg else palette.hex(0x9a9a9a));
+                try r.drawText(&r.front, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) fg_act else colors.tabs.inactive_fg);
             }
         }
 
@@ -656,7 +658,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         }
 
         fn drawOverlay(r: *Renderer, list: *std.ArrayList(Quad), font: *Font, ov: *const Overlay, area_x: i32, area_y: i32, area_w: i32, area_h: i32, colors: palette.Palette) !void {
-            _ = colors;
+            const pui = colors.palette_ui;
             const cw: i32 = @intCast(font.cell_w);
             const ch: i32 = @intCast(font.cell_h);
             const pad_x: i32 = cw;
@@ -668,41 +670,36 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             const bx = area_x + @divTrunc(area_w - box_w, 2);
             const by = area_y + @divTrunc(area_h - box_h, 4);
 
-            const bg_panel = palette.hex(0x1f2229);
-            const bg_sel = palette.hex(0x364964);
-            const border = palette.hex(0x6a9fb5);
-            const fg_hi = palette.hex(0xffffff);
-            const fg_dim = palette.hex(0x9aa5b1);
             const max_chars: usize = @intCast(@max(4, @divTrunc(box_w - pad_x * 2, cw)));
 
-            try list.append(r.gpa, solid(bx, by, box_w, box_h, bg_panel));
-            try r.outline(list, bx, by, box_w, box_h, border);
+            try list.append(r.gpa, solid(bx, by, box_w, box_h, pui.bg));
+            try r.outline(list, bx, by, box_w, box_h, pui.border);
 
             var cy = by + pad_y;
-            try r.drawText(list, font, ov.title, bx + pad_x, cy, max_chars, palette.hex(0xf4bf75));
+            try r.drawText(list, font, ov.title, bx + pad_x, cy, max_chars, pui.title);
             cy += ch + 2;
             if (ov.prompt) |pr| {
-                try list.append(r.gpa, solid(bx + 4, cy - 1, box_w - 8, ch + 1, palette.hex(0x14171d)));
-                try r.drawText(list, font, pr, bx + pad_x, cy, max_chars, fg_hi);
+                try list.append(r.gpa, solid(bx + 4, cy - 1, box_w - 8, ch + 1, pui.prompt_bg));
+                try r.drawText(list, font, pr, bx + pad_x, cy, max_chars, pui.selected_fg);
                 cy += ch + 3;
             }
             for (ov.items) |it| {
                 if (cy + ch > by + box_h - pad_y) break;
                 if (it.selected) {
-                    try list.append(r.gpa, solid(bx + 2, cy - 1, box_w - 4, ch + 2, bg_sel));
+                    try list.append(r.gpa, solid(bx + 2, cy - 1, box_w - 4, ch + 2, pui.selected_bg));
                 }
                 const sc_cols: usize = if (it.shortcut.len > 0) @min(it.shortcut.len + 2, max_chars / 2) else 0;
                 const lbl_cols = max_chars -| sc_cols;
-                try r.drawText(list, font, it.label, bx + pad_x, cy, lbl_cols, if (it.selected) fg_hi else palette.hex(0xd8d8d8));
+                try r.drawText(list, font, it.label, bx + pad_x, cy, lbl_cols, if (it.selected) pui.selected_fg else pui.fg);
                 if (it.shortcut.len > 0 and sc_cols > 2) {
                     const sx = bx + box_w - pad_x - @as(i32, @intCast(it.shortcut.len)) * cw;
-                    try r.drawText(list, font, it.shortcut, sx, cy, it.shortcut.len, fg_dim);
+                    try r.drawText(list, font, it.shortcut, sx, cy, it.shortcut.len, pui.dim_fg);
                 }
                 cy += ch + 2;
             }
             if (ov.footer) |ft| {
                 if (cy + ch <= by + box_h) {
-                    try r.drawText(list, font, ft, bx + pad_x, cy, max_chars, fg_dim);
+                    try r.drawText(list, font, ft, bx + pad_x, cy, max_chars, pui.dim_fg);
                 }
             }
         }
@@ -829,15 +826,22 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 if (row_has_search) if (f.search) |s| switch (s.matchAt(row_id, x)) {
                     .none => {},
                     .match => {
-                        bg = palette.hex(0x665500);
-                        fg = palette.hex(0xffffff);
+                        bg = t.colors.search.match_bg;
+                        fg = t.colors.search.match_fg;
                     },
                     .focused => {
-                        bg = palette.hex(0xffa500);
-                        fg = palette.hex(0x000000);
+                        bg = t.colors.search.focused_bg;
+                        fg = t.colors.search.focused_fg;
                     },
                 };
-                if (row_has_sel) if (f.selection) |s| if (s.contains(row_id, x)) std.mem.swap(Rgb, &fg, &bg);
+                if (row_has_sel) if (f.selection) |s| if (s.contains(row_id, x)) {
+                    if (t.colors.selection.fg == null and t.colors.selection.bg == null) {
+                        std.mem.swap(Rgb, &fg, &bg);
+                    } else {
+                        if (t.colors.selection.fg) |sfg| fg = sfg;
+                        if (t.colors.selection.bg) |sbg| bg = sbg;
+                    }
+                };
                 if (cell.flags.dim) fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
                 const px: i32 = f.pad_x + @as(i32, @intCast(x)) * cw;
 
@@ -1198,4 +1202,117 @@ test "incremental row cache, box drawing, vi cursor, and search overlays" {
     font.fill_atlas = false;
     r.clearAtlas();
     try expectSame(gpa, &r, &t, &font, frame);
+}
+
+test "selection colors and dark/light theme UI colors" {
+    const MockGpu = struct {
+        width: u32 = 320,
+        height: u32 = 200,
+        pub fn upload(_: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {}
+        pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
+    };
+    const MockFont = struct {
+        cell_w: u32 = 8,
+        cell_h: u32 = 16,
+        baseline: i32 = 12,
+        underline_y: i32 = 14,
+        strike_y: i32 = 8,
+        line_h: u32 = 1,
+        pixels: [8 * 16 * 3]u8 = @splat(255),
+        pub fn rasterize(self: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            return .{ .x = 0, .y = -8, .w = 6, .h = 10, .data = self.pixels[0 .. 6 * 10 * 3] };
+        }
+    };
+    const R = RendererFor(MockGpu, MockFont);
+    const gpa = std.testing.allocator;
+    var t = try Terminal.init(gpa, 10, 3, 10);
+    defer t.deinit();
+    var p: core.parser.Parser = .{ .gpa = gpa };
+    defer p.deinit();
+    p.feed(&t, "hello");
+    var font: MockFont = .{};
+    var r: R = .{ .gpa = gpa, .gpu = .{} };
+    defer r.deinit();
+
+    const row0 = t.main.evicted;
+    var sel = Selection.init(&t.main, .simple, .{ .row = row0, .x = 0 }, core.selection.default_separators);
+    sel.update(&t.main, .{ .row = row0, .x = 2 }, core.selection.default_separators);
+    var frame: Frame = .{
+        .offset = 0,
+        .focused = false,
+        .cursor = .{},
+        .cursor_on = false,
+        .unfocused_hollow = false,
+        .selection = sel,
+        .pad_x = 0,
+        .pad_y = 0,
+    };
+
+    // 1. Default unset selection colors invert fg/bg.
+    try r.build(&t, &font, frame);
+    try std.testing.expectEqual(@as(usize, 1), r.back.items.len);
+    try std.testing.expectEqual([4]u8{ t.colors.fg.r, t.colors.fg.g, t.colors.fg.b, 255 }, r.back.items[0].color);
+    try std.testing.expectEqual([4]u8{ t.colors.bg.r, t.colors.bg.g, t.colors.bg.b, 255 }, r.front.items[0].color);
+
+    // 2. Explicit selection colors (foot-style white text on green bg).
+    t.colors.selection = .{ .fg = palette.hex(0xffffff), .bg = palette.hex(0x008000) };
+    t.palette_gen +%= 1;
+    try r.build(&t, &font, frame);
+    try std.testing.expectEqual(@as(usize, 1), r.back.items.len);
+    try std.testing.expectEqual([4]u8{ 0x00, 0x80, 0x00, 255 }, r.back.items[0].color);
+    try std.testing.expectEqual([4]u8{ 0xff, 0xff, 0xff, 255 }, r.front.items[0].color);
+
+    // 3. Partial selection colors: only bg overridden keeps original cell fg.
+    t.colors.selection = .{ .fg = null, .bg = palette.hex(0x112233) };
+    t.palette_gen +%= 1;
+    try r.build(&t, &font, frame);
+    try std.testing.expectEqual([4]u8{ 0x11, 0x22, 0x33, 255 }, r.back.items[0].color);
+    try std.testing.expectEqual([4]u8{ t.colors.fg.r, t.colors.fg.g, t.colors.fg.b, 255 }, r.front.items[0].color);
+
+    // 4. Search, pane borders, tab bar, and overlay honor theme colors.
+    const light = palette.lightDefault();
+    t.colors = light;
+    t.palette_gen +%= 1;
+    frame.selection = null;
+    var s: Search = .{};
+    defer s.deinit(gpa);
+    try s.setQuery(gpa, "el");
+    s.update(gpa, &t.main, row0 + 1);
+    frame.search = &s;
+    try r.build(&t, &font, frame);
+    try std.testing.expectEqual([4]u8{ light.search.focused_bg.r, light.search.focused_bg.g, light.search.focused_bg.b, 255 }, r.back.items[0].color);
+    try std.testing.expectEqual([4]u8{ light.search.focused_fg.r, light.search.focused_fg.g, light.search.focused_fg.b, 255 }, r.front.items[1].color);
+
+    frame.search = null;
+    r.beginMulti();
+    try r.addPane(&t, &font, frame, 0, 20, 160, 100, true);
+    var saw_inactive_border = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and std.meta.eql(q.color, [4]u8{ light.pane.inactive_border.r, light.pane.inactive_border.g, light.pane.inactive_border.b, 255 })) {
+            saw_inactive_border = true;
+        }
+    }
+    try std.testing.expect(saw_inactive_border);
+
+    r.beginMulti();
+    try r.addTabBar(&font, &.{
+        .{ .title = "a", .active = true },
+        .{ .title = "b", .active = false },
+    }, 320, 20, light);
+    try std.testing.expectEqual([4]u8{ light.tabs.bg.r, light.tabs.bg.g, light.tabs.bg.b, 255 }, r.front.items[0].color);
+
+    r.beginMulti();
+    const ov_items = [_]OverlayItem{.{ .label = "Item", .shortcut = "Ctrl+X", .selected = true }};
+    const ov: Overlay = .{ .title = "Title", .prompt = "> ", .items = &ov_items, .footer = "Hint" };
+    frame.overlay = &ov;
+    frame.overlay_gen = 1;
+    try r.build(&t, &font, frame);
+    var saw_palette_bg = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and std.meta.eql(q.color, [4]u8{ light.palette_ui.bg.r, light.palette_ui.bg.g, light.palette_ui.bg.b, 255 })) {
+            saw_palette_bg = true;
+        }
+    }
+    try std.testing.expect(saw_palette_bg);
 }

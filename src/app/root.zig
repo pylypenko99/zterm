@@ -121,6 +121,57 @@ pub const HintsMode = enum(u8) { off, urls, quick_select };
 
 pub const MouseEventKind = enum { press, release, motion };
 
+/// Distributes leftover pixels evenly around the terminal grid when `dynamic_padding` is enabled.
+pub fn contentPadding(
+    rect_w: i32,
+    rect_h: i32,
+    cols: usize,
+    lines: usize,
+    cell_w: u32,
+    cell_h: u32,
+    base_pad_x: i32,
+    base_pad_y: i32,
+    dynamic_padding: bool,
+) [2]i32 {
+    const bx = @max(0, base_pad_x);
+    const by = @max(0, base_pad_y);
+    if (!dynamic_padding) return .{ bx, by };
+    const used_w: i32 = @intCast(cols * cell_w);
+    const used_h: i32 = @intCast(lines * cell_h);
+    return .{
+        @max(bx, @divTrunc(rect_w - used_w, 2)),
+        @max(by, @divTrunc(rect_h - used_h, 2)),
+    };
+}
+
+/// Maps a physical pixel `(px, py)` inside pane rect `(rect_x, rect_y)` with effective padding
+/// `(pad_x, pad_y)` to a clamped `(col, line)` cell coordinate.
+pub fn cellAtPixel(
+    px: i32,
+    py: i32,
+    rect_x: i32,
+    rect_y: i32,
+    pad_x: i32,
+    pad_y: i32,
+    cell_w: u32,
+    cell_h: u32,
+    cols: usize,
+    lines: usize,
+) [2]usize {
+    const col = @divFloor(px - rect_x - pad_x, @as(i32, @intCast(cell_w)));
+    const line = @divFloor(py - rect_y - pad_y, @as(i32, @intCast(cell_h)));
+    return .{
+        @intCast(std.math.clamp(col, 0, @as(i32, @intCast(cols - 1)))),
+        @intCast(std.math.clamp(line, 0, @as(i32, @intCast(lines - 1)))),
+    };
+}
+
+/// Converts a Wayland 24.8 fixed-point logical coordinate at fractional scale `scale_120`
+/// (120 = 100%, 150 = 125%) to a physical pixel index without integer-truncation bias.
+pub fn fixedToPhys(fixed_24_8: i32, scale_120: u32) i32 {
+    return @intCast(@divFloor(@as(i64, fixed_24_8) * @as(i64, scale_120), 120 * 256));
+}
+
 pub const State = struct {
     gpa: std.mem.Allocator,
     cfg: Config,
@@ -1427,6 +1478,47 @@ test "app state: disabled modules suppress all corresponding features" {
     fx = .{};
     s.mouseEvent(.press, 1, 0, 0, 0, 0, 200, 300, 400, .{}, &fx);
     try std.testing.expect(!fx.primary_paste);
+}
+
+test "dynamic padding and mouse hit-testing at 100% and 125% scale" {
+    const eq = std.testing.expectEqual;
+
+    // 1. Disabled dynamic_padding returns clamped base padding.
+    try eq([2]i32{ 4, 6 }, contentPadding(800, 600, 80, 24, 9, 18, 4, 6, false));
+    try eq([2]i32{ 0, 0 }, contentPadding(800, 600, 80, 24, 9, 18, -5, -1, false));
+
+    // 2. Enabled dynamic_padding centers leftover pixels symmetrically (100% scale).
+    // Grid: 10*10 = 100 x 5*20 = 100 inside 115 x 109 -> spare 15, 9 -> eff pad 7, 4.
+    const pad_100 = contentPadding(115, 109, 10, 5, 10, 20, 0, 0, true);
+    try eq([2]i32{ 7, 4 }, pad_100);
+    // Respects base padding floor when spare space is smaller.
+    try eq([2]i32{ 10, 8 }, contentPadding(115, 109, 10, 5, 10, 20, 10, 8, true));
+
+    // Mouse mapping at 100% (scale_120 = 120) including left/top/right/bottom margins.
+    try eq([2]usize{ 0, 0 }, cellAtPixel(fixedToPhys(0, 120), fixedToPhys(0, 120), 0, 0, pad_100[0], pad_100[1], 10, 20, 10, 5));
+    try eq([2]usize{ 0, 0 }, cellAtPixel(fixedToPhys(7 * 256, 120), fixedToPhys(4 * 256, 120), 0, 0, pad_100[0], pad_100[1], 10, 20, 10, 5));
+    try eq([2]usize{ 1, 0 }, cellAtPixel(fixedToPhys(17 * 256, 120), fixedToPhys(4 * 256, 120), 0, 0, pad_100[0], pad_100[1], 10, 20, 10, 5));
+    try eq([2]usize{ 9, 4 }, cellAtPixel(fixedToPhys(114 * 256, 120), fixedToPhys(108 * 256, 120), 0, 0, pad_100[0], pad_100[1], 10, 20, 10, 5));
+
+    // 3. 125% fractional scale (scale_120 = 150) with sub-pixel logical coordinates.
+    // Suppose pane is at physical (200, 30), size 123 x 114, cell 10 x 20, 10x5 grid -> eff pad (11, 7).
+    const pad_125 = contentPadding(123, 114, 10, 5, 10, 20, 0, 0, true);
+    try eq([2]i32{ 11, 7 }, pad_125);
+    // Physical x = 200 + 11 + 10 = 221 starts col 1 -> logical x = 221 / 1.25 = 176.8.
+    // Physical x = 220 ends col 0 -> logical 176.79 (~176.79 * 256 = 45258).
+    const fx_col0: i32 = 45258;
+    const fx_col1: i32 = @intFromFloat(@round(176.8 * 256.0));
+    try eq(@as(i32, 220), fixedToPhys(fx_col0, 150));
+    try eq(@as(i32, 221), fixedToPhys(fx_col1, 150));
+    try eq([2]usize{ 0, 0 }, cellAtPixel(fixedToPhys(fx_col0, 150), fixedToPhys(37 * 256 / 125 * 100, 150), 200, 30, pad_125[0], pad_125[1], 10, 20, 10, 5));
+    try eq([2]usize{ 1, 0 }, cellAtPixel(fixedToPhys(fx_col1, 150), fixedToPhys(37 * 256 / 125 * 100, 150), 200, 30, pad_125[0], pad_125[1], 10, 20, 10, 5));
+    // Sub-pixel logical pair 13.59 vs 13.60 at 125% -> physical 16 vs 17.
+    const fx_1359: i32 = @intFromFloat(@round(13.59 * 256.0));
+    const fx_1360: i32 = @intFromFloat(@round(13.60 * 256.0));
+    try eq(@as(i32, 16), fixedToPhys(fx_1359, 150));
+    try eq(@as(i32, 17), fixedToPhys(fx_1360, 150));
+    try eq([2]usize{ 0, 0 }, cellAtPixel(fixedToPhys(fx_1359, 150), 10, 0, 0, 7, 4, 10, 20, 10, 5));
+    try eq([2]usize{ 1, 0 }, cellAtPixel(fixedToPhys(fx_1360, 150), 10, 0, 0, 7, 4, 10, 20, 10, 5));
 }
 
 test {

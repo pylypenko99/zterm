@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const core = @import("core");
 const input = @import("input");
 pub const modules = @import("modules.zig");
+pub const validate = @import("validate.zig");
 const toml = core.toml;
 const palette = core.palette;
 
@@ -132,29 +133,70 @@ pub fn modified(sys: System, path: []const u8) ?i96 {
     const s = std.Io.Dir.cwd().statFile(sys.io, path, .{}) catch return null;
     return s.mtime.nanoseconds;
 }
-fn loadTree(arena: Allocator, sys: System, path: []const u8, depth: u8) anyerror!toml.Value {
+pub const Loaded = struct {
+    cfg: Config,
+    imports: []const []const u8 = &.{},
+};
+
+pub fn resolveImportPath(arena: Allocator, sys: System, base_file: []const u8, raw: []const u8) ![]const u8 {
+    const home = sys.env.get(if (windows) "USERPROFILE" else "HOME") orelse ".";
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        return std.mem.concat(arena, u8, &.{ home, "/", raw[2..] });
+    }
+    if (std.fs.path.isAbsolute(raw)) {
+        return raw;
+    }
+    return std.mem.concat(arena, u8, &.{ std.fs.path.dirname(base_file) orelse ".", "/", raw });
+}
+
+fn loadTree(
+    arena: Allocator,
+    sys: System,
+    path: []const u8,
+    depth: u8,
+    imports_out: ?*std.ArrayList([]const u8),
+    stack: *std.ArrayList([]const u8),
+) anyerror!toml.Value {
     const text = try std.Io.Dir.cwd().readFileAlloc(sys.io, path, arena, .limited(16 << 20));
-    var p: toml.Parser = .{ .arena = arena, .s = text };
+    var p: toml.Parser = .{ .arena = arena, .s = text, .file = path };
     const own = p.parse() catch |e| {
-        std.log.err("{s}:{d}: {t}", .{ path, p.line(), e });
+        if (!builtin.is_test) std.log.err("{s}:{d}: {t}", .{ path, p.line(), e });
         return e;
     };
     const imports = if (own.get("general.import") != null) own.list("general.import") else own.list("import");
-    if (imports.len == 0 or depth == 5) return own;
+    if (imports.len == 0 or depth >= 5) return own;
     const table = try arena.create(toml.Table);
     table.* = .empty;
     const merged: toml.Value = .{ .table = table };
-    for (imports) |i| if (i == .string) {
-        const s = i.string;
-        const home = sys.env.get(if (windows) "USERPROFILE" else "HOME") orelse ".";
-        const full = if (std.mem.startsWith(u8, s, "~/"))
-            try std.mem.concat(arena, u8, &.{ home, "/", s[2..] })
-        else if (std.fs.path.isAbsolute(s))
-            s
-        else
-            try std.mem.concat(arena, u8, &.{ std.fs.path.dirname(path) orelse ".", "/", s });
-        // Missing imports are skipped, as in Alacritty.
-        const sub = loadTree(arena, sys, full, depth + 1) catch continue;
+
+    try stack.append(arena, path);
+    defer _ = stack.pop();
+
+    for (imports) |i| if (i == .string and i.string.len > 0) {
+        const full = try resolveImportPath(arena, sys, path, i.string);
+        if (imports_out) |list| {
+            var seen = false;
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing, full)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try list.append(arena, full);
+        }
+        var is_cycle = false;
+        for (stack.items) |active| {
+            if (std.mem.eql(u8, active, full)) {
+                is_cycle = true;
+                break;
+            }
+        }
+        if (is_cycle) continue;
+        // Missing imports are skipped at runtime (as in Alacritty), but syntax/parse errors propagate.
+        const sub = loadTree(arena, sys, full, depth + 1, imports_out, stack) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         try merged.merge(arena, sub);
     };
     try merged.merge(arena, own);
@@ -199,21 +241,82 @@ pub fn defaultConfig(arena: Allocator, sys: System) Config {
 }
 
 /// All memory comes from `arena` and lives as long as the returned configuration.
-pub fn load(arena: Allocator, sys: System, path: []const u8) !Config {
-    var cfg = try fromToml(arena, try loadTree(arena, sys, path, 0));
+pub fn loadWithImports(arena: Allocator, sys: System, path: []const u8) !Loaded {
+    var imports: std.ArrayList([]const u8) = .empty;
+    var stack: std.ArrayList([]const u8) = .empty;
+    const tree = try loadTree(arena, sys, path, 0, &imports, &stack);
+    var cfg = try fromToml(arena, tree);
     if (!cfg.shell_explicit) cfg.shell = defaultShell(arena, sys);
-    return cfg;
+    return .{ .cfg = cfg, .imports = imports.items };
+}
+
+pub fn loadOrDefaultWithImports(arena: Allocator, sys: System, path: []const u8) Loaded {
+    return loadWithImports(arena, sys, path) catch .{ .cfg = defaultConfig(arena, sys), .imports = &.{} };
+}
+
+/// All memory comes from `arena` and lives as long as the returned configuration.
+pub fn load(arena: Allocator, sys: System, path: []const u8) !Config {
+    return (try loadWithImports(arena, sys, path)).cfg;
 }
 
 pub fn loadOrDefault(arena: Allocator, sys: System, path: []const u8) Config {
     return load(arena, sys, path) catch defaultConfig(arena, sys);
 }
-fn color(v: toml.Value, path: []const u8) ?palette.Rgb {
-    const s = v.str(path) orelse return null;
+
+pub fn checkConfig(gpa: Allocator, sys: System, path: []const u8) !validate.Report {
+    return validate.checkFile(gpa, sys, path);
+}
+
+pub fn parseColor(s: []const u8) ?palette.Rgb {
     if (std.mem.startsWith(u8, s, "0x") and s.len == 8) {
         return palette.hex(std.fmt.parseInt(u24, s[2..], 16) catch return null);
     }
     return palette.parse(s);
+}
+
+fn color(v: toml.Value, path: []const u8) ?palette.Rgb {
+    const s = v.str(path) orelse return null;
+    return parseColor(s);
+}
+
+fn parsePalette(v: toml.Value, prefix: []const u8, p: *palette.Palette) void {
+    const tbl = v.get(prefix) orelse return;
+    if (color(tbl, "primary.foreground")) |x| p.fg = x;
+    if (color(tbl, "primary.background")) |x| p.bg = x;
+    if (color(tbl, "cursor.cursor")) |x| p.cursor = x;
+    // Alacritty alias `text`, overridden by `foreground` if both are present.
+    if (color(tbl, "selection.text")) |x| p.selection.fg = x;
+    if (color(tbl, "selection.foreground")) |x| p.selection.fg = x;
+    if (color(tbl, "selection.background")) |x| p.selection.bg = x;
+    const names = [_][]const u8{ "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" };
+    inline for (names, 0..) |n, i| {
+        if (color(tbl, "normal." ++ n)) |x| p.table[i] = x;
+        if (color(tbl, "bright." ++ n)) |x| p.table[i + 8] = x;
+    }
+    for (tbl.list("indexed_colors")) |e| {
+        const i = int(usize, e, "index", 0, 255) orelse continue;
+        p.table[i] = color(e, "color") orelse continue;
+    }
+    if (color(tbl, "search.matches.foreground")) |x| p.search.match_fg = x;
+    if (color(tbl, "search.matches.background")) |x| p.search.match_bg = x;
+    if (color(tbl, "search.focused_match.foreground")) |x| p.search.focused_fg = x;
+    if (color(tbl, "search.focused_match.background")) |x| p.search.focused_bg = x;
+    if (color(tbl, "tabs.background")) |x| p.tabs.bg = x;
+    if (color(tbl, "tabs.active_background")) |x| p.tabs.active_bg = x;
+    if (color(tbl, "tabs.active_foreground")) |x| p.tabs.active_fg = x;
+    if (color(tbl, "tabs.inactive_foreground")) |x| p.tabs.inactive_fg = x;
+    if (color(tbl, "tabs.accent")) |x| p.tabs.accent = x;
+    if (color(tbl, "tabs.separator")) |x| p.tabs.separator = x;
+    if (color(tbl, "pane.active_border")) |x| p.pane.active_border = x;
+    if (color(tbl, "pane.inactive_border")) |x| p.pane.inactive_border = x;
+    if (color(tbl, "palette.background")) |x| p.palette_ui.bg = x;
+    if (color(tbl, "palette.border")) |x| p.palette_ui.border = x;
+    if (color(tbl, "palette.title")) |x| p.palette_ui.title = x;
+    if (color(tbl, "palette.prompt_background")) |x| p.palette_ui.prompt_bg = x;
+    if (color(tbl, "palette.foreground")) |x| p.palette_ui.fg = x;
+    if (color(tbl, "palette.selected_background")) |x| p.palette_ui.selected_bg = x;
+    if (color(tbl, "palette.selected_foreground")) |x| p.palette_ui.selected_fg = x;
+    if (color(tbl, "palette.dim_foreground")) |x| p.palette_ui.dim_fg = x;
 }
 
 /// Number at `path` limited to min..max.
@@ -304,28 +407,10 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (int(u32, v, "cursor.blink_interval", 10, 60_000)) |n| cfg.blink_interval = n;
     if (v.boolAt("cursor.unfocused_hollow")) |b| cfg.unfocused_hollow = b;
 
-    const p = &cfg.colors;
-    if (color(v, "colors.primary.foreground")) |x| p.fg = x;
-    if (color(v, "colors.primary.background")) |x| p.bg = x;
-    if (color(v, "colors.cursor.cursor")) |x| p.cursor = x;
-    const names = [_][]const u8{ "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" };
-    inline for (names, 0..) |n, i| {
-        if (color(v, "colors.normal." ++ n)) |x| p.table[i] = x;
-        if (color(v, "colors.bright." ++ n)) |x| p.table[i + 8] = x;
-    }
-    for (v.list("colors.indexed_colors")) |e| {
-        const i = int(usize, e, "index", 0, 255) orelse continue;
-        p.table[i] = color(e, "color") orelse continue;
-    }
+    parsePalette(v, "colors", &cfg.colors);
     if (v.get("colors.light") != null) {
         var lp = palette.lightDefault();
-        if (color(v, "colors.light.primary.foreground")) |x| lp.fg = x;
-        if (color(v, "colors.light.primary.background")) |x| lp.bg = x;
-        if (color(v, "colors.light.cursor.cursor")) |x| lp.cursor = x;
-        inline for (names, 0..) |n, i| {
-            if (color(v, "colors.light.normal." ++ n)) |x| lp.table[i] = x;
-            if (color(v, "colors.light.bright." ++ n)) |x| lp.table[i + 8] = x;
-        }
+        parsePalette(v, "colors.light", &lp);
         cfg.colors_light = lp;
     }
 
@@ -659,4 +744,96 @@ test "font overrides, font offset, bell, gamma_blending, session, and custom hin
     try std.testing.expectEqualStrings("JIRA-[0-9]+", cfg.modules.hints.rules[0].regex);
     try std.testing.expectEqual(core.hints.RuleAction.command, cfg.modules.hints.rules[0].action);
     try std.testing.expectEqual(@as(usize, 2), cfg.modules.hints.rules[0].command.len);
+}
+
+test "selection and UI theme color sections parse for dark and light themes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[colors.selection]
+        \\text = "#111111"
+        \\foreground = "#ffffff"
+        \\background = "#008000"
+        \\[colors.search.matches]
+        \\foreground = "#aaaaaa"
+        \\background = "#222222"
+        \\[colors.search.focused_match]
+        \\foreground = "#000000"
+        \\background = "#ffcc00"
+        \\[colors.tabs]
+        \\background = "#101010"
+        \\active_background = "#202020"
+        \\active_foreground = "#eeeeee"
+        \\inactive_foreground = "#888888"
+        \\accent = "#00aaff"
+        \\separator = "#333333"
+        \\[colors.pane]
+        \\active_border = "#00ffaa"
+        \\inactive_border = "#444444"
+        \\[colors.palette]
+        \\background = "#1a1a1a"
+        \\border = "#556677"
+        \\title = "#ff9900"
+        \\prompt_background = "#0f0f0f"
+        \\foreground = "#cccccc"
+        \\selected_background = "#223344"
+        \\selected_foreground = "#ffffff"
+        \\dim_foreground = "#777777"
+        \\[colors.light.selection]
+        \\background = "#cceeff"
+        \\[colors.light.pane]
+        \\active_border = "#0055cc"
+    };
+    const cfg = try fromToml(arena, try p.parse());
+    try std.testing.expectEqual(palette.hex(0xffffff), cfg.colors.selection.fg.?);
+    try std.testing.expectEqual(palette.hex(0x008000), cfg.colors.selection.bg.?);
+    try std.testing.expectEqual(palette.hex(0xaaaaaa), cfg.colors.search.match_fg);
+    try std.testing.expectEqual(palette.hex(0x222222), cfg.colors.search.match_bg);
+    try std.testing.expectEqual(palette.hex(0xffcc00), cfg.colors.search.focused_bg);
+    try std.testing.expectEqual(palette.hex(0x101010), cfg.colors.tabs.bg);
+    try std.testing.expectEqual(palette.hex(0x202020), cfg.colors.tabs.active_bg.?);
+    try std.testing.expectEqual(palette.hex(0x00ffaa), cfg.colors.pane.active_border);
+    try std.testing.expectEqual(palette.hex(0x1a1a1a), cfg.colors.palette_ui.bg);
+    try std.testing.expectEqual(palette.hex(0x223344), cfg.colors.palette_ui.selected_bg);
+    try std.testing.expectEqual(@as(?palette.Rgb, null), cfg.colors_light.?.selection.fg);
+    try std.testing.expectEqual(palette.hex(0xcceeff), cfg.colors_light.?.selection.bg.?);
+    try std.testing.expectEqual(palette.hex(0x0055cc), cfg.colors_light.?.pane.active_border);
+}
+
+test "loadWithImports tracks missing imports and fails on syntax error in existing import" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = std.process.Environ.Map.init(arena);
+    const sys: System = .{ .io = std.testing.io, .env = &env };
+
+    const main_path = try std.fmt.allocPrint(arena, "{s}/zterm.toml", .{base});
+    const missing_path = try std.fmt.allocPrint(arena, "{s}/missing.toml", .{base});
+    const theme_path = try std.fmt.allocPrint(arena, "{s}/theme.toml", .{base});
+
+    // Missing import is skipped at runtime, yet recorded in imports list.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zterm.toml", .data = "import = [\"missing.toml\"]\n[window]\nopacity = 0.7\n" });
+    const loaded = try loadWithImports(arena, sys, main_path);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), loaded.cfg.opacity, 0.001);
+    try std.testing.expectEqual(@as(usize, 1), loaded.imports.len);
+    try std.testing.expectEqualStrings(missing_path, loaded.imports[0]);
+
+    // Syntax error in existing import propagates out of loadWithImports.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme.toml", .data = "[broken\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zterm.toml", .data = "import = [\"theme.toml\"]\n" });
+    try std.testing.expectError(error.Syntax, loadWithImports(arena, sys, main_path));
+    try std.testing.expect(modified(sys, theme_path) != null);
+}
+
+test {
+    _ = validate;
 }

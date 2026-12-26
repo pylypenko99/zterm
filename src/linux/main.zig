@@ -30,6 +30,7 @@ const usage_text =
     \\  -h, --help                   Show this help message and exit
     \\  -v, --version                Print version and exit
     \\      --config=PATH            Use a specific configuration file
+    \\      --check-config[=PATH]    Validate config and imports, then exit
     \\      --init-config[=PATH]     Generate full documented config file and exit
     \\      --force                  Overwrite existing file with init-config
     \\      --shell=PATH             Override default shell executable
@@ -123,6 +124,8 @@ pub fn main(init: std.process.Init) !void {
 
     var opts: Options = .{};
     var client_mode = false;
+    var check_config_mode = false;
+    var check_config_target: ?[]const u8 = null;
     var init_config_mode = false;
     var init_config_target: ?[]const u8 = null;
     var force_flag = false;
@@ -145,6 +148,11 @@ pub fn main(init: std.process.Init) !void {
             const ver_msg = "zterm " ++ core.terminal.version ++ "\n";
             server.writeAll(1, ver_msg) catch {};
             return;
+        } else if (std.mem.eql(u8, a, "--check-config")) {
+            check_config_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--check-config=")) {
+            check_config_mode = true;
+            check_config_target = a["--check-config=".len..];
         } else if (std.mem.eql(u8, a, "--init-config")) {
             init_config_mode = true;
         } else if (std.mem.startsWith(u8, a, "--init-config=")) {
@@ -207,6 +215,9 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, th, "light")) opts.theme = .light else if (std.mem.eql(u8, th, "dark")) opts.theme = .dark;
         } else if (std.mem.startsWith(u8, a, "--config=")) {
             cfg_override = a["--config=".len..];
+        } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
+            i += 1;
+            cfg_override = args[i];
         } else {
             try cmd.append(arena, a);
             while (i + 1 < args.len) {
@@ -215,6 +226,21 @@ pub fn main(init: std.process.Init) !void {
             }
             break;
         }
+    }
+
+    if (check_config_mode) {
+        const target = check_config_target orelse cfg_override orelse try config.defaultPath(arena, sys);
+        var rep = try config.checkConfig(gpa, sys, target);
+        defer rep.deinit(gpa);
+        if (rep.ok()) {
+            const msg = std.fmt.allocPrint(gpa, "Config OK: {s}\n", .{target}) catch "Config OK\n";
+            server.writeAll(1, msg) catch {};
+            std.process.exit(0);
+        }
+        const body = try rep.formatAlloc(gpa);
+        defer gpa.free(body);
+        server.writeAll(2, body) catch {};
+        std.process.exit(1);
     }
 
     if (init_config_mode) {
@@ -237,7 +263,8 @@ pub fn main(init: std.process.Init) !void {
     defer cfg_arena.deinit();
     const cfg_path = cfg_override orelse try config.defaultPath(gpa, sys);
     defer if (cfg_override == null) gpa.free(cfg_path);
-    var cfg = config.loadOrDefault(cfg_arena.allocator(), sys, cfg_path);
+    const loaded = config.loadOrDefaultWithImports(cfg_arena.allocator(), sys, cfg_path);
+    var cfg = loaded.cfg;
     if (shell_override) |sh| {
         const sh_slice = try cfg_arena.allocator().alloc([]const u8, 1);
         sh_slice[0] = sh;
@@ -267,7 +294,7 @@ pub fn main(init: std.process.Init) !void {
         cfg.modules.theme.mode = t;
     }
 
-    const app = try WaylandApp.init(gpa, cfg, cfg_path, init.io, init.environ_map, opts);
+    const app = try WaylandApp.init(gpa, cfg, cfg_path, loaded.imports, init.io, init.environ_map, opts);
     defer app.deinit();
 
     if (!opts.server_mode) {

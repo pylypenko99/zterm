@@ -236,7 +236,7 @@ pub const text_input_listener = c.zwp_text_input_v3_listener{
 fn onPtrEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, surface: ?*c.wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
     app.pointer_serial = serial;
-    app.pointer_px_logical = .{ c.wl_fixed_to_int(sx), c.wl_fixed_to_int(sy) };
+    app.pointer_pos_fixed = .{ sx, sy };
     app.pointer_win = null;
     for (app.windows.items) |w| if (w.surface == surface) {
         app.pointer_win = w;
@@ -262,14 +262,14 @@ fn onPtrLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) c
 fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
     const w = app.pointer_win orelse return;
-    app.pointer_px_logical = .{ c.wl_fixed_to_int(sx), c.wl_fixed_to_int(sy) };
-    const px = w.physX(app.pointer_px_logical[0]);
-    const py = w.physY(app.pointer_px_logical[1]);
+    app.pointer_pos_fixed = .{ sx, sy };
+    const px = w.physFixed(app.pointer_pos_fixed[0]);
+    const py = w.physFixed(app.pointer_pos_fixed[1]);
     const p = w.activePane();
     const at = p.cellAt(&w.font, px, py);
     var fx: appmod.Effects = .{};
     p.lock();
-    p.state.mouseEvent(.motion, 3, at[0], at[1], px, py, @intCast(p.rect.h), time, 400, app.kb_mods, &fx);
+    p.state.mouseEvent(.motion, 3, at[0], at[1], px - p.rect.x, py - p.rect.y, @intCast(p.rect.h), time, 400, app.kb_mods, &fx);
     const over_url = p.state.hovered_url != null;
     p.unlock();
     app.setPointerShape(over_url, false);
@@ -280,12 +280,12 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
     app.seat_serial = serial;
     const w = app.pointer_win orelse return;
-    const px = w.physX(app.pointer_px_logical[0]);
-    const py = w.physY(app.pointer_px_logical[1]);
+    const px = w.physFixed(app.pointer_pos_fixed[0]);
+    const py = w.physFixed(app.pointer_pos_fixed[1]);
 
     if (state == c.WL_POINTER_BUTTON_STATE_PRESSED and button == 0x110) {
         const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
-        switch (w.workspace.hitTest(px, py, vp, w.tabBarH(), 2)) {
+        switch (w.workspace.hitTest(px, py, vp, w.tabBarH(), w.splitGap())) {
             .tab => |ti| {
                 w.workspace.selectTab(ti);
                 w.relayout();
@@ -312,7 +312,7 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
     const at = p.cellAt(&w.font, px, py);
     var fx: appmod.Effects = .{};
     p.lock();
-    p.state.mouseEvent(kind, b, at[0], at[1], px, py, @intCast(p.rect.h), time, 400, app.kb_mods, &fx);
+    p.state.mouseEvent(kind, b, at[0], at[1], px - p.rect.x, py - p.rect.y, @intCast(p.rect.h), time, 400, app.kb_mods, &fx);
     p.unlock();
     w.applyEffects(p, &fx);
 }
@@ -326,8 +326,8 @@ fn onPtrAxis(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, axis: u32, value: c.w
     const ticks: i32 = @intFromFloat(@divTrunc(app.axis_accum, step));
     if (ticks == 0) return;
     app.axis_accum -= @as(f64, @floatFromInt(ticks)) * step;
-    const px = w.physX(app.pointer_px_logical[0]);
-    const py = w.physY(app.pointer_px_logical[1]);
+    const px = w.physFixed(app.pointer_pos_fixed[0]);
+    const py = w.physFixed(app.pointer_pos_fixed[1]);
     const p = w.activePane();
     const at = p.cellAt(&w.font, px, py);
     var fx: appmod.Effects = .{};

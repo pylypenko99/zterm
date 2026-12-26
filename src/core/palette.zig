@@ -7,12 +7,56 @@ pub fn hex(v: u24) Rgb {
     return .{ .r = @intCast(v >> 16), .g = @intCast(v >> 8 & 0xff), .b = @intCast(v & 0xff) };
 }
 
+pub const SelectionColors = struct {
+    /// null: invert the cell's foreground/background when both are null.
+    fg: ?Rgb = null,
+    bg: ?Rgb = null,
+};
+
+pub const SearchColors = struct {
+    match_fg: Rgb = hex(0xffffff),
+    match_bg: Rgb = hex(0x665500),
+    focused_fg: Rgb = hex(0x000000),
+    focused_bg: Rgb = hex(0xffa500),
+};
+
+pub const TabColors = struct {
+    bg: Rgb = hex(0x202020),
+    /// null: fall back to Palette.bg / Palette.fg.
+    active_bg: ?Rgb = null,
+    active_fg: ?Rgb = null,
+    inactive_fg: Rgb = hex(0x9a9a9a),
+    accent: Rgb = hex(0x6a9fb5),
+    separator: Rgb = hex(0x3a3a3a),
+};
+
+pub const PaneColors = struct {
+    active_border: Rgb = hex(0x6a9fb5),
+    inactive_border: Rgb = hex(0x3a3a3a),
+};
+
+pub const PaletteUiColors = struct {
+    bg: Rgb = hex(0x1f2229),
+    border: Rgb = hex(0x6a9fb5),
+    title: Rgb = hex(0xf4bf75),
+    prompt_bg: Rgb = hex(0x14171d),
+    fg: Rgb = hex(0xd8d8d8),
+    selected_bg: Rgb = hex(0x364964),
+    selected_fg: Rgb = hex(0xffffff),
+    dim_fg: Rgb = hex(0x9aa5b1),
+};
+
 pub const Palette = struct {
     table: [256]Rgb = default_table,
     fg: Rgb = hex(0xd8d8d8),
     bg: Rgb = hex(0x181818),
     /// null: the cursor inverts the cell below it.
     cursor: ?Rgb = null,
+    selection: SelectionColors = .{},
+    search: SearchColors = .{},
+    tabs: TabColors = .{},
+    pane: PaneColors = .{},
+    palette_ui: PaletteUiColors = .{},
 };
 
 pub fn lightDefault() Palette {
@@ -27,6 +71,35 @@ pub fn lightDefault() Palette {
         .fg = hex(0x1e1e2e),
         .bg = hex(0xf7f7f7),
         .cursor = hex(0x1e66f5),
+        .selection = .{},
+        .search = .{
+            .match_fg = hex(0x1e1e2e),
+            .match_bg = hex(0xf9e2af),
+            .focused_fg = hex(0xffffff),
+            .focused_bg = hex(0xdf8e1d),
+        },
+        .tabs = .{
+            .bg = hex(0xe6e8ef),
+            .active_bg = null,
+            .active_fg = null,
+            .inactive_fg = hex(0x6c6f85),
+            .accent = hex(0x1e66f5),
+            .separator = hex(0xccd0da),
+        },
+        .pane = .{
+            .active_border = hex(0x1e66f5),
+            .inactive_border = hex(0xccd0da),
+        },
+        .palette_ui = .{
+            .bg = hex(0xeff1f5),
+            .border = hex(0x1e66f5),
+            .title = hex(0xdf8e1d),
+            .prompt_bg = hex(0xffffff),
+            .fg = hex(0x1e1e2e),
+            .selected_bg = hex(0xcfe0ff),
+            .selected_fg = hex(0x1e1e2e),
+            .dim_fg = hex(0x6c6f85),
+        },
     };
 }
 

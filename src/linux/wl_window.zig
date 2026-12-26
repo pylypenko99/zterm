@@ -43,6 +43,8 @@ pub const Pane = struct {
     state: appmod.State,
     pty: Pty,
     rect: mux.Rect = .{ .x = 0, .y = 0, .w = 640, .h = 384 },
+    pad_x_eff: i32 = 0,
+    pad_y_eff: i32 = 0,
     mutex: std.Io.Mutex = .init,
     reader_thread: ?std.Thread = null,
     pty_closed: std.atomic.Value(bool) = .init(false),
@@ -90,18 +92,26 @@ pub const Pane = struct {
     }
 
     pub fn cellAt(p: *const Pane, font: *const Font, phys_x: i32, phys_y: i32) [2]usize {
-        const col = @divFloor(phys_x - p.rect.x - p.state.cfg.pad_x, @as(i32, @intCast(font.cell_w)));
-        const line = @divFloor(phys_y - p.rect.y - p.state.cfg.pad_y, @as(i32, @intCast(font.cell_h)));
-        return .{
-            @intCast(std.math.clamp(col, 0, @as(i32, @intCast(p.state.term.main.cols - 1)))),
-            @intCast(std.math.clamp(line, 0, @as(i32, @intCast(p.state.term.main.lines - 1)))),
-        };
+        return appmod.cellAtPixel(
+            phys_x,
+            phys_y,
+            p.rect.x,
+            p.rect.y,
+            p.pad_x_eff,
+            p.pad_y_eff,
+            font.cell_w,
+            font.cell_h,
+            p.state.term.main.cols,
+            p.state.term.main.lines,
+        );
     }
 
     pub fn updateGeom(p: *Pane, r: mux.Rect, font: *const Font) void {
         p.rect = r;
-        const pad_x: u32 = @intCast(@max(0, p.state.cfg.pad_x * 2));
-        const pad_y: u32 = @intCast(@max(0, p.state.cfg.pad_y * 2));
+        const base_x = p.win.physX(@max(0, p.state.cfg.pad_x));
+        const base_y = p.win.physY(@max(0, p.state.cfg.pad_y));
+        const pad_x: u32 = @intCast(base_x * 2);
+        const pad_y: u32 = @intCast(base_y * 2);
         const rw: u32 = @intCast(@max(1, r.w));
         const rh: u32 = @intCast(@max(1, r.h));
         const cols = @max(2, (rw -| pad_x) / font.cell_w);
@@ -114,6 +124,19 @@ pub const Pane = struct {
         p.state.term.graphics.cell_w = font.cell_w;
         p.state.term.graphics.cell_h = font.cell_h;
         const changed = p.state.resize(cols, lines) catch false;
+        const eff = appmod.contentPadding(
+            r.w,
+            r.h,
+            p.state.term.main.cols,
+            p.state.term.main.lines,
+            font.cell_w,
+            font.cell_h,
+            base_x,
+            base_y,
+            p.state.cfg.dynamic_padding,
+        );
+        p.pad_x_eff = eff[0];
+        p.pad_y_eff = eff[1];
         p.unlock();
         if (changed) p.pty.resize(cols, lines);
     }
@@ -246,17 +269,28 @@ pub const Window = struct {
         return @max(0, w.cfg.modules.mux.split_gap);
     }
 
+    pub fn effectiveScale120(w: *const Window) u32 {
+        return if (w.cfg.modules.fractional_scale.enabled) w.scale_120 else 120;
+    }
+
     pub fn physX(w: *const Window, lx: i32) i32 {
-        return @intCast(@divTrunc(@as(i64, lx) * w.scale_120 + 60, 120));
+        const s = w.effectiveScale120();
+        return @intCast(@divTrunc(@as(i64, lx) * s + 60, 120));
     }
 
     pub fn physY(w: *const Window, ly: i32) i32 {
-        return @intCast(@divTrunc(@as(i64, ly) * w.scale_120 + 60, 120));
+        const s = w.effectiveScale120();
+        return @intCast(@divTrunc(@as(i64, ly) * s + 60, 120));
+    }
+
+    pub fn physFixed(w: *const Window, fixed: c.wl_fixed_t) i32 {
+        return appmod.fixedToPhys(fixed, w.effectiveScale120());
     }
 
     pub fn physSize(w: *const Window, lw: u32, lh: u32) [2]u32 {
-        const pw = @max(1, @as(u32, @intCast((@as(u64, lw) * w.scale_120 + 60) / 120)));
-        const ph = @max(1, @as(u32, @intCast((@as(u64, lh) * w.scale_120 + 60) / 120)));
+        const s = w.effectiveScale120();
+        const pw = @max(1, @as(u32, @intCast((@as(u64, lw) * s + 60) / 120)));
+        const ph = @max(1, @as(u32, @intCast((@as(u64, lh) * s + 60) / 120)));
         return .{ pw, ph };
     }
 
@@ -371,8 +405,8 @@ pub const Window = struct {
             w.draw_images.append(w.gpa, .{
                 .id = img.id ^ (@as(u32, p.id) << 24),
                 .gen = img.gen,
-                .dst_x = rect.x + p.state.cfg.pad_x + @as(i32, @intCast(pl.col)) * cw,
-                .dst_y = rect.y + p.state.cfg.pad_y + row_off * ch,
+                .dst_x = rect.x + p.pad_x_eff + @as(i32, @intCast(pl.col)) * cw,
+                .dst_y = rect.y + p.pad_y_eff + row_off * ch,
                 .dst_w = @as(i32, @intCast(pl.cols)) * cw,
                 .dst_h = @as(i32, @intCast(pl.rows)) * ch,
                 .src_x = pl.src_x,
@@ -435,6 +469,7 @@ pub const Window = struct {
         const preedit: ?[]const u8 = if (w.cfg.modules.ime.enabled and w.app.ime_preedit.items.len > 0) w.app.ime_preedit.items else null;
         const single = w.workspace.tabs.items.len == 1 and w.pane_rects.items.len == 1;
         var bg = w.cfg.colors.bg;
+        var active_colors = w.cfg.colors;
 
         if (single) {
             const p = w.findPane(w.pane_rects.items[0].id) orelse return;
@@ -448,14 +483,15 @@ pub const Window = struct {
             }
             w.handlePaneEvents(p, true);
             bg = p.state.term.colors.bg;
-            var fr = p.state.frame(p.state.cfg.pad_x, p.state.cfg.pad_y);
+            var fr = p.state.frame(p.rect.x + p.pad_x_eff, p.rect.y + p.pad_y_eff);
             fr.preedit = preedit;
             const built = w.renderer.build(&p.state.term, &w.font, fr);
             w.collectPaneImages(p, w.pane_rects.items[0].rect, fr.offset);
             // Update IME cursor rect
             if (w.app.focused_win == w) if (w.app.text_input) |ti| {
-                const cx = @divTrunc(@as(i32, @intCast(p.state.term.cur.pos.x * w.font.cell_w)) * 120, @as(i32, @intCast(w.scale_120)));
-                const cy = @divTrunc(@as(i32, @intCast(p.state.term.cur.pos.y * w.font.cell_h)) * 120, @as(i32, @intCast(w.scale_120)));
+                const eff_s: i32 = @intCast(w.effectiveScale120());
+                const cx = @divTrunc((p.rect.x + p.pad_x_eff + @as(i32, @intCast(p.state.term.cur.pos.x * w.font.cell_w))) * 120, eff_s);
+                const cy = @divTrunc((p.rect.y + p.pad_y_eff + @as(i32, @intCast(p.state.term.cur.pos.y * w.font.cell_h))) * 120, eff_s);
                 c.zwp_text_input_v3_set_cursor_rectangle(ti, cx, cy, @intCast(w.font.cell_w), @intCast(w.font.cell_h));
                 c.zwp_text_input_v3_commit(ti);
             };
@@ -470,8 +506,11 @@ pub const Window = struct {
                 p.dirty.store(false, .release);
                 p.lock();
                 w.handlePaneEvents(p, pr.focused);
-                if (pr.focused) bg = p.state.term.colors.bg;
-                var fr = p.state.frame(pr.rect.x + p.state.cfg.pad_x, pr.rect.y + p.state.cfg.pad_y);
+                if (pr.focused) {
+                    bg = p.state.term.colors.bg;
+                    active_colors = p.state.term.colors;
+                }
+                var fr = p.state.frame(pr.rect.x + p.pad_x_eff, pr.rect.y + p.pad_y_eff);
                 fr.focused = fr.focused and pr.focused;
                 if (pr.focused) fr.preedit = preedit;
                 w.renderer.addPane(&p.state.term, &w.font, fr, pr.rect.x, pr.rect.y, pr.rect.w, pr.rect.h, multi_pane) catch {};
@@ -492,7 +531,7 @@ pub const Window = struct {
                         .zoomed = tab.zoomed,
                     }) catch {};
                 }
-                w.renderer.addTabBar(&w.font, w.tab_infos.items, gw, w.tabBarH(), w.cfg.colors) catch {};
+                w.renderer.addTabBar(&w.font, w.tab_infos.items, gw, w.tabBarH(), active_colors) catch {};
             }
         }
 
@@ -588,7 +627,10 @@ pub const Window = struct {
             w.activePane().state.font_size = clamped;
             w.renderer.clearAtlas();
             w.relayout();
-        } else |_| {}
+        } else |_| {
+            w.renderer.cache_valid = false;
+            w.relayout();
+        }
     }
 
     pub fn newTab(w: *Window, argv: ?[]const []const u8) void {
@@ -828,7 +870,7 @@ pub const Window = struct {
             if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
             w.scheduleRender();
         }
-        if (fx.reload_config) w.app.reloadConfig();
+        if (fx.reload_config) _ = w.app.reloadConfig();
         if (fx.new_tab) w.newTab(null);
         if (fx.close_pane) w.closePane(p);
         if (fx.next_tab) {
@@ -843,7 +885,7 @@ pub const Window = struct {
         if (fx.split_vertical) w.splitPane(.vertical);
         if (fx.focus_pane) |dir| {
             const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
-            if (w.workspace.focusDir(dir, vp, w.tabBarH(), 2) != null) w.scheduleRender();
+            if (w.workspace.focusDir(dir, vp, w.tabBarH(), w.splitGap()) != null) w.scheduleRender();
         }
         if (fx.toggle_pane_zoom) {
             w.workspace.toggleZoom();

@@ -13,6 +13,7 @@ const Font = fontmod.Font;
 const gpu_mod = @import("gpu.zig");
 const LinuxGpu = gpu_mod.LinuxGpu;
 const server = @import("server.zig");
+const ConfigWatch = @import("config_watch.zig").ConfigWatch;
 const wl_util = @import("wl_util.zig");
 const wl_window = @import("wl_window.zig");
 const wl_input = @import("wl_input.zig");
@@ -106,19 +107,21 @@ pub const WaylandApp = struct {
 
     focused_win: ?*Window = null,
     pointer_win: ?*Window = null,
-    pointer_px_logical: [2]i32 = .{ 0, 0 },
+    pointer_pos_fixed: [2]c.wl_fixed_t = .{ 0, 0 },
     pointer_serial: u32 = 0,
     seat_serial: u32 = 0,
     axis_accum: f64 = 0,
 
-    // Event loop + IPC
+    // Event loop + IPC + live config watch
     epfd: linux.fd_t,
     server_fd: linux.fd_t = -1,
+    config_watch: ConfigWatch,
+    reload_timer_fd: linux.fd_t = -1,
     socket_path: ?[]u8 = null,
     windows: std.ArrayList(*Window) = .empty,
     running: bool = true,
 
-    pub fn init(gpa: std.mem.Allocator, cfg: config.Config, cfg_path: []const u8, io: std.Io, env: *const std.process.Environ.Map, opts: Options) !*WaylandApp {
+    pub fn init(gpa: std.mem.Allocator, cfg: config.Config, cfg_path: []const u8, initial_imports: []const []const u8, io: std.Io, env: *const std.process.Environ.Map, opts: Options) !*WaylandApp {
         const display = c.wl_display_connect(null) orelse return error.WaylandConnect;
         errdefer c.wl_display_disconnect(display);
         const registry = c.wl_display_get_registry(display) orelse return error.WaylandRegistry;
@@ -133,6 +136,8 @@ pub const WaylandApp = struct {
         fc.enabled = cfg.modules.font_cache.enabled;
         fc.max_idle_fonts = cfg.modules.font_cache.max_idle_fonts;
         fc.max_cached_glyphs = cfg.modules.font_cache.max_cached_glyphs;
+        const cw = ConfigWatch.init(gpa) catch ConfigWatch{ .gpa = gpa, .fd = -1 };
+        const reload_timer = try wl_util.createTimerFd();
         app.* = .{
             .gpa = gpa,
             .io = io,
@@ -146,6 +151,8 @@ pub const WaylandApp = struct {
             .registry = registry,
             .xkb_ctx = xkb_ctx,
             .epfd = epfd,
+            .config_watch = cw,
+            .reload_timer_fd = reload_timer,
             .repeat_fd = try wl_util.createTimerFd(),
         };
         _ = c.wl_registry_add_listener(registry, &registry_listener, app);
@@ -172,6 +179,11 @@ pub const WaylandApp = struct {
 
         wl_util.epollAdd(epfd, c.wl_display_get_fd(display));
         wl_util.epollAdd(epfd, app.repeat_fd);
+        wl_util.epollAdd(epfd, app.reload_timer_fd);
+        if (app.config_watch.fd >= 0) {
+            wl_util.epollAdd(epfd, app.config_watch.fd);
+            app.refreshConfigWatch(initial_imports);
+        }
 
         // Listen on an IPC socket when enabled (always in --server mode; standalone gated by standalone_socket).
         const want_sock = opts.server_mode or (cfg.modules.ipc.enabled and cfg.modules.ipc.standalone_socket);
@@ -206,6 +218,8 @@ pub const WaylandApp = struct {
             app.gpa.free(sp);
         }
         if (app.repeat_fd >= 0) _ = linux.close(app.repeat_fd);
+        if (app.reload_timer_fd >= 0) _ = linux.close(app.reload_timer_fd);
+        app.config_watch.deinit();
         _ = linux.close(app.epfd);
         app.clipboard_text.deinit(app.gpa);
         app.primary_text.deinit(app.gpa);
@@ -326,33 +340,133 @@ pub const WaylandApp = struct {
         return w;
     }
 
-    pub fn reloadConfig(app: *WaylandApp) void {
+    pub fn refreshConfigWatch(app: *WaylandApp, imports: []const []const u8) void {
+        if (!app.base_cfg.live_reload) {
+            app.config_watch.clear();
+            return;
+        }
+        var all: std.ArrayList([]const u8) = .empty;
+        defer all.deinit(app.gpa);
+        all.append(app.gpa, app.cfg_path) catch return;
+        all.appendSlice(app.gpa, imports) catch return;
+        app.config_watch.updatePaths(all.items);
+    }
+
+    fn syncGlobalModules(app: *WaylandApp, cfg: *const config.Config) void {
+        app.font_cache.enabled = cfg.modules.font_cache.enabled;
+        app.font_cache.max_idle_fonts = cfg.modules.font_cache.max_idle_fonts;
+        app.font_cache.max_cached_glyphs = cfg.modules.font_cache.max_cached_glyphs;
+
+        if (cfg.modules.primary_selection.enabled) {
+            if (app.prim_dev == null) if (app.prim_mgr) |pm| if (app.seat) |seat| {
+                app.prim_dev = c.zwp_primary_selection_device_manager_v1_get_device(pm, seat);
+                if (app.prim_dev) |pd| _ = c.zwp_primary_selection_device_v1_add_listener(pd, &wl_clipboard.prim_device_listener, app);
+            };
+        } else if (app.prim_src) |ps| {
+            c.zwp_primary_selection_source_v1_destroy(ps);
+            app.prim_src = null;
+        }
+
+        if (cfg.modules.ime.enabled) {
+            if (app.text_input == null) if (app.text_input_mgr) |tm| if (app.seat) |seat| {
+                app.text_input = c.zwp_text_input_manager_v3_get_text_input(tm, seat);
+                if (app.text_input) |ti| {
+                    _ = c.zwp_text_input_v3_add_listener(ti, &wl_input.text_input_listener, app);
+                    if (app.focused_win != null) {
+                        c.zwp_text_input_v3_enable(ti);
+                        c.zwp_text_input_v3_commit(ti);
+                    }
+                }
+            };
+        } else {
+            app.ime_preedit.clearRetainingCapacity();
+            app.ime_pending_preedit.clearRetainingCapacity();
+            app.ime_pending_commit.clearRetainingCapacity();
+            if (app.text_input) |ti| {
+                c.zwp_text_input_v3_disable(ti);
+                c.zwp_text_input_v3_commit(ti);
+            }
+        }
+    }
+
+    pub fn reloadConfig(app: *WaylandApp) bool {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         const sys: config.System = .{ .io = app.io, .env = app.env };
-        const cfg = config.load(arena.allocator(), sys, app.cfg_path) catch {
+        const loaded = config.loadWithImports(arena.allocator(), sys, app.cfg_path) catch |err| {
+            std.log.err("config reload failed, keeping previous configuration: {t}", .{err});
             arena.deinit();
-            return;
+            return false;
         };
+        const cfg = loaded.cfg;
+        const old_theme_mode = app.base_cfg.modules.theme.mode;
         const old = app.cfg_arena;
         app.cfg_arena = arena;
         app.base_cfg = cfg;
+        app.syncGlobalModules(&cfg);
+
         for (app.windows.items) |w| {
+            const old_font_size = w.cfg.font_size;
+            const old_frac = w.cfg.modules.fractional_scale.enabled;
+            const size_changed = cfg.font_size != old_font_size;
+
             w.cfg = cfg;
             w.opacity = cfg.opacity;
             w.blur = cfg.blur;
             w.renderer.gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
-            w.updateSurfaceOpacity();
+
+            if (cfg.modules.fractional_scale.enabled) {
+                if (w.frac_scale == null) if (app.frac_mgr) |fm| {
+                    w.frac_scale = c.wp_fractional_scale_manager_v1_get_fractional_scale(fm, w.surface);
+                    if (w.frac_scale) |fs| _ = c.wp_fractional_scale_v1_add_listener(fs, &wl_window.frac_scale_listener, w);
+                };
+                if (w.viewport == null) if (app.viewporter) |vp_mgr| {
+                    w.viewport = c.wp_viewporter_get_viewport(vp_mgr, w.surface);
+                };
+            }
+
+            if (cfg.cursor.blink) {
+                const iv = @as(u64, cfg.blink_interval) * 1_000_000;
+                wl_util.setTimerNs(w.blink_fd, iv, iv);
+            } else {
+                wl_util.disarmTimer(w.blink_fd);
+            }
+
             for (w.panes.items) |p| {
+                var tfx: appmod.Effects = .{};
                 p.lock();
                 p.state.cfg = cfg;
+                if (size_changed) p.state.font_size = cfg.font_size;
                 p.state.dark_palette = cfg.colors;
                 p.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
-                p.state.setTheme(cfg.theme == .dark, null);
+                p.state.syncModules();
+                const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+                    cfg.modules.theme.mode == .dark
+                else
+                    p.state.term.is_dark;
+                p.state.setTheme(want_dark, &tfx);
+                if (!cfg.cursor.blink) p.state.cursor_on = true;
                 p.unlock();
+                if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
             }
-            w.reloadFontForScale(cfg.font_size);
+
+            const ap = w.activePane();
+            if (!cfg.dynamic_title or ap.state.term.title.items.len == 0) {
+                if (w.gpa.dupeSentinel(u8, cfg.title, 0) catch null) |tz| {
+                    defer w.gpa.free(tz);
+                    c.xdg_toplevel_set_title(w.toplevel, tz.ptr);
+                }
+            }
+
+            w.updateSurfaceOpacity();
+            const target_pt = if (size_changed) cfg.font_size else ap.state.font_size;
+            w.reloadFontForScale(target_pt);
+            if (cfg.modules.fractional_scale.enabled != old_frac) {
+                w.applyResize(w.logical_w, w.logical_h);
+            }
         }
+        app.refreshConfigWatch(loaded.imports);
         old.deinit();
+        return true;
     }
 
     pub fn setPointerShape(app: *WaylandApp, hand: bool, force: bool) void {
@@ -428,8 +542,8 @@ pub const WaylandApp = struct {
             w.runs_command = rest.len > 0;
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "reload-config")) {
-            app.reloadConfig();
-            return server.sendMsgReply(fd, true, "ok");
+            if (app.reloadConfig()) return server.sendMsgReply(fd, true, "ok");
+            return server.sendMsgReply(fd, false, "reload failed");
         } else if (std.mem.eql(u8, cmd, "notify")) {
             const title = if (argv.len > 1) argv[1] else "zterm";
             const body = if (argv.len > 2) argv[2] else "";
@@ -511,6 +625,7 @@ pub const WaylandApp = struct {
                 return server.sendMsgReply(fd, false, "expected on|off|toggle");
             if (!w.cfg.modules.setEnabled(argv[1], st)) return server.sendMsgReply(fd, false, "unknown module");
             app.base_cfg.modules = w.cfg.modules;
+            app.syncGlobalModules(&app.base_cfg);
             w.opacity = if (w.cfg.modules.appearance.enabled) w.cfg.modules.appearance.opacity else 1.0;
             w.blur = w.cfg.modules.appearance.enabled and w.cfg.modules.appearance.blur;
             w.updateSurfaceOpacity();
@@ -522,6 +637,9 @@ pub const WaylandApp = struct {
             }
             if (std.mem.eql(u8, argv[1], "ligatures") or std.mem.eql(u8, argv[1], "color_emoji") or std.mem.eql(u8, argv[1], "fractional_scale")) {
                 w.reloadFontForScale(p.state.font_size);
+            }
+            if (std.mem.eql(u8, argv[1], "fractional_scale")) {
+                w.applyResize(w.logical_w, w.logical_h);
             }
             w.renderer.cache_valid = false;
             w.scheduleRender();
@@ -626,6 +744,17 @@ pub const WaylandApp = struct {
                 if (fd == wl_fd) continue;
                 if (fd == app.server_fd) {
                     app.acceptClient();
+                    continue;
+                }
+                if (fd == app.config_watch.fd) {
+                    if (app.config_watch.consumeRelevant() and app.base_cfg.live_reload) {
+                        wl_util.setTimerNs(app.reload_timer_fd, 50_000_000, 0);
+                    }
+                    continue;
+                }
+                if (fd == app.reload_timer_fd) {
+                    wl_util.drainFd(fd);
+                    if (app.base_cfg.live_reload) _ = app.reloadConfig();
                     continue;
                 }
                 if (fd == app.repeat_fd) {
