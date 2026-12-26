@@ -523,6 +523,11 @@ pub const Window = struct {
             }
         }
 
+        // The EGL swap commits the surface, so the logical size has to be set before it.
+        // Without it a fractionally scaled window is stretched.
+        if (w.renderer.gpu.isEgl()) if (w.viewport) |vp_obj| {
+            c.wp_viewport_set_destination(vp_obj, @intCast(w.logical_w), @intCast(w.logical_h));
+        };
         w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch return;
 
         if (w.renderer.gpu.isEgl()) {
