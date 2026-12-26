@@ -1,7 +1,7 @@
 # Maintainer: pylypenko99 <pylypenko99@users.noreply.github.com>
 
 pkgname=zterm-git
-pkgver=0.1.0.r29.g88ec600
+pkgver=0.1.0.r34.g3361e1e
 pkgrel=1
 pkgdesc="Fast, modular Wayland terminal emulator written in Zig"
 arch=('x86_64' 'aarch64')
