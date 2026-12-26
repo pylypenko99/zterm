@@ -46,6 +46,8 @@ const usage_text =
     \\      --session=PATH           Override session file path
     \\      --server[=SOCKET]        Run as background daemon
     \\      --client[=SOCKET]        Open a new window via running server
+    \\      --attach=NAME            Attach to (or create) named persistent session
+    \\      --session-name=NAME      Alias for --attach=NAME
     \\  -e, --                       Execute remaining arguments as command
     \\
 ;
@@ -124,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
 
     var opts: Options = .{};
     var client_mode = false;
+    var attach_name: ?[]const u8 = null;
     var check_config_mode = false;
     var check_config_target: ?[]const u8 = null;
     var init_config_mode = false;
@@ -179,6 +182,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, a, "--client=")) {
             client_mode = true;
             opts.socket_path = a["--client=".len..];
+        } else if (std.mem.startsWith(u8, a, "--attach=")) {
+            attach_name = a["--attach=".len..];
+        } else if (std.mem.eql(u8, a, "--attach") and i + 1 < args.len) {
+            i += 1;
+            attach_name = args[i];
+        } else if (std.mem.startsWith(u8, a, "--session-name=")) {
+            attach_name = a["--session-name=".len..];
+        } else if (std.mem.eql(u8, a, "--session-name") and i + 1 < args.len) {
+            i += 1;
+            attach_name = args[i];
         } else if (std.mem.eql(u8, a, "-W") or std.mem.eql(u8, a, "--window-size-chars")) {
             if (i + 1 < args.len) {
                 i += 1;
@@ -247,9 +260,22 @@ pub fn main(init: std.process.Init) !void {
         printInitConfig(gpa, arena, sys, init_config_target orelse cfg_override, force_flag);
     }
 
+    if (attach_name != null and !opts.server_mode) {
+        client_mode = true;
+    }
+
     if (client_mode) {
         const sp = opts.socket_path orelse try server.defaultSocketPath(gpa, init.environ_map);
         defer if (opts.socket_path == null) gpa.free(sp);
+        if (attach_name) |sname| {
+            if (!server.isValidSessionName(sname)) {
+                const msg = std.fmt.allocPrint(gpa, "zterm: invalid session name: {s}\n", .{sname}) catch "zterm: invalid session name\n";
+                server.writeAll(2, msg) catch {};
+                std.process.exit(1);
+            }
+            const code = try server.runAttachClient(gpa, sp, sname, cmd.items, init.environ_map);
+            std.process.exit(code);
+        }
         const code = try server.runClient(gpa, sp, cmd.items, init.environ_map);
         std.process.exit(code);
     }
@@ -299,7 +325,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (!opts.server_mode) {
         const argv: []const []const u8 = if (cmd.items.len > 0) cmd.items else cfg.shell;
-        const win = try app.createWindow(argv, cfg.cwd, null, -1);
+        const win = try app.createWindow(argv, cfg.cwd, null, -1, null);
         const has_command = cmd.items.len > 0;
         win.runs_command = has_command;
         if (opts.restore_session and has_command) {

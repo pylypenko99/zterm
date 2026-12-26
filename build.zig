@@ -183,6 +183,15 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const watch_tests = b.addTest(.{ .name = "test-linux-config-watch", .root_module = watch_test_mod });
     test_step.dependOn(&b.addRunArtifact(watch_tests).step);
+
+    const server_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/server.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    const server_tests = b.addTest(.{ .name = "test-linux-server", .root_module = server_test_mod });
+    test_step.dependOn(&b.addRunArtifact(server_tests).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

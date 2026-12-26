@@ -124,6 +124,7 @@ pub const WaylandApp = struct {
     reload_timer_fd: linux.fd_t = -1,
     socket_path: ?[]u8 = null,
     windows: std.ArrayList(*Window) = .empty,
+    detached_sessions: std.ArrayList(wl_window.DetachedSession) = .empty,
     running: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, cfg: config.Config, cfg_path: []const u8, initial_imports: []const []const u8, io: std.Io, env: *const std.process.Environ.Map, opts: Options) !*WaylandApp {
@@ -217,6 +218,8 @@ pub const WaylandApp = struct {
     pub fn deinit(app: *WaylandApp) void {
         for (app.windows.items) |w| w.destroy();
         app.windows.deinit(app.gpa);
+        for (app.detached_sessions.items) |*ds| ds.destroy(app.gpa);
+        app.detached_sessions.deinit(app.gpa);
         if (app.server_fd >= 0) _ = linux.close(app.server_fd);
         if (app.socket_path) |sp| {
             if (app.gpa.dupeSentinel(u8, sp, 0) catch null) |spz| {
@@ -266,7 +269,46 @@ pub const WaylandApp = struct {
         app.gpa.destroy(app);
     }
 
-    pub fn createWindow(app: *WaylandApp, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t) !*Window {
+    fn initWindowSurface(app: *WaylandApp, w: *Window, title: []const u8) !void {
+        if (w.cfg.modules.fractional_scale.enabled) {
+            if (app.frac_mgr) |fm| {
+                w.frac_scale = c.wp_fractional_scale_manager_v1_get_fractional_scale(fm, w.surface);
+                if (w.frac_scale) |fs| _ = c.wp_fractional_scale_v1_add_listener(fs, &wl_window.frac_scale_listener, w);
+            }
+            if (app.viewporter) |vp_mgr| {
+                w.viewport = c.wp_viewporter_get_viewport(vp_mgr, w.surface);
+            }
+        }
+
+        const title_z = try app.gpa.dupeSentinel(u8, title, 0);
+        defer app.gpa.free(title_z);
+
+        _ = c.xdg_surface_add_listener(w.xdg_surface, &wl_window.xdg_surface_listener, w);
+        _ = c.xdg_toplevel_add_listener(w.toplevel, &wl_window.xdg_toplevel_listener, w);
+        c.xdg_toplevel_set_app_id(w.toplevel, "zterm");
+        c.xdg_toplevel_set_title(w.toplevel, title_z.ptr);
+        if (app.decoration_mgr) |dm| {
+            w.decoration = c.zxdg_decoration_manager_v1_get_toplevel_decoration(dm, w.toplevel);
+            if (w.decoration) |d| c.zxdg_toplevel_decoration_v1_set_mode(d, c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        }
+        if (w.cfg.start_maximized) c.xdg_toplevel_set_maximized(w.toplevel);
+        if (w.cfg.start_fullscreen) c.xdg_toplevel_set_fullscreen(w.toplevel, null);
+        w.updateSurfaceOpacity();
+        c.wl_surface_commit(w.surface);
+
+        wl_util.epollAdd(app.epfd, w.timer_lower);
+        wl_util.epollAdd(app.epfd, w.timer_upper);
+        wl_util.epollAdd(app.epfd, w.blink_fd);
+        if (w.session_name != null and w.client_fd >= 0) {
+            wl_util.epollAdd(app.epfd, w.client_fd);
+        }
+        if (w.cfg.cursor.blink) {
+            const iv = @as(u64, w.cfg.blink_interval) * 1_000_000;
+            wl_util.setTimerNs(w.blink_fd, iv, iv);
+        }
+    }
+
+    pub fn createWindow(app: *WaylandApp, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
         var cfg = app.base_cfg;
         if (app.opts.cols) |v| cfg.cols = v;
         if (app.opts.lines) |v| cfg.lines = v;
@@ -283,6 +325,9 @@ pub const WaylandApp = struct {
 
         var gpu = try LinuxGpu.init(app.gpa, cfg.renderer, app.display, surface, app.shm.?, width, height, app.opts.log_render_timer);
         gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
+
+        const sname_dup: ?[]u8 = if (session_name) |sn| try app.gpa.dupe(u8, sn) else null;
+        errdefer if (sname_dup) |s| app.gpa.free(s);
 
         const w = try app.gpa.create(Window);
         w.* = .{
@@ -302,51 +347,108 @@ pub const WaylandApp = struct {
             .timer_lower = try wl_util.createTimerFd(),
             .timer_upper = try wl_util.createTimerFd(),
             .blink_fd = try wl_util.createTimerFd(),
+            .session_name = sname_dup,
+            .client_fd = client_fd,
         };
 
-        const p = try w.spawnPane(argv, cwd, raw_env, client_fd, cfg.cols, cfg.lines);
+        const p = try w.spawnPane(argv, cwd, raw_env, cfg.cols, cfg.lines);
         w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
         w.workspace.tabs.items[0].root.leaf = p.id;
         w.workspace.tabs.items[0].active_pane = p.id;
         p.rect = .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
 
-        if (cfg.modules.fractional_scale.enabled) {
-            if (app.frac_mgr) |fm| {
-                w.frac_scale = c.wp_fractional_scale_manager_v1_get_fractional_scale(fm, surface);
-                if (w.frac_scale) |fs| _ = c.wp_fractional_scale_v1_add_listener(fs, &wl_window.frac_scale_listener, w);
-            }
-            if (app.viewporter) |vp_mgr| {
-                w.viewport = c.wp_viewporter_get_viewport(vp_mgr, surface);
-            }
-        }
-
-        const title_z = try app.gpa.dupeSentinel(u8, cfg.title, 0);
-        defer app.gpa.free(title_z);
-
-        _ = c.xdg_surface_add_listener(xdg_surface, &wl_window.xdg_surface_listener, w);
-        _ = c.xdg_toplevel_add_listener(toplevel, &wl_window.xdg_toplevel_listener, w);
-        c.xdg_toplevel_set_app_id(toplevel, "zterm");
-        c.xdg_toplevel_set_title(toplevel, title_z.ptr);
-        if (app.decoration_mgr) |dm| {
-            w.decoration = c.zxdg_decoration_manager_v1_get_toplevel_decoration(dm, toplevel);
-            if (w.decoration) |d| c.zxdg_toplevel_decoration_v1_set_mode(d, c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-        }
-        if (cfg.start_maximized) c.xdg_toplevel_set_maximized(toplevel);
-        if (cfg.start_fullscreen) c.xdg_toplevel_set_fullscreen(toplevel, null);
-        w.updateSurfaceOpacity();
-        c.wl_surface_commit(surface);
-
-        wl_util.epollAdd(app.epfd, w.timer_lower);
-        wl_util.epollAdd(app.epfd, w.timer_upper);
-        wl_util.epollAdd(app.epfd, w.blink_fd);
-        if (cfg.cursor.blink) {
-            const iv = @as(u64, cfg.blink_interval) * 1_000_000;
-            wl_util.setTimerNs(w.blink_fd, iv, iv);
-        }
-
+        try app.initWindowSurface(w, cfg.title);
         try app.windows.append(app.gpa, w);
         if (app.focused_win == null) app.focused_win = w;
         return w;
+    }
+
+    pub fn detachWindow(app: *WaylandApp, w: *Window) void {
+        if (w.session_name == null or w.panes.items.len == 0) return;
+        for (app.windows.items, 0..) |item, idx| {
+            if (item == w) {
+                _ = app.windows.swapRemove(idx);
+                break;
+            }
+        }
+        if (app.focused_win == w) app.focused_win = if (app.windows.items.len > 0) app.windows.items[0] else null;
+        if (app.pointer_win == w) app.pointer_win = null;
+        var ds = w.detachIntoSession();
+        app.detached_sessions.append(app.gpa, ds) catch {
+            ds.destroy(app.gpa);
+        };
+    }
+
+    pub fn attachDetachedSession(app: *WaylandApp, idx: usize, client_fd: linux.fd_t) !*Window {
+        var ds = app.detached_sessions.orderedRemove(idx);
+        errdefer ds.destroy(app.gpa);
+
+        var cfg = app.base_cfg;
+        cfg.opacity = ds.opacity;
+        cfg.blur = ds.blur;
+        const ap_font_size = if (ds.panes.items.len > 0) ds.panes.items[0].state.font_size else cfg.font_size;
+        const spec = wl_window.fontSpec(&cfg);
+        const font = try Font.acquireSpec(&app.font_cache, spec, ap_font_size * 96.0 / 72.0, cfg.modules.ligatures.enabled, cfg.modules.color_emoji.enabled);
+
+        const surface = c.wl_compositor_create_surface(app.compositor.?) orelse return error.Surface;
+        const xdg_surface = c.xdg_wm_base_get_xdg_surface(app.wm_base.?, surface) orelse return error.XdgSurface;
+        const toplevel = c.xdg_surface_get_toplevel(xdg_surface) orelse return error.Toplevel;
+
+        var gpu = try LinuxGpu.init(app.gpa, cfg.renderer, app.display, surface, app.shm.?, ds.logical_w, ds.logical_h, app.opts.log_render_timer);
+        gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
+
+        const w = try app.gpa.create(Window);
+        w.* = .{
+            .app = app,
+            .gpa = app.gpa,
+            .cfg = cfg,
+            .font = font,
+            .renderer = .{ .gpa = app.gpa, .gpu = gpu },
+            .surface = surface,
+            .xdg_surface = xdg_surface,
+            .toplevel = toplevel,
+            .workspace = ds.workspace,
+            .panes = ds.panes,
+            .next_pane_id = ds.next_pane_id,
+            .logical_w = ds.logical_w,
+            .logical_h = ds.logical_h,
+            .opacity = ds.opacity,
+            .blur = ds.blur,
+            .runs_command = ds.runs_command,
+            .timer_lower = try wl_util.createTimerFd(),
+            .timer_upper = try wl_util.createTimerFd(),
+            .blink_fd = try wl_util.createTimerFd(),
+            .session_name = ds.name,
+            .client_fd = client_fd,
+        };
+        w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
+        for (w.panes.items) |p| p.win = w;
+
+        const ap = w.activePane();
+        const title = if (cfg.dynamic_title and ap.state.term.title.items.len > 0) ap.state.term.title.items else cfg.title;
+        try app.initWindowSurface(w, title);
+        try app.windows.append(app.gpa, w);
+        if (app.focused_win == null) app.focused_win = w;
+        w.relayout();
+        return w;
+    }
+
+    pub fn attachOrCreateSession(app: *WaylandApp, name: []const u8, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t) !*Window {
+        for (app.detached_sessions.items, 0..) |ds, idx| {
+            if (std.mem.eql(u8, ds.name, name)) {
+                return try app.attachDetachedSession(idx, client_fd);
+            }
+        }
+        for (app.windows.items) |w| {
+            if (w.session_name) |sn| if (std.mem.eql(u8, sn, name)) {
+                app.detachWindow(w);
+                if (app.detached_sessions.items.len > 0) {
+                    return try app.attachDetachedSession(app.detached_sessions.items.len - 1, client_fd);
+                }
+                break;
+            };
+        }
+        return try app.createWindow(argv, cwd, raw_env, client_fd, name);
     }
 
     pub fn refreshConfigWatch(app: *WaylandApp, imports: []const []const u8) void {
@@ -474,6 +576,30 @@ pub const WaylandApp = struct {
                 w.applyResize(w.logical_w, w.logical_h);
             }
         }
+        for (app.detached_sessions.items) |*ds| {
+            const size_changed = cfg.font_size != ds.cfg.font_size;
+            ds.cfg = cfg;
+            ds.opacity = cfg.opacity;
+            ds.blur = cfg.blur;
+            ds.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
+            for (ds.panes.items) |p| {
+                var tfx: appmod.Effects = .{};
+                p.lock();
+                p.state.cfg = cfg;
+                if (size_changed) p.state.font_size = cfg.font_size;
+                p.state.dark_palette = cfg.colors;
+                p.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
+                p.state.syncModules();
+                const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+                    cfg.modules.theme.mode == .dark
+                else
+                    p.state.term.is_dark;
+                p.state.setTheme(want_dark, &tfx);
+                if (!cfg.cursor.blink) p.state.cursor_on = true;
+                p.unlock();
+                if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+            }
+        }
         app.refreshConfigWatch(loaded.imports);
         old.deinit();
         return true;
@@ -543,18 +669,99 @@ pub const WaylandApp = struct {
         if (std.mem.eql(u8, cmd, "ls")) {
             for (app.windows.items, 0..) |w, wi| {
                 const ap = w.activePane();
-                const line = std.fmt.allocPrint(app.gpa, "win {d}: tabs={d} active_tab={d} panes={d} active_pane={d} title={s}\n", .{
-                    wi, w.workspace.tabs.items.len, w.workspace.active_tab, w.panes.items.len, ap.id, ap.state.term.title.items,
+                const line = if (w.session_name) |sn|
+                    std.fmt.allocPrint(app.gpa, "win {d}: tabs={d} active_tab={d} panes={d} active_pane={d} title={s} session={s}\n", .{
+                        wi, w.workspace.tabs.items.len, w.workspace.active_tab, w.panes.items.len, ap.id, ap.state.term.title.items, sn,
+                    }) catch break
+                else
+                    std.fmt.allocPrint(app.gpa, "win {d}: tabs={d} active_tab={d} panes={d} active_pane={d} title={s}\n", .{
+                        wi, w.workspace.tabs.items.len, w.workspace.active_tab, w.panes.items.len, ap.id, ap.state.term.title.items,
+                    }) catch break;
+                defer app.gpa.free(line);
+                out.appendSlice(app.gpa, line) catch {};
+            }
+            return server.sendMsgReply(fd, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "sessions") or std.mem.eql(u8, cmd, "ls-sessions")) {
+            for (app.windows.items) |w| {
+                const sn = w.session_name orelse continue;
+                const line = std.fmt.allocPrint(app.gpa, "{s}: state=attached tabs={d} panes={d}\n", .{
+                    sn, w.workspace.tabs.items.len, w.panes.items.len,
+                }) catch break;
+                defer app.gpa.free(line);
+                out.appendSlice(app.gpa, line) catch {};
+            }
+            for (app.detached_sessions.items) |ds| {
+                const line = std.fmt.allocPrint(app.gpa, "{s}: state=detached tabs={d} panes={d}\n", .{
+                    ds.name, ds.workspace.tabs.items.len, ds.panes.items.len,
                 }) catch break;
                 defer app.gpa.free(line);
                 out.appendSlice(app.gpa, line) catch {};
             }
             return server.sendMsgReply(fd, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "detach")) {
+            if (!app.opts.server_mode) return server.sendMsgReply(fd, false, "detach requires --server mode");
+            if (argv.len >= 2) {
+                const name = argv[1];
+                for (app.windows.items) |win| {
+                    if (win.session_name) |sn| if (std.mem.eql(u8, sn, name)) {
+                        app.detachWindow(win);
+                        return server.sendMsgReply(fd, true, "ok");
+                    };
+                }
+                for (app.detached_sessions.items) |ds| {
+                    if (std.mem.eql(u8, ds.name, name)) return server.sendMsgReply(fd, true, "ok");
+                }
+                if (!server.isValidSessionName(name)) return server.sendMsgReply(fd, false, "invalid session name");
+                const fw = app.focused_win orelse (if (app.windows.items.len > 0) app.windows.items[0] else return server.sendMsgReply(fd, false, "session not found"));
+                if (fw.session_name == null) {
+                    fw.session_name = app.gpa.dupe(u8, name) catch return server.sendMsgReply(fd, false, "oom");
+                }
+                app.detachWindow(fw);
+                return server.sendMsgReply(fd, true, "ok");
+            }
+            const fw = app.focused_win orelse (if (app.windows.items.len > 0) app.windows.items[0] else return server.sendMsgReply(fd, false, "no window"));
+            if (fw.session_name == null) return server.sendMsgReply(fd, false, "active window is not a named session (pass a session name)");
+            app.detachWindow(fw);
+            return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "attach")) {
+            if (!app.opts.server_mode) return server.sendMsgReply(fd, false, "attach requires --server mode");
+            if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: attach <name>");
+            const name = argv[1];
+            for (app.detached_sessions.items, 0..) |ds, idx| {
+                if (std.mem.eql(u8, ds.name, name)) {
+                    _ = app.attachDetachedSession(idx, -1) catch return server.sendMsgReply(fd, false, "attach failed");
+                    return server.sendMsgReply(fd, true, "ok");
+                }
+            }
+            for (app.windows.items) |win| {
+                if (win.session_name) |sn| if (std.mem.eql(u8, sn, name)) return server.sendMsgReply(fd, true, "ok");
+            }
+            return server.sendMsgReply(fd, false, "session not found");
+        } else if (std.mem.eql(u8, cmd, "kill-session")) {
+            if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: kill-session <name>");
+            const name = argv[1];
+            for (app.detached_sessions.items, 0..) |ds, idx| {
+                if (std.mem.eql(u8, ds.name, name)) {
+                    var rem = app.detached_sessions.orderedRemove(idx);
+                    rem.destroy(app.gpa);
+                    return server.sendMsgReply(fd, true, "ok");
+                }
+            }
+            for (app.windows.items, 0..) |win, idx| {
+                if (win.session_name) |sn| if (std.mem.eql(u8, sn, name)) {
+                    if (app.focused_win == win) app.focused_win = null;
+                    if (app.pointer_win == win) app.pointer_win = null;
+                    _ = app.windows.swapRemove(idx);
+                    win.destroy();
+                    return server.sendMsgReply(fd, true, "ok");
+                };
+            }
+            return server.sendMsgReply(fd, false, "session not found");
         } else if (std.mem.eql(u8, cmd, "new-window")) {
             var rest = if (argv.len > 1) argv[1..] else &.{};
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
             const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
-            const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1) catch return server.sendMsgReply(fd, false, "spawn failed");
+            const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
             w.runs_command = rest.len > 0;
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "reload-config")) {
@@ -752,8 +959,35 @@ pub const WaylandApp = struct {
                         }
                         break :blk app.base_cfg.shell;
                     } else app.base_cfg.shell;
-                    if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd)) |w| {
+                    if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
                         w.runs_command = sp.argv.len > 0;
+                    } else |_| server.sendExit(cfd, 1);
+                },
+                .attach => |at| {
+                    if (!server.isValidSessionName(at.name)) {
+                        server.sendExit(cfd, 1);
+                        continue;
+                    }
+                    var client_shell_buf: [1][]const u8 = undefined;
+                    const argv: []const []const u8 = if (at.argv.len > 0)
+                        at.argv
+                    else if (!app.base_cfg.shell_explicit) blk: {
+                        for (at.env) |kv| {
+                            if (std.mem.startsWith(u8, kv, "ZTERM_SHELL=") and kv.len > "ZTERM_SHELL=".len) {
+                                client_shell_buf[0] = kv["ZTERM_SHELL=".len..];
+                                break :blk client_shell_buf[0..1];
+                            }
+                        }
+                        for (at.env) |kv| {
+                            if (std.mem.startsWith(u8, kv, "SHELL=") and kv.len > "SHELL=".len) {
+                                client_shell_buf[0] = kv["SHELL=".len..];
+                                break :blk client_shell_buf[0..1];
+                            }
+                        }
+                        break :blk app.base_cfg.shell;
+                    } else app.base_cfg.shell;
+                    if (app.attachOrCreateSession(at.name, argv, at.cwd, if (at.env.len > 0) at.env else null, cfd)) |w| {
+                        w.runs_command = at.argv.len > 0;
                     } else |_| server.sendExit(cfd, 1);
                 },
                 .msg => |m| app.handleMsg(cfd, m.argv),
@@ -765,7 +999,29 @@ pub const WaylandApp = struct {
         const wl_fd = c.wl_display_get_fd(app.display);
         var events: [64]linux.epoll_event = undefined;
         while (app.running) {
-            // Reap closed panes and windows
+            // Reap closed panes in detached sessions
+            var di: usize = 0;
+            while (di < app.detached_sessions.items.len) {
+                var ds = &app.detached_sessions.items[di];
+                var pi: usize = 0;
+                while (pi < ds.panes.items.len) {
+                    const p = ds.panes.items[pi];
+                    if (p.pty_closed.load(.acquire)) {
+                        _ = ds.workspace.closePane(p.id);
+                        _ = ds.panes.swapRemove(pi);
+                        _ = p.destroy();
+                        continue;
+                    }
+                    pi += 1;
+                }
+                if (ds.panes.items.len == 0) {
+                    var rem = app.detached_sessions.orderedRemove(di);
+                    rem.destroy(app.gpa);
+                    continue;
+                }
+                di += 1;
+            }
+            // Reap closed panes and detach/destroy windows
             var wi: usize = 0;
             while (wi < app.windows.items.len) {
                 const w = app.windows.items[wi];
@@ -777,6 +1033,10 @@ pub const WaylandApp = struct {
                         continue;
                     }
                     pi += 1;
+                }
+                if ((w.should_detach or (w.should_close and app.opts.server_mode and w.session_name != null)) and w.panes.items.len > 0) {
+                    app.detachWindow(w);
+                    continue;
                 }
                 if (w.should_close or w.panes.items.len == 0) {
                     if (appmod.session.shouldAutosave(w.cfg.save_session, w.runs_command, w.panes.items.len)) {
@@ -841,10 +1101,21 @@ pub const WaylandApp = struct {
                     };
                     continue;
                 }
+                var handled_fd = false;
                 for (app.windows.items) |w| {
+                    if (fd == w.client_fd and w.session_name != null) {
+                        wl_util.epollDel(app.epfd, fd);
+                        _ = linux.close(fd);
+                        w.client_fd = -1;
+                        w.should_detach = true;
+                        handled_fd = true;
+                        break;
+                    }
                     if (fd == w.timer_lower or fd == w.timer_upper) {
                         wl_util.drainFd(fd);
                         w.renderNow();
+                        handled_fd = true;
+                        break;
                     } else if (fd == w.blink_fd) {
                         wl_util.drainFd(fd);
                         const p = w.activePane();
@@ -852,6 +1123,8 @@ pub const WaylandApp = struct {
                         p.state.cursor_on = !p.state.cursor_on;
                         p.unlock();
                         w.scheduleRender();
+                        handled_fd = true;
+                        break;
                     } else {
                         for (w.panes.items) |p| {
                             if (fd == p.wake_fd) {
@@ -859,9 +1132,24 @@ pub const WaylandApp = struct {
                                 p.dirty.store(false, .release);
                                 w.pty_dirty_seen = true;
                                 w.scheduleRender();
+                                handled_fd = true;
                                 break;
                             }
                         }
+                        if (handled_fd) break;
+                    }
+                }
+                if (!handled_fd) {
+                    for (app.detached_sessions.items) |*ds| {
+                        for (ds.panes.items) |p| {
+                            if (fd == p.wake_fd) {
+                                wl_util.drainFd(fd);
+                                p.dirty.store(false, .release);
+                                handled_fd = true;
+                                break;
+                            }
+                        }
+                        if (handled_fd) break;
                     }
                 }
             }

@@ -51,6 +51,7 @@ pub const entries = [_]Entry{
     .{ .label = "Reload Configuration", .shortcut = "", .action = .reload_config },
     .{ .label = "Save Session", .shortcut = "", .action = .save_session },
     .{ .label = "Restore Session", .shortcut = "", .action = .restore_session },
+    .{ .label = "Detach Session", .shortcut = "Ctrl+Shift+Q", .action = .detach_session },
     .{ .label = "New Window", .shortcut = "", .action = .new_window },
     .{ .label = "Quit", .shortcut = "", .action = .quit },
 };

@@ -57,6 +57,7 @@ pub const Effects = struct {
     new_window: bool = false,
     save_session: bool = false,
     restore_session: bool = false,
+    detach_session: bool = false,
     quit: bool = false,
     url_buf: [2048]u8 = undefined,
     url_len: usize = 0,
@@ -763,6 +764,7 @@ pub const State = struct {
             .new_window => out.new_window = true,
             .save_session => out.save_session = true,
             .restore_session => out.restore_session = true,
+            .detach_session => out.detach_session = true,
             .quit => out.quit = true,
             .chars => |bytes| {
                 out.appendWrite(bytes);

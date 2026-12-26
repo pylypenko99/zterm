@@ -131,6 +131,7 @@ pub const Action = union(enum) {
     new_window,
     save_session,
     restore_session,
+    detach_session,
     quit,
     chars: []const u8,
     command: []const []const u8,
@@ -224,6 +225,7 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "SpawnNewInstance", .new_window },
     .{ "SaveSession", .save_session },
     .{ "RestoreSession", .restore_session },
+    .{ "DetachSession", .detach_session },
     .{ "Quit", .quit },
 });
 
@@ -304,6 +306,7 @@ pub const default_bindings = [_]Binding{
     .{ .key = .page_up, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_left },
     .{ .key = .page_down, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_right },
     .{ .key = .char('L'), .mods = cs, .action = .toggle_theme },
+    .{ .key = .char('Q'), .mods = cs, .action = .detach_session },
     .{ .key = .page_up, .mods = cs, .action = .opacity_up },
     .{ .key = .page_down, .mods = cs, .action = .opacity_down },
     .{ .key = .page_up, .mods = shift, .action = .scroll_page_up },
@@ -674,4 +677,5 @@ test "key names" {
     try std.testing.expectEqual(.toggle_pin_tab, std.meta.activeTag(actions.get("PinTab").?));
     try std.testing.expectEqual(.move_tab_left, std.meta.activeTag(actions.get("MoveTabLeft").?));
     try std.testing.expectEqual(.move_tab_right, std.meta.activeTag(actions.get("MoveTabRight").?));
+    try std.testing.expectEqual(.detach_session, std.meta.activeTag(actions.get("DetachSession").?));
 }

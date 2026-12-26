@@ -638,7 +638,7 @@ enabled = true
 #
 #  Підтримувані action:
 #    Загальні:    None, ReceiveChar, ClearLogNotice, ReloadConfig,
-#                 SaveSession, RestoreSession, Quit
+#                 SaveSession, RestoreSession, DetachSession, Quit
 #    Буфер:       Copy, Paste, PasteSelection, ClearSelection, ClearHistory
 #    Прокрутка:   ScrollPageUp, ScrollPageDown, ScrollHalfPageUp,
 #                 ScrollHalfPageDown, ScrollLineUp, ScrollLineDown,
@@ -675,6 +675,7 @@ enabled = true
 #    Ctrl+Shift+A / I          — перейменувати / закріпити вкладку (подвійний клік теж перейменовує)
 #    Alt+Shift+PgUp / PgDn     — перемістити вкладку (або перетягування мишею)
 #    Ctrl+Shift+L              — перемкнути тему dark/light
+#    Ctrl+Shift+Q              — від'єднати іменовану сесію (--server)
 #    Ctrl+Shift+PgUp / PgDn    — змінити прозорість
 #    Ctrl+= / Ctrl+- / Ctrl+0  — розмір шрифту
 #    Alt+Enter                 — повноекранний режим

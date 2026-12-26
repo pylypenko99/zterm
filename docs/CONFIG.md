@@ -345,7 +345,7 @@ action = "Paste"
 
 - `mods`: `Shift`, `Alt` (`Option`), `Control`, `Super` (`Command`), розділені `|`.
 - `mode`: `AppCursor`, `AppKeypad`, `Alt`, `Vi`, `Search` (префікс `~` — заперечення).
-- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
+- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `DetachSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
 - Також замість `action` можна вказати `chars = "..."` або `command = { program = "...", args = [...] }`.
 
 ---
@@ -373,6 +373,7 @@ zterm [опції] -e <команда> [аргументи...]
 | `--theme=dark\|light` | Початкова тема |
 | `--server[=<sock>]` | Запустити фоновий демон зі спільним `FontCache` |
 | `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` |
+| `--attach=<NAME>` | Підключитися до іменованої постійної сесії (або створити її); псевдонім: `--session-name=<NAME>` |
 | `--latency-log` | Логувати затримку від клавіші до кадру (також `ZTERM_LATENCY_LOG=1`) |
 | `--session=<path>` | Власний шлях до файлу сесії |
 | `--restore-session[=<path>]` | Відновити збережену сесію при запуску (ігнорується, якщо задано команду) |
@@ -406,4 +407,8 @@ zterm msg reload-config
 zterm msg latency
 zterm msg save-session [path]
 zterm msg restore-session [path]
+zterm msg sessions
+zterm msg detach [name]
+zterm msg attach <name>
+zterm msg kill-session <name>
 ```

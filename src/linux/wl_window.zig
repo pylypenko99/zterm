@@ -38,7 +38,8 @@ pub fn fontSpec(cfg: *const config.Config) fontmod.FontSpec {
 
 pub const Pane = struct {
     id: mux.PaneId,
-    win: *Window,
+    app: *WaylandApp,
+    win: ?*Window,
     gpa: std.mem.Allocator,
     state: appmod.State,
     pty: Pty,
@@ -52,7 +53,6 @@ pub const Pane = struct {
     ui_waiting: std.atomic.Value(bool) = .init(false),
     wake_fd: linux.fd_t,
     stop_fd: linux.fd_t,
-    client_fd: linux.fd_t = -1,
 
     pub fn lock(p: *Pane) void {
         p.ui_waiting.store(true, .release);
@@ -107,9 +107,10 @@ pub const Pane = struct {
     }
 
     pub fn updateGeom(p: *Pane, r: mux.Rect, font: *const Font) void {
+        const win = p.win orelse return;
         p.rect = r;
-        const base_x = p.win.physX(@max(0, p.state.cfg.pad_x));
-        const base_y = p.win.physY(@max(0, p.state.cfg.pad_y));
+        const base_x = win.physX(@max(0, p.state.cfg.pad_x));
+        const base_y = win.physY(@max(0, p.state.cfg.pad_y));
         const pad_x: u32 = @intCast(base_x * 2);
         const pad_y: u32 = @intCast(base_y * 2);
         const rw: u32 = @intCast(@max(1, r.w));
@@ -141,18 +142,38 @@ pub const Pane = struct {
         if (changed) p.pty.resize(cols, lines);
     }
 
-    pub fn destroy(p: *Pane) void {
-        wl_util.epollDel(p.win.app.epfd, p.wake_fd);
+    pub fn destroy(p: *Pane) i32 {
+        wl_util.epollDel(p.app.epfd, p.wake_fd);
         // Signal readerMain to exit FIRST so the last PTY master fd closes cleanly in pty.close().
         const one: u64 = 1;
         _ = linux.write(p.stop_fd, std.mem.asBytes(&one).ptr, 8);
         if (p.reader_thread) |th| th.join();
         const exit_code = p.pty.close();
-        if (p.client_fd >= 0) server.sendExit(p.client_fd, exit_code);
         _ = linux.close(p.stop_fd);
         _ = linux.close(p.wake_fd);
         p.state.deinit();
         p.gpa.destroy(p);
+        return exit_code;
+    }
+};
+
+pub const DetachedSession = struct {
+    name: []u8,
+    workspace: mux.Workspace,
+    panes: std.ArrayList(*Pane),
+    next_pane_id: mux.PaneId,
+    cfg: config.Config,
+    logical_w: u32,
+    logical_h: u32,
+    opacity: f32,
+    blur: bool,
+    runs_command: bool,
+
+    pub fn destroy(ds: *DetachedSession, gpa: std.mem.Allocator) void {
+        for (ds.panes.items) |p| _ = p.destroy();
+        ds.panes.deinit(gpa);
+        ds.workspace.deinit();
+        gpa.free(ds.name);
     }
 };
 
@@ -199,8 +220,14 @@ pub const Window = struct {
     pending_h: u32 = 0,
     first_commit_done: bool = false,
     should_close: bool = false,
+    should_detach: bool = false,
     fullscreen: bool = false,
     maximized: bool = false,
+
+    /// Named persistent session metadata (used in `--server` mode).
+    session_name: ?[]u8 = null,
+    client_fd: linux.fd_t = -1,
+    last_exit_code: i32 = 0,
 
     /// Opened to run a given command, so it does not take part in session autosave.
     runs_command: bool = false,
@@ -298,7 +325,7 @@ pub const Window = struct {
         return .{ pw, ph };
     }
 
-    pub fn spawnPane(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, cols: usize, lines: usize) !*Pane {
+    pub fn spawnPane(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, cols: usize, lines: usize) !*Pane {
         var pcfg = w.cfg;
         pcfg.cols = cols;
         pcfg.lines = lines;
@@ -328,13 +355,13 @@ pub const Window = struct {
         const p = try w.gpa.create(Pane);
         p.* = .{
             .id = pid,
+            .app = w.app,
             .win = w,
             .gpa = w.gpa,
             .state = state,
             .pty = pty,
             .wake_fd = try wl_util.createEventFd(),
             .stop_fd = try wl_util.createEventFd(),
-            .client_fd = client_fd,
         };
         wl_util.epollAdd(w.app.epfd, p.wake_fd);
         p.reader_thread = try std.Thread.spawn(.{}, Pane.readerMain, .{p});
@@ -648,7 +675,7 @@ pub const Window = struct {
         w.clearDrags();
         const cmd = argv orelse w.cfg.shell;
         const ap = w.activePane();
-        const p = w.spawnPane(cmd, w.cfg.cwd, null, -1, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
+        const p = w.spawnPane(cmd, w.cfg.cwd, null, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
         w.workspace.newTab(p.id) catch return;
         w.relayout();
     }
@@ -658,7 +685,7 @@ pub const Window = struct {
         const ap = w.activePane();
         const cols = if (dir == .horizontal) @max(2, ap.state.term.main.cols / 2) else ap.state.term.main.cols;
         const lines = if (dir == .vertical) @max(1, ap.state.term.main.lines / 2) else ap.state.term.main.lines;
-        const p = w.spawnPane(w.cfg.shell, w.cfg.cwd, null, -1, cols, lines) catch return;
+        const p = w.spawnPane(w.cfg.shell, w.cfg.cwd, null, cols, lines) catch return;
         w.workspace.split(dir, p.id) catch return;
         w.relayout();
     }
@@ -676,7 +703,7 @@ pub const Window = struct {
                 break;
             }
         }
-        p.destroy();
+        w.last_exit_code = p.destroy();
         if (next == null) {
             w.should_close = true;
         } else {
@@ -755,8 +782,8 @@ pub const Window = struct {
         switch (sn.*) {
             .leaf => |lf| {
                 const cwd: ?[]const u8 = if (lf.cwd.len > 0) lf.cwd else w.cfg.cwd;
-                const p = try w.spawnPane(w.cfg.shell, cwd, null, -1, w.cfg.cols, w.cfg.lines);
-                errdefer p.destroy();
+                const p = try w.spawnPane(w.cfg.shell, cwd, null, w.cfg.cols, w.cfg.lines);
+                errdefer _ = p.destroy();
                 try new_panes.append(w.gpa, p);
                 if (lf.id == active_idx or active_id.* == null) active_id.* = p.id;
                 const n = try w.gpa.create(mux.Node);
@@ -814,7 +841,7 @@ pub const Window = struct {
         for (0..old_len) |_| {
             old_panes.append(w.gpa, w.panes.orderedRemove(0)) catch {};
         }
-        for (old_panes.items) |op| op.destroy();
+        for (old_panes.items) |op| _ = op.destroy();
         w.relayout();
     }
 
@@ -946,7 +973,7 @@ pub const Window = struct {
         }
         if (fx.minimize) c.xdg_toplevel_set_minimized(w.toplevel);
         if (fx.new_window) {
-            _ = w.app.createWindow(w.cfg.shell, w.cfg.cwd, null, -1) catch {};
+            _ = w.app.createWindow(w.cfg.shell, w.cfg.cwd, null, -1, null) catch {};
         }
         if (fx.openUrl()) |uri| w.app.openLink(uri);
         if (fx.openPath()) |fp| w.app.openPath(fp);
@@ -972,16 +999,20 @@ pub const Window = struct {
         if (fx.restore_session) {
             w.restoreSession(null) catch {};
         }
+        if (fx.detach_session) {
+            if (w.app.opts.server_mode and w.session_name != null) w.should_detach = true;
+        }
         if (fx.quit) w.should_close = true;
         if (fx.redraw) w.scheduleRender();
     }
 
-    pub fn destroy(w: *Window) void {
+    fn teardownDisplay(w: *Window) void {
         const epfd = w.app.epfd;
         wl_util.epollDel(epfd, w.timer_lower);
         wl_util.epollDel(epfd, w.timer_upper);
         wl_util.epollDel(epfd, w.blink_fd);
-        // Tear down Wayland surface first so Super+Q closes the window visually in <1 ms.
+        if (w.client_fd >= 0) wl_util.epollDel(epfd, w.client_fd);
+        // Tear down Wayland surface first so closing/detaching finishes visually in <1 ms.
         if (w.frame_cb) |cb| c.wl_callback_destroy(cb);
         if (w.bg_effect) |be| c.ext_background_effect_surface_v1_destroy(be);
         if (w.frac_scale) |fs| c.wp_fractional_scale_v1_destroy(fs);
@@ -991,18 +1022,52 @@ pub const Window = struct {
         c.xdg_surface_destroy(w.xdg_surface);
         c.wl_surface_destroy(w.surface);
         _ = c.wl_display_flush(w.app.display);
-        for (w.panes.items) |p| p.destroy();
-        w.panes.deinit(w.gpa);
         w.draw_images.deinit(w.gpa);
         w.pane_rects.deinit(w.gpa);
         w.tab_infos.deinit(w.gpa);
-        w.workspace.deinit();
         _ = linux.close(w.timer_lower);
         _ = linux.close(w.timer_upper);
         _ = linux.close(w.blink_fd);
         w.renderer.gpu.deinit();
         w.renderer.deinit();
         w.font.deinit();
+    }
+
+    pub fn detachIntoSession(w: *Window) DetachedSession {
+        w.teardownDisplay();
+        if (w.client_fd >= 0) {
+            server.sendExit(w.client_fd, 0);
+            w.client_fd = -1;
+        }
+        for (w.panes.items) |p| p.win = null;
+        const ds: DetachedSession = .{
+            .name = w.session_name.?,
+            .workspace = w.workspace,
+            .panes = w.panes,
+            .next_pane_id = w.next_pane_id,
+            .cfg = w.cfg,
+            .logical_w = w.logical_w,
+            .logical_h = w.logical_h,
+            .opacity = w.opacity,
+            .blur = w.blur,
+            .runs_command = w.runs_command,
+        };
+        w.gpa.destroy(w);
+        return ds;
+    }
+
+    pub fn destroy(w: *Window) void {
+        w.teardownDisplay();
+        for (w.panes.items) |p| {
+            w.last_exit_code = p.destroy();
+        }
+        w.panes.deinit(w.gpa);
+        w.workspace.deinit();
+        if (w.session_name) |sn| w.gpa.free(sn);
+        if (w.client_fd >= 0) {
+            server.sendExit(w.client_fd, w.last_exit_code);
+            w.client_fd = -1;
+        }
         w.gpa.destroy(w);
     }
 };
