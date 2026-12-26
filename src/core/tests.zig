@@ -244,6 +244,7 @@ test "random input and resizes keep the state consistent" {
             for (cells, 0..) |c, x| {
                 if (c.flags.wide) try std.testing.expect(x + 1 < cells.len and cells[x + 1].flags.tail);
                 if (c.flags.tail) try std.testing.expect(x > 0 and cells[x - 1].flags.wide);
+                if (c.flags.wide or c.flags.tail) try std.testing.expect(g.row(y).has_wide);
             }
         }
         f.t.reply.clearRetainingCapacity();
@@ -453,6 +454,275 @@ test "OSC 9/9;4/99/777, OSC 133;D + output range, CSI ?2031/?996n, 14t/16t, DA1,
     f.t.reply.clearRetainingCapacity();
     f.feed("\x1bP+q544e;696e646e;71756572792d6f732d6e616d65\x1b\\");
     try expectStr("\x1bP1+r544e=7a7465726d\x1b\\\x1bP1+r696e646e=1b5b257031256453\x1b\\\x1bP0+r71756572792d6f732d6e616d65\x1b\\", f.t.reply.items);
+}
+
+const Grid = @import("grid.zig").Grid;
+const Cell = @import("cell.zig").Cell;
+
+fn checkGridInvariants(g: *const Grid) !void {
+    try expectEqual(g.hist_len + g.lines, g.len);
+    for (0..g.len) |i| {
+        const row = g.abs(i);
+        const is_active = i >= g.hist_len;
+        if (is_active) {
+            try expectEqual(g.cols, row.cells.len);
+            for (row.cells[row.used..]) |c| try std.testing.expect(c.isDefault());
+        }
+        var found_wide = false;
+        for (row.cells, 0..) |c, x| {
+            if (c.flags.wide) {
+                found_wide = true;
+                try std.testing.expect(x + 1 < row.cells.len and row.cells[x + 1].flags.tail);
+            }
+            if (c.flags.tail) {
+                found_wide = true;
+                try std.testing.expect(x > 0 and row.cells[x - 1].flags.wide);
+            }
+        }
+        if (found_wide) try std.testing.expect(row.has_wide);
+    }
+}
+
+fn expectCellsEqual(a: *const Terminal, b: *const Terminal, ca: Cell, cb: Cell) !void {
+    try expectEqual(ca.cp, cb.cp);
+    try expectEqual(ca.fg, cb.fg);
+    try expectEqual(ca.bg, cb.bg);
+    try expectEqual(ca.flags, cb.flags);
+    const ea = a.extras.get(ca.extra);
+    const eb = b.extras.get(cb.extra);
+    try expectEqual(ea.combining, eb.combining);
+    try expectEqual(ea.underline_color, eb.underline_color);
+    const la = a.linkUri(ea.link);
+    const lb = b.linkUri(eb.link);
+    if (la == null and lb == null) return;
+    try std.testing.expect(la != null and lb != null);
+    try expectStr(la.?, lb.?);
+}
+
+fn expectGridsEqual(a: *const Terminal, b: *const Terminal, ga: *const Grid, gb: *const Grid) !void {
+    try checkGridInvariants(ga);
+    try checkGridInvariants(gb);
+    try expectEqual(ga.cols, gb.cols);
+    try expectEqual(ga.lines, gb.lines);
+    try expectEqual(ga.hist_len, gb.hist_len);
+    try expectEqual(ga.len, gb.len);
+    for (0..ga.len) |i| {
+        const ra = ga.abs(i);
+        const rb = gb.abs(i);
+        try expectEqual(ra.wrapped, rb.wrapped);
+        try expectEqual(ra.mark, rb.mark);
+        for (0..ga.cols) |x| {
+            try expectCellsEqual(a, b, ra.cellAt(x), rb.cellAt(x));
+        }
+    }
+}
+
+fn expectTerminalsEqual(a: *Terminal, b: *Terminal) !void {
+    try expectEqual(a.cur.pos, b.cur.pos);
+    try expectEqual(a.cur.pending, b.cur.pending);
+    try expectCellsEqual(a, b, a.cur.pen, b.cur.pen);
+    try expectEqual(a.alt_active, b.alt_active);
+    try expectEqual(a.top, b.top);
+    try expectEqual(a.bot, b.bot);
+    try expectEqual(a.modes, b.modes);
+    try expectEqual(a.keyboardFlags(), b.keyboardFlags());
+    try expectStr(a.title.items, b.title.items);
+    try expectStr(a.cwd.items, b.cwd.items);
+    try expectStr(a.clipboard.items, b.clipboard.items);
+    try expectStr(a.reply.items, b.reply.items);
+    try expectStr(a.notification.title.items, b.notification.title.items);
+    try expectStr(a.notification.body.items, b.notification.body.items);
+    try expectEqual(a.notification.urgency, b.notification.urgency);
+    try expectEqual(a.colors, b.colors);
+    try expectGridsEqual(a, b, &a.main, &b.main);
+    try expectGridsEqual(a, b, &a.alt, &b.alt);
+}
+
+test "every sequence split at every byte position matches whole feed" {
+    const seqs = [_][]const u8{
+        // CSI SGR (standard, truecolor, empty params, colon subparams, 33-param overflow)
+        "\x1b[38;5;196mR\x1b[0m",
+        "\x1b[38;2;12;34;56;48;2;99;88;77;1;3;4mX\x1b[m",
+        "\x1b[1;mA",
+        "\x1b[;31mA",
+        "\x1b[38:2::10:20:30;4:3;58:5:9mU\x1b[0m",
+        "\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32;33;31mA",
+        // CSI cursor movement, scrolling & editing
+        "abcdef\r\n123456\x1b[2;4HX",
+        "\x1b[;5HX",
+        "\x1b[2;H",
+        "abcdef\x1b[1;2H\x1b[2@\x1b[1P\x1b[2X\x1b[K",
+        "\x1b[2;4r\x1b[4;1H\n\x1b[L\x1b[M\x1b[r",
+        // CSI private modes, prefixes, intermediates & queries
+        "\x1b[?25l\x1b[?25h\x1b[?1049hHi\x1b[?1049l",
+        "\x1b[>5u\x1b[?u\x1b[<u",
+        "\x1b[5 q\x1b[0 q",
+        "\x1b[6n\x1b[?2026$p\x1b[c\x1b[>c",
+        // Embedded C0 inside CSI
+        "\x1b[1;\x0831mA",
+        // ESC & CRLF
+        "abc\r\ndef\x1b7\x1b[2;2HX\x1b8Y\x1b(0q\x1b(Ba",
+        // OSC & DCS
+        "\x1b]2;Заголовок\x1b\\A",
+        "\x1b]8;;https://example.com\x07link\x1b]8;;\x07",
+        "\x1b]4;1;#ff8000\x07\x1b]11;?\x07",
+        "\x1bP+q544e;524742\x1b\\",
+        // UTF-8, Cyrillic, CJK, wide chars, combining marks, skin-tone, ZWJ, invalid UTF-8
+        "Привіт 世😀e\u{0301}a\xff\xc3(\xed\xa0\x80z",
+        "世b\x1b[1;1HЖ",
+        "a🏽",
+        "👋🏽",
+        "abcd世\x1b[1;1H\x1b[1;5H世",
+    };
+
+    for (seqs) |seq| {
+        var whole = try Fixture.init(12, 6, 20);
+        defer whole.deinit();
+        whole.feed(seq);
+        try checkGridInvariants(&whole.t.main);
+        try checkGridInvariants(&whole.t.alt);
+
+        // All 2-way splits
+        for (1..seq.len) |k| {
+            var split = try Fixture.init(12, 6, 20);
+            defer split.deinit();
+            split.feed(seq[0..k]);
+            split.feed(seq[k..]);
+            try expectTerminalsEqual(&whole.t, &split.t);
+        }
+
+        // Byte-by-byte feed
+        var one = try Fixture.init(12, 6, 20);
+        defer one.deinit();
+        for (0..seq.len) |i| one.feed(seq[i..][0..1]);
+        try expectTerminalsEqual(&whole.t, &one.t);
+    }
+
+    // All 3-way splits on critical multi-param CSI sequences
+    const three_way = [_][]const u8{
+        "\x1b[38;5;196mR",
+        "\x1b[12;34H",
+        "\x1b[38:2::1:2:3mA",
+    };
+    for (three_way) |seq| {
+        var whole = try Fixture.init(12, 6, 20);
+        defer whole.deinit();
+        whole.feed(seq);
+        for (1..seq.len) |k1| {
+            for (k1 + 1..seq.len) |k2| {
+                var split = try Fixture.init(12, 6, 20);
+                defer split.deinit();
+                split.feed(seq[0..k1]);
+                split.feed(seq[k1..k2]);
+                split.feed(seq[k2..]);
+                try expectTerminalsEqual(&whole.t, &split.t);
+            }
+        }
+    }
+}
+
+test "wide characters keep has_wide and split cleanly after resize" {
+    // Main screen (reflow)
+    var f = try Fixture.init(10, 4, 20);
+    defer f.deinit();
+    f.feed("世😀ab");
+    try f.t.resize(5, 4);
+    try checkGridInvariants(&f.t.main);
+    try std.testing.expect(f.t.main.row(0).has_wide);
+
+    // Overwrite left half of first wide char at (1,1)
+    f.feed("\x1b[1;1Hx");
+    try checkGridInvariants(&f.t.main);
+    try f.expectRow(0, "x 😀a");
+
+    // Overwrite right half (tail) of second wide char at (1,4)
+    f.feed("\x1b[1;4Hy");
+    try checkGridInvariants(&f.t.main);
+    try f.expectRow(0, "x  ya");
+
+    // Reflow narrower and overwrite wide char with Cyrillic printRun
+    var f2 = try Fixture.init(5, 4, 20);
+    defer f2.deinit();
+    f2.feed("世😀ab");
+    try f2.t.resize(3, 4);
+    try checkGridInvariants(&f2.t.main);
+    try std.testing.expect(f2.t.main.row(0).has_wide);
+    f2.feed("\x1b[1;1HЖ");
+    try checkGridInvariants(&f2.t.main);
+    try f2.expectRow(0, "Ж");
+
+    // eraseCells, insertBlanks, deleteCells after resize
+    var f3 = try Fixture.init(10, 4, 20);
+    defer f3.deinit();
+    f3.feed("世😀");
+    try f3.t.resize(6, 4);
+    try checkGridInvariants(&f3.t.main);
+    f3.feed("\x1b[1;2H\x1b[1X");
+    try checkGridInvariants(&f3.t.main);
+    f3.feed("\x1b[1;1H世😀\x1b[1;2H\x1b[1@");
+    try checkGridInvariants(&f3.t.main);
+    f3.feed("\x1b[1;1H世😀\x1b[1;2H\x1b[1P");
+    try checkGridInvariants(&f3.t.main);
+
+    // Alt screen (non-reflow)
+    var a = try Fixture.init(10, 4, 0);
+    defer a.deinit();
+    a.feed("\x1b[?1049h世😀ab");
+    try a.t.resize(5, 4);
+    try checkGridInvariants(&a.t.alt);
+    try std.testing.expect(a.t.alt.row(0).has_wide);
+    a.feed("\x1b[1;1Hx");
+    try checkGridInvariants(&a.t.alt);
+    try a.expectRow(0, "x 😀a");
+    a.feed("\x1b[1;4Hy");
+    try checkGridInvariants(&a.t.alt);
+    try a.expectRow(0, "x  ya");
+}
+
+test "fuzz parser and terminal with arbitrary bytes, random chunk splits, and resizes" {
+    var prng = std.Random.DefaultPrng.init(0xf022_9a5e);
+    const rng = prng.random();
+    var f = try Fixture.init(16, 6, 32);
+    defer f.deinit();
+
+    const specials = [_][]const u8{
+        "\x1b[", "\x1b]", "\x1bP", "\x1b_", "\x1b\\", "\x07", "\x1b[?", "\x1b[>", "\x1b[38;2;",
+        "\x1b[38:2::", "\x1b[1049h", "\x1b[1049l", "\x1b_Ga=T,f=32,s=1,v=1;", "\x1bPq#0;2;100;0;0",
+        "世", "😀", "\u{200d}", "\u{0301}", "\r\n", "\x18", "\x1a",
+    };
+
+    var stream: [512]u8 = undefined;
+    for (0..400) |iter| {
+        var n: usize = 0;
+        while (n < stream.len) {
+            if (rng.uintLessThan(u8, 4) == 0) {
+                const tok = specials[rng.uintLessThan(usize, specials.len)];
+                const copy = @min(tok.len, stream.len - n);
+                @memcpy(stream[n..][0..copy], tok[0..copy]);
+                n += copy;
+            } else {
+                stream[n] = rng.int(u8);
+                n += 1;
+            }
+        }
+        // Feed in random chunk sizes (1..23 bytes) to stress every split boundary
+        var pos: usize = 0;
+        while (pos < n) {
+            const chunk = rng.intRangeAtMost(usize, 1, 23);
+            const end = @min(pos + chunk, n);
+            f.feed(stream[pos..end]);
+            pos = end;
+        }
+        if (iter % 15 == 0) {
+            try f.t.resize(rng.intRangeAtMost(usize, 2, 32), rng.intRangeAtMost(usize, 1, 10));
+        }
+        try checkGridInvariants(&f.t.main);
+        try checkGridInvariants(&f.t.alt);
+        try std.testing.expect(f.t.cur.pos.x < f.t.screen().cols and f.t.cur.pos.y < f.t.screen().lines);
+        try std.testing.expect(f.t.top <= f.t.bot and f.t.bot < f.t.screen().lines);
+        try std.testing.expect(f.t.graphics.total_bytes <= f.t.graphics.max_bytes);
+        f.t.reply.clearRetainingCapacity();
+    }
 }
 
 test {

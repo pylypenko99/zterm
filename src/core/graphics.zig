@@ -596,10 +596,10 @@ pub fn decodePng(gpa: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     var trns: [256]u8 = @splat(255);
 
     while (pos + 12 <= bytes.len) {
-        const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
+        const len: usize = std.mem.readInt(u32, bytes[pos..][0..4], .big);
         const typ = bytes[pos + 4 ..][0..4];
         pos += 8;
-        if (pos + len + 4 > bytes.len) return error.InvalidPng;
+        if (len > bytes.len - pos or bytes.len - pos - len < 4) return error.InvalidPng;
         const data = bytes[pos .. pos + len];
         pos += len + 4;
 
@@ -831,13 +831,13 @@ pub fn decodeSixel(gpa: std.mem.Allocator, data: []const u8) !DecodedImage {
                     const p3 = parseUint(body, &i);
                     if (cspace == 2) {
                         pal[pc] = .{
-                            @intCast(@min(255, (p1 * 255 + 50) / 100)),
-                            @intCast(@min(255, (p2 * 255 + 50) / 100)),
-                            @intCast(@min(255, (p3 * 255 + 50) / 100)),
+                            @intCast((@as(u32, @min(100, p1)) * 255 + 50) / 100),
+                            @intCast((@as(u32, @min(100, p2)) * 255 + 50) / 100),
+                            @intCast((@as(u32, @min(100, p3)) * 255 + 50) / 100),
                             255,
                         };
                     } else if (cspace == 1) {
-                        const rgb = hlsToRgb(@floatFromInt(p1), @floatFromInt(p2), @floatFromInt(p3));
+                        const rgb = hlsToRgb(@floatFromInt(@as(u32, @min(360, p1))), @floatFromInt(@as(u32, @min(100, p2))), @floatFromInt(@as(u32, @min(100, p3))));
                         pal[pc] = .{ rgb[0], rgb[1], rgb[2], 255 };
                     }
                 }
@@ -855,8 +855,8 @@ pub fn decodeSixel(gpa: std.mem.Allocator, data: []const u8) !DecodedImage {
                 if (ch_b < 0x3f or ch_b > 0x7e) continue;
                 const bits: u6 = @intCast(ch_b - 0x3f);
                 const end_x = @min(max_dim, cur_x +| repeat);
-                if (bits != 0 and end_x > cur_x) {
-                    try ensureSize(gpa, &canvas, &cw, &ch, end_x, cur_y + 6);
+                if (bits != 0 and end_x > cur_x and cur_y < max_dim) {
+                    try ensureSize(gpa, &canvas, &cw, &ch, end_x, cur_y +| 6);
                     const col = pal[color_idx];
                     for (0..6) |bit| {
                         if ((bits >> @intCast(bit)) & 1 == 0) continue;
@@ -958,4 +958,144 @@ test "sixel decoder: color registers, RLE, CR/LF" {
     // (0, 6) is blue
     const y6 = 6 * 4 * 4;
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, img.rgba[y6 .. y6 + 4]);
+}
+
+test "fuzz decodePng on malformed, mutated, and random inputs" {
+    const gpa = std.testing.allocator;
+    const seed_png = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+        0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const bad_cases = [_][]const u8{
+        "",
+        "\x89PNG\r\n\x1a\n",
+        "\x89PNG\r\n\x1a\n\xff\xff\xff\xffIHDR\x00\x00\x00\x00",
+        "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x00\x00\x00\x00",
+        "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x40\x00\x00\x00\x40\x00\x08\x06\x00\x00\x00\x00\x00\x00\x00",
+    };
+    for (bad_cases) |bc| {
+        if (decodePng(gpa, bc)) |img| gpa.free(img.rgba) else |_| {}
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0de_1234);
+    const rng = prng.random();
+    var buf: [256]u8 = undefined;
+    for (0..500) |i| {
+        const len: usize = if (i < seed_png.len * 2) seed_png.len else rng.intRangeAtMost(usize, 0, buf.len);
+        if (i < seed_png.len * 2) {
+            @memcpy(buf[0..seed_png.len], &seed_png);
+            const flips = rng.intRangeAtMost(usize, 1, 5);
+            for (0..flips) |_| {
+                const pos = rng.uintLessThan(usize, seed_png.len);
+                buf[pos] ^= @intCast(rng.intRangeAtMost(u8, 1, 255));
+            }
+        } else {
+            rng.bytes(buf[0..len]);
+            if (len >= 8 and i % 3 == 0) @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+        }
+        if (decodePng(gpa, buf[0..len])) |img| {
+            try std.testing.expectEqual(@as(usize, img.width) * img.height * 4, img.rgba.len);
+            gpa.free(img.rgba);
+        } else |_| {}
+    }
+}
+
+test "fuzz decodeSixel and Store.handleSixel on malformed and extreme RLE inputs" {
+    const gpa = std.testing.allocator;
+    const extremes = [_][]const u8{
+        "",
+        "q",
+        "0;0;0q!999999999~",
+        "0;0;0q\"1;1;99999;99999#0;2;999999999;999999999;999999999~",
+        "0;0;0q#99999999;1;99999999;99999999;99999999!5~",
+        "0;0;0q\"1;1;1;1#0;2;100;0;0\x00\xff!0\x7f",
+        "0;0;0q#0;2;50;50;50!",
+    };
+    var store: Store = .{};
+    defer store.deinit(gpa);
+    for (extremes) |ex| {
+        if (decodeSixel(gpa, ex)) |img| gpa.free(img.rgba) else |_| {}
+        _ = store.handleSixel(gpa, ex, 0, 0);
+        try std.testing.expect(store.total_bytes <= store.max_bytes);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x51a1_f022);
+    const rng = prng.random();
+    const alphabet = "0123456789;#\"$!-?@~qABC\x00\xff";
+    var buf: [192]u8 = undefined;
+    for (0..500) |i| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        if (len >= 2) {
+            buf[0] = '0';
+            buf[1] = 'q';
+            for (2..len) |j| buf[j] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        } else {
+            rng.bytes(buf[0..len]);
+        }
+        if (decodeSixel(gpa, buf[0..len])) |img| {
+            try std.testing.expectEqual(@as(usize, img.width) * img.height * 4, img.rgba.len);
+            gpa.free(img.rgba);
+        } else |_| {}
+        if (i % 5 == 0) _ = store.handleSixel(gpa, buf[0..len], 0, 0);
+        try std.testing.expect(store.total_bytes <= store.max_bytes);
+    }
+}
+
+test "fuzz Store.handleKitty on malformed params, chunking, zlib, and random payloads" {
+    const gpa = std.testing.allocator;
+    var store: Store = .{};
+    defer store.deinit(gpa);
+    store.max_bytes = 4 << 20;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(gpa);
+
+    const cases = [_][]const u8{
+        "",
+        "G",
+        "Ga=T,f=32,s=999999,v=999999;AAAA",
+        "Ga=T,f=24,s=1,v=1,o=z;not-valid-base64!!!",
+        "Ga=T,f=100,o=z;eJw=",
+        "Ga=t,f=32,s=1,v=1,m=1;////",
+        "Gm=1;////",
+        "Gm=0;w==",
+        "Ga=d,d=a",
+        "Ga=d,d=i,i=999999",
+        "Ga=d,d=c",
+        "Ga=d,d=p,p=1",
+        "Ga=p,i=1,x=999,y=999,w=999,h=999,c=50,r=50",
+        "Ga=q,i=1,f=32,s=1,v=1;!!!",
+    };
+    for (cases) |cs| {
+        reply.clearRetainingCapacity();
+        _ = store.handleKitty(gpa, cs, 0, 0, &reply);
+        try std.testing.expect(store.total_bytes <= store.max_bytes);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x4177_beef);
+    const rng = prng.random();
+    const actions = [_]u8{ 'T', 't', 'p', 'd', 'q', 'x' };
+    const fmts = [_]u32{ 24, 32, 100, 99 };
+    var pbuf: [256]u8 = undefined;
+    for (0..500) |_| {
+        const a = actions[rng.uintLessThan(usize, actions.len)];
+        const f = fmts[rng.uintLessThan(usize, fmts.len)];
+        const s = rng.intRangeAtMost(u32, 0, 16);
+        const v = rng.intRangeAtMost(u32, 0, 16);
+        const id = rng.intRangeAtMost(u32, 0, 8);
+        const m: u8 = if (rng.boolean()) '1' else '0';
+        const oz: []const u8 = if (rng.boolean()) ",o=z" else "";
+        const head = std.fmt.bufPrint(&pbuf, "Ga={c},i={d},f={d},s={d},v={d},m={c}{s};", .{ a, id, f, s, v, m, oz }) catch continue;
+        const tail_len = rng.intRangeAtMost(usize, 0, pbuf.len - head.len);
+        rng.bytes(pbuf[head.len .. head.len + tail_len]);
+        reply.clearRetainingCapacity();
+        _ = store.handleKitty(gpa, pbuf[0 .. head.len + tail_len], 0, 0, &reply);
+        try std.testing.expect(store.total_bytes <= store.max_bytes);
+    }
 }

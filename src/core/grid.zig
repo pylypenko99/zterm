@@ -526,16 +526,18 @@ pub const Grid = struct {
                         cur_x = 0;
                     }
                 }
-                const dst = out.row(filled - 1).cells;
+                const dst_row = out.row(filled - 1);
+                const dst = dst_row.cells;
                 dst[ox] = c;
                 if (w == 2) {
+                    dst_row.has_wide = true;
                     dst[ox + 1] = c;
                     dst[ox + 1].cp = 0;
                     dst[ox + 1].flags.wide = false;
                     dst[ox + 1].flags.tail = true;
                 }
                 ox += w;
-                out.row(filled - 1).touch(ox);
+                dst_row.touch(ox);
             }
             if (is_cur and cur.x >= n) {
                 cur_id = out.evicted + out.hist_len + filled - 1;

@@ -107,7 +107,7 @@ pub const Parser = struct {
                         var np: usize = 0;
                         var val: u16 = 0;
                         var in_num = false;
-                        var fast_ok = true;
+                        var done = false;
                         while (j < bytes.len) {
                             const cb = bytes[j];
                             if (cb >= '0' and cb <= '9') {
@@ -115,10 +115,7 @@ pub const Parser = struct {
                                 in_num = true;
                                 j += 1;
                             } else if (cb == ';') {
-                                if (np >= max_params) {
-                                    fast_ok = false;
-                                    break;
-                                }
+                                if (np + 1 >= max_params) break;
                                 p.params[np] = val;
                                 np += 1;
                                 val = 0;
@@ -126,10 +123,6 @@ pub const Parser = struct {
                                 j += 1;
                             } else if (cb >= 0x40 and cb <= 0x7e) {
                                 if (in_num or np > 0) {
-                                    if (np >= max_params) {
-                                        fast_ok = false;
-                                        break;
-                                    }
                                     p.params[np] = val;
                                     np += 1;
                                 }
@@ -141,31 +134,11 @@ pub const Parser = struct {
                                     .inter = 0,
                                     .final = cb,
                                 });
-                                fast_ok = false;
-                                j = 0;
+                                done = true;
                                 break;
-                            } else {
-                                fast_ok = false;
-                                break;
-                            }
+                            } else break;
                         }
-                        if (j == 0 and !fast_ok) continue;
-                        if (fast_ok) {
-                            // Hit end-of-buffer mid-CSI: preserve state for next feed().
-                            if (in_num and np < max_params) {
-                                p.params[np] = val;
-                                np += 1;
-                            } else if (np == 0) {
-                                p.params[0] = 0;
-                            }
-                            p.nparams = np;
-                            p.sub = 0;
-                            p.prefix = prefix;
-                            p.inter = 0;
-                            p.state = .csi;
-                            i = bytes.len;
-                            continue;
-                        }
+                        if (done) continue;
                     }
                     if (b >= 0xc2 and b <= 0xf4) {
                         var cps: [128]u21 = undefined;

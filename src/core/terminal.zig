@@ -232,6 +232,14 @@ pub const Terminal = struct {
         }
     }
 
+    /// Clears an orphaned tail cell at `x` after `x - 1` was just overwritten by a run.
+    fn clearOrphanTail(row: *grid.Row, x: usize) void {
+        if (x >= row.cells.len or !row.cells[x].flags.tail) return;
+        row.cells[x].cp = 0;
+        row.cells[x].flags.wide = false;
+        row.cells[x].flags.tail = false;
+    }
+
     fn wrap(t: *Terminal) void {
         t.screen().row(t.cur.pos.y).wrapped = true;
         t.cur.pos.x = 0;
@@ -321,7 +329,7 @@ pub const Terminal = struct {
             if (cp >= 0x10000 and isEmojiModifier(cp)) {
                 if (row_started) {
                     if (x == cols) row.touch(cols) else {
-                        splitWide(row, x);
+                        if (row.has_wide) clearOrphanTail(row, x);
                         row.touch(x);
                     }
                     row.dirty = true;
@@ -334,7 +342,10 @@ pub const Terminal = struct {
                     t.cur.pos.x = x;
                     t.cur.pending = false;
                 }
-                t.combine(cp);
+                t.print(cp);
+                row = t.screen().row(t.cur.pos.y);
+                x = if (t.cur.pending) cols else t.cur.pos.x;
+                last_cp = t.last_cp;
                 continue;
             }
             const w = width.of(cp);
@@ -344,7 +355,7 @@ pub const Terminal = struct {
                     t.cur.zwj_pending = false;
                     if (row_started) {
                         if (x == cols) row.touch(cols) else {
-                            if (row.has_wide) splitWide(row, x);
+                            if (row.has_wide) clearOrphanTail(row, x);
                             row.touch(x);
                         }
                         row.dirty = true;
@@ -382,7 +393,9 @@ pub const Terminal = struct {
                 } else {
                     if (x + 2 > cols) {
                         if (x < cols) {
-                            if (!row_started and row.has_wide) splitWide(row, x);
+                            if (row.has_wide) {
+                                if (row_started) clearOrphanTail(row, x) else splitWide(row, x);
+                            }
                             row.cells[x].flags.filler = true;
                             row.used = cols;
                             row.dirty = true;
@@ -411,7 +424,7 @@ pub const Terminal = struct {
                     if (x == cols) {
                         row.touch(cols);
                     } else {
-                        if (row.has_wide) splitWide(row, x);
+                        if (row.has_wide) clearOrphanTail(row, x);
                         row.touch(x);
                     }
                     row.dirty = true;
@@ -436,7 +449,7 @@ pub const Terminal = struct {
             } else {
                 t.cur.pos.x = x;
                 t.cur.pending = false;
-                if (row.has_wide) splitWide(row, x);
+                if (row.has_wide) clearOrphanTail(row, x);
                 row.touch(x);
             }
             row.dirty = true;
@@ -466,8 +479,10 @@ pub const Terminal = struct {
         if (t.cur.pos.x + w > cols) {
             if (!t.modes.autowrap) return;
             const last = t.screen().row(t.cur.pos.y);
+            if (last.has_wide) splitWide(last, t.cur.pos.x);
             last.cells[t.cur.pos.x].flags.filler = true;
             last.used = cols;
+            last.dirty = true;
             t.wrap();
         }
         if (t.modes.insert) t.insertBlanks(w);
