@@ -1,4 +1,4 @@
-//! Platform-independent input: key names, bindings and the bytes sent to the program.
+//! Platform-independent input: key names, bindings, Kitty protocol and mouse encoding.
 const std = @import("std");
 
 pub const Mods = packed struct(u8) {
@@ -7,6 +7,33 @@ pub const Mods = packed struct(u8) {
     ctrl: bool = false,
     super: bool = false,
     _: u4 = 0,
+};
+
+pub const ModeMask = packed struct(u8) {
+    app_cursor: bool = false,
+    alt: bool = false,
+    vi: bool = false,
+    search: bool = false,
+    app_keypad: bool = false,
+    _: u3 = 0,
+};
+
+pub const ModeFilter = struct {
+    required: ModeMask = .{},
+    forbidden: ModeMask = .{},
+
+    pub fn matches(f: ModeFilter, m: ModeMask) bool {
+        const req: u8 = @bitCast(f.required);
+        const forb: u8 = @bitCast(f.forbidden);
+        const cur: u8 = @bitCast(m);
+        return (cur & req) == req and (cur & forb) == 0;
+    }
+};
+
+pub const KeyEventKind = enum(u8) {
+    press = 1,
+    repeat = 2,
+    release = 3,
 };
 
 /// A key is either the character it types without modifiers (letters in upper case) or a named key.
@@ -57,8 +84,13 @@ pub const Action = union(enum) {
     scroll_line_down,
     scroll_top,
     scroll_bottom,
+    scroll_prev_prompt,
+    scroll_next_prompt,
     clear_history,
     clear_selection,
+    toggle_vi_mode,
+    search_forward,
+    search_backward,
     font_bigger,
     font_smaller,
     font_reset,
@@ -71,7 +103,21 @@ pub const Action = union(enum) {
     command: []const []const u8,
 };
 
-pub const Binding = struct { key: Key, mods: Mods, action: Action };
+pub const Binding = struct {
+    key: Key,
+    mods: Mods,
+    mode: ModeFilter = .{},
+    action: Action,
+};
+
+pub const MouseButton = enum(u8) { left = 0, middle = 1, right = 2 };
+
+pub const MouseBinding = struct {
+    button: MouseButton,
+    mods: Mods = .{},
+    mode: ModeFilter = .{},
+    action: Action,
+};
 
 /// Action names used by alacritty.toml.
 pub const actions = std.StaticStringMap(Action).initComptime(.{
@@ -87,8 +133,15 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "ScrollLineDown", .scroll_line_down },
     .{ "ScrollToTop", .scroll_top },
     .{ "ScrollToBottom", .scroll_bottom },
+    .{ "ScrollPrevPrompt", .scroll_prev_prompt },
+    .{ "ScrollNextPrompt", .scroll_next_prompt },
+    .{ "PromptPrev", .scroll_prev_prompt },
+    .{ "PromptNext", .scroll_next_prompt },
     .{ "ClearHistory", .clear_history },
     .{ "ClearSelection", .clear_selection },
+    .{ "ToggleViMode", .toggle_vi_mode },
+    .{ "SearchForward", .search_forward },
+    .{ "SearchBackward", .search_backward },
     .{ "IncreaseFontSize", .font_bigger },
     .{ "DecreaseFontSize", .font_smaller },
     .{ "ResetFontSize", .font_reset },
@@ -134,6 +187,11 @@ pub const default_bindings = [_]Binding{
     .{ .key = .char('C'), .mods = cs, .action = .copy },
     .{ .key = .char('V'), .mods = cs, .action = .paste },
     .{ .key = .insert, .mods = shift, .action = .paste },
+    .{ .key = .char(' '), .mods = cs, .action = .toggle_vi_mode },
+    .{ .key = .char('F'), .mods = cs, .action = .search_forward },
+    .{ .key = .char('B'), .mods = cs, .action = .search_backward },
+    .{ .key = .char('Z'), .mods = cs, .action = .scroll_prev_prompt },
+    .{ .key = .char('X'), .mods = cs, .action = .scroll_next_prompt },
     .{ .key = .page_up, .mods = shift, .action = .scroll_page_up },
     .{ .key = .page_down, .mods = shift, .action = .scroll_page_down },
     .{ .key = .home, .mods = shift, .action = .scroll_top },
@@ -174,6 +232,29 @@ pub fn parseMods(s: []const u8) Mods {
         if (std.mem.eql(u8, m, "Super") or std.mem.eql(u8, m, "Command")) mods.super = true;
     }
     return mods;
+}
+
+pub fn parseModeFilter(s: []const u8) ModeFilter {
+    var f: ModeFilter = .{};
+    var it = std.mem.tokenizeAny(u8, s, "| ");
+    while (it.next()) |raw| {
+        const neg = raw.len > 0 and raw[0] == '~';
+        const tok = if (neg) raw[1..] else raw;
+        const dst: *ModeMask = if (neg) &f.forbidden else &f.required;
+        if (std.mem.eql(u8, tok, "AppCursor")) dst.app_cursor = true;
+        if (std.mem.eql(u8, tok, "AppKeypad")) dst.app_keypad = true;
+        if (std.mem.eql(u8, tok, "Alt")) dst.alt = true;
+        if (std.mem.eql(u8, tok, "Vi")) dst.vi = true;
+        if (std.mem.eql(u8, tok, "Search")) dst.search = true;
+    }
+    return f;
+}
+
+pub fn parseMouseButton(s: []const u8) ?MouseButton {
+    if (std.mem.eql(u8, s, "Left")) return .left;
+    if (std.mem.eql(u8, s, "Middle")) return .middle;
+    if (std.mem.eql(u8, s, "Right")) return .right;
+    return null;
 }
 
 /// Bytes for a key that types no text; null leaves the key to the system's text input.
@@ -219,6 +300,127 @@ pub fn encodeKey(buf: *[32]u8, key: Key, mods: Mods, app_cursor: bool) ?[]const 
     };
 }
 
+/// Encodes a key event using the Kitty keyboard protocol when `kitty_flags != 0`,
+/// or falls back to legacy encoding otherwise.
+pub fn encodeKeyKitty(
+    buf: *[64]u8,
+    key: Key,
+    text_cp: ?u21,
+    mods: Mods,
+    kind: KeyEventKind,
+    app_cursor: bool,
+    kitty_flags: u8,
+) ?[]const u8 {
+    if (kitty_flags == 0) {
+        if (kind == .release) return null;
+        var legacy: [32]u8 = undefined;
+        if (encodeKey(&legacy, key, mods, app_cursor)) |s| {
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        }
+        return null;
+    }
+
+    const disambiguate = (kitty_flags & 1) != 0;
+    const report_events = (kitty_flags & 2) != 0;
+    const report_all = (kitty_flags & 8) != 0;
+    const report_text = (kitty_flags & 16) != 0;
+    if (kind == .release and !report_events) return null;
+
+    const mod_bits: u8 = @as(u8, @as(u4, @truncate(@as(u8, @bitCast(mods)))));
+    const m: u8 = 1 + mod_bits;
+    const non_shift_mod = mods.ctrl or mods.alt or mods.super;
+    const needs_event = report_events and kind != .press;
+
+    const fn_num = key.functionNumber() orelse 0;
+    // Functional keys (CSI 1;mod[:evt] letter)
+    const letter: u8 = switch (key) {
+        .up => 'A',
+        .down => 'B',
+        .right => 'C',
+        .left => 'D',
+        .home => 'H',
+        .end => 'F',
+        else => if (fn_num >= 1 and fn_num <= 4) @intCast('P' + fn_num - 1) else 0,
+    };
+    if (letter != 0) {
+        if (!needs_event and m == 1) {
+            const intro: u8 = if (app_cursor or letter >= 'P') 'O' else '[';
+            return std.fmt.bufPrint(buf, "\x1b{c}{c}", .{ intro, letter }) catch null;
+        }
+        if (needs_event) {
+            return std.fmt.bufPrint(buf, "\x1b[1;{d}:{d}{c}", .{ m, @intFromEnum(kind), letter }) catch null;
+        }
+        return std.fmt.bufPrint(buf, "\x1b[1;{d}{c}", .{ m, letter }) catch null;
+    }
+
+    const tilde_num: u32 = switch (key) {
+        .insert => 2,
+        .delete => 3,
+        .page_up => 5,
+        .page_down => 6,
+        else => switch (fn_num) {
+            5 => 15,
+            6...10 => fn_num + 11,
+            11, 12 => fn_num + 12,
+            else => 0,
+        },
+    };
+    if (tilde_num != 0) {
+        if (!needs_event and m == 1) return std.fmt.bufPrint(buf, "\x1b[{d}~", .{tilde_num}) catch null;
+        if (needs_event) return std.fmt.bufPrint(buf, "\x1b[{d};{d}:{d}~", .{ tilde_num, m, @intFromEnum(kind) }) catch null;
+        return std.fmt.bufPrint(buf, "\x1b[{d};{d}~", .{ tilde_num, m }) catch null;
+    }
+
+    // CSI u codepoint keys
+    const key_cp: u32 = switch (key) {
+        .escape => 27,
+        .enter => 13,
+        .tab => 9,
+        .backspace => 127,
+        else => blk: {
+            const raw = @backingInt(key);
+            if (raw < 0x110000) break :blk if (raw < 128) std.ascii.toLower(@intCast(raw)) else raw;
+            break :blk 0;
+        },
+    };
+    if (key_cp == 0) return null;
+
+    const is_special = key == .escape or key == .enter or key == .tab or key == .backspace;
+    const use_csi_u = report_all or needs_event or (disambiguate and (key == .escape or non_shift_mod));
+
+    if (!use_csi_u) {
+        if (is_special) {
+            var legacy: [32]u8 = undefined;
+            if (encodeKey(&legacy, key, mods, app_cursor)) |s| {
+                @memcpy(buf[0..s.len], s);
+                return buf[0..s.len];
+            }
+        }
+        if (kind == .release) return null;
+        return null;
+    }
+
+    var w: usize = 0;
+    const head = if (needs_event)
+        std.fmt.bufPrint(buf[w..], "\x1b[{d};{d}:{d}", .{ key_cp, m, @intFromEnum(kind) })
+    else if (m > 1 or report_text)
+        std.fmt.bufPrint(buf[w..], "\x1b[{d};{d}", .{ key_cp, m })
+    else
+        std.fmt.bufPrint(buf[w..], "\x1b[{d}", .{key_cp});
+    w += (head catch return null).len;
+
+    if (report_text and kind != .release) {
+        if (text_cp) |tcp| if (tcp >= 0x20 and tcp != 0x7f) {
+            const t = std.fmt.bufPrint(buf[w..], ";{d}", .{tcp}) catch return null;
+            w += t.len;
+        };
+    }
+    if (w >= buf.len) return null;
+    buf[w] = 'u';
+    return buf[0 .. w + 1];
+}
+
 pub const MouseKind = enum { press, release, motion };
 
 /// Mouse report for a cell; null if the old format cannot express the position.
@@ -251,6 +453,31 @@ test "key encoding" {
     try eq("\x1b[24;2~", encodeKey(&b, .function(12), .{ .shift = true }, false).?);
     try eq("\x1b[3;3~", encodeKey(&b, .delete, .{ .alt = true }, false).?);
     try std.testing.expectEqual(null, encodeKey(&b, .char('a'), .{ .ctrl = true }, false));
+}
+
+test "kitty keyboard encoding and mode filters" {
+    var b: [64]u8 = undefined;
+    const eq = std.testing.expectEqualStrings;
+    // Flag 1: disambiguate
+    try eq("\x1b[27u", encodeKeyKitty(&b, .escape, null, .{}, .press, false, 1).?);
+    try eq("\x1b[99;5u", encodeKeyKitty(&b, .char('C'), null, .{ .ctrl = true }, .press, false, 1).?);
+    try eq("\r", encodeKeyKitty(&b, .enter, null, .{}, .press, false, 1).?);
+    try std.testing.expectEqual(null, encodeKeyKitty(&b, .escape, null, .{}, .release, false, 1));
+    // Flag 3: disambiguate + events
+    try eq("\x1b[27;1:3u", encodeKeyKitty(&b, .escape, null, .{}, .release, false, 3).?);
+    try eq("\x1b[1;5:2A", encodeKeyKitty(&b, .up, null, .{ .ctrl = true }, .repeat, false, 3).?);
+    // Flag 25: disambiguate + report_all + report_text
+    try eq("\x1b[97;2;65u", encodeKeyKitty(&b, .char('A'), 'A', .{ .shift = true }, .press, false, 25).?);
+    try eq("\x1b[13;1u", encodeKeyKitty(&b, .enter, null, .{}, .press, false, 25).?);
+    // Legacy mode (flags == 0)
+    try eq("\x1b[A", encodeKeyKitty(&b, .up, null, .{}, .press, false, 0).?);
+    try std.testing.expectEqual(null, encodeKeyKitty(&b, .up, null, .{}, .release, false, 0));
+
+    // ModeFilter
+    const mf = parseModeFilter("~Alt|Vi");
+    try std.testing.expect(mf.matches(.{ .vi = true, .alt = false }));
+    try std.testing.expect(!mf.matches(.{ .vi = true, .alt = true }));
+    try std.testing.expect(!mf.matches(.{ .vi = false, .alt = false }));
 }
 
 test "mouse encoding" {

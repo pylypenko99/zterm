@@ -370,6 +370,24 @@ pub const Grid = struct {
         return n;
     }
 
+    /// Finds the nearest row marked as a shell prompt (OSC 133 A) from `from_abs`.
+    pub fn findPrompt(g: *const Grid, from_abs: usize, forward: bool) ?usize {
+        if (g.len == 0) return null;
+        if (forward) {
+            var i = from_abs +| 1;
+            while (i < g.len) : (i += 1) {
+                if (g.abs(i).mark == .prompt) return i;
+            }
+        } else {
+            var i = @min(from_abs, g.len);
+            while (i > 0) {
+                i -= 1;
+                if (g.abs(i).mark == .prompt) return i;
+            }
+        }
+        return null;
+    }
+
     /// Resizes, rewrapping logical lines when `reflow` is set. `cur` follows its cell.
     pub fn resize(g: *Grid, cols_in: usize, lines_in: usize, cur: *Pos, reflow: bool) !void {
         const cols = @max(cols_in, 2);

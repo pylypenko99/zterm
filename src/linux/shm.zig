@@ -1,0 +1,353 @@
+//! Wayland SHM software renderer backend with triple buffering, RAM glyph atlas,
+//! stripe-level dirty damage tracking, and subpixel RGB blending.
+const std = @import("std");
+const linux = std.os.linux;
+const c = @import("c");
+const core = @import("core");
+const render = @import("render");
+const Rgb = core.palette.Rgb;
+const Quad = render.Quad;
+const atlas_size = render.atlas_size;
+
+pub const DamageRect = struct { x: i32, y: i32, w: i32, h: i32 };
+
+const stripe_h: u32 = 16;
+
+const Slot = struct {
+    pool: ?*c.wl_shm_pool = null,
+    buf: ?*c.wl_buffer = null,
+    mem: []align(std.heap.page_size_min) u8 = &.{},
+    fd: linux.fd_t = -1,
+    width: u32 = 0,
+    height: u32 = 0,
+    busy: bool = false,
+    stripe_hash: []u64 = &.{},
+    valid: bool = false,
+
+    fn destroy(s: *Slot, gpa: std.mem.Allocator) void {
+        if (s.buf) |b| c.wl_buffer_destroy(b);
+        if (s.pool) |p| c.wl_shm_pool_destroy(p);
+        if (s.mem.len > 0) _ = linux.munmap(s.mem.ptr, s.mem.len);
+        if (s.fd >= 0) _ = linux.close(s.fd);
+        if (s.stripe_hash.len > 0) gpa.free(s.stripe_hash);
+        s.* = .{};
+    }
+};
+
+fn onBufferRelease(data: ?*anyopaque, _: ?*c.wl_buffer) callconv(.c) void {
+    const slot: *Slot = @ptrCast(@alignCast(data.?));
+    slot.busy = false;
+}
+
+const buffer_listener = c.wl_buffer_listener{ .release = onBufferRelease };
+
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+pub const ShmGpu = struct {
+    gpa: std.mem.Allocator,
+    shm: *c.wl_shm,
+    width: u32,
+    height: u32,
+    atlas: []u8,
+    slots: [3]Slot = @splat(.{}),
+    last_slot: usize = 0,
+    pending_damage: std.ArrayList(DamageRect) = .empty,
+    stripe_lists_back: std.ArrayList(std.ArrayList(u32)) = .empty,
+    stripe_lists_front: std.ArrayList(std.ArrayList(u32)) = .empty,
+    stripe_hashes: std.ArrayList(u64) = .empty,
+    log_timer: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, shm: *c.wl_shm, width: u32, height: u32, log_timer: bool) !ShmGpu {
+        const atlas = try gpa.alloc(u8, atlas_size * atlas_size * 3);
+        @memset(atlas, 0);
+        return .{
+            .gpa = gpa,
+            .shm = shm,
+            .width = @max(width, 1),
+            .height = @max(height, 1),
+            .atlas = atlas,
+            .log_timer = log_timer,
+        };
+    }
+
+    pub fn deinit(g: *ShmGpu) void {
+        for (&g.slots) |*s| s.destroy(g.gpa);
+        for (g.stripe_lists_back.items) |*l| l.deinit(g.gpa);
+        g.stripe_lists_back.deinit(g.gpa);
+        for (g.stripe_lists_front.items) |*l| l.deinit(g.gpa);
+        g.stripe_lists_front.deinit(g.gpa);
+        g.stripe_hashes.deinit(g.gpa);
+        g.pending_damage.deinit(g.gpa);
+        g.gpa.free(g.atlas);
+    }
+
+    pub fn resize(g: *ShmGpu, w: u32, h: u32) !void {
+        const nw = @max(w, 1);
+        const nh = @max(h, 1);
+        if (nw == g.width and nh == g.height) return;
+        g.width = nw;
+        g.height = nh;
+        for (&g.slots) |*s| {
+            if (!s.busy) s.destroy(g.gpa) else s.valid = false;
+        }
+    }
+
+    pub fn upload(g: *ShmGpu, x: u32, y: u32, w: u32, h: u32, rgba: []const u8) void {
+        for (0..h) |row| {
+            const dst_off = ((y + row) * atlas_size + x) * 3;
+            for (0..w) |col| {
+                const si = (row * w + col) * 4;
+                const di = dst_off + col * 3;
+                g.atlas[di] = rgba[si];
+                g.atlas[di + 1] = rgba[si + 1];
+                g.atlas[di + 2] = rgba[si + 2];
+            }
+        }
+    }
+
+    fn allocSlot(g: *ShmGpu, s: *Slot, stripes: usize) !void {
+        s.destroy(g.gpa);
+        const stride = g.width * 4;
+        const size: usize = @as(usize, stride) * g.height;
+        const fd_rc = linux.memfd_create("zterm-shm", linux.MFD.CLOEXEC);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.Memfd;
+        const fd: linux.fd_t = @intCast(fd_rc);
+        errdefer _ = linux.close(fd);
+        if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.Truncate;
+        const map_rc = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(map_rc) != .SUCCESS) return error.Mmap;
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(map_rc);
+        errdefer _ = linux.munmap(ptr, size);
+
+        const pool = c.wl_shm_create_pool(g.shm, fd, @intCast(size)) orelse return error.ShmPool;
+        errdefer c.wl_shm_pool_destroy(pool);
+        const buf = c.wl_shm_pool_create_buffer(pool, 0, @intCast(g.width), @intCast(g.height), @intCast(stride), c.WL_SHM_FORMAT_XRGB8888) orelse return error.ShmBuffer;
+        _ = c.wl_buffer_add_listener(buf, &buffer_listener, s);
+
+        const hashes = try g.gpa.alloc(u64, stripes);
+        @memset(hashes, 0);
+
+        s.* = .{
+            .pool = pool,
+            .buf = buf,
+            .mem = ptr[0..size],
+            .fd = fd,
+            .width = g.width,
+            .height = g.height,
+            .busy = false,
+            .stripe_hash = hashes,
+            .valid = false,
+        };
+    }
+
+    pub fn acquireBuffer(g: *ShmGpu) !*Slot {
+        const stripes = (g.height + stripe_h - 1) / stripe_h;
+        for (&g.slots, 0..) |*s, idx| {
+            if (s.busy) continue;
+            if (s.buf == null or s.width != g.width or s.height != g.height) {
+                try g.allocSlot(s, stripes);
+            }
+            g.last_slot = idx;
+            return s;
+        }
+        return error.NoFreeBuffer;
+    }
+
+    pub fn currentBuffer(g: *ShmGpu) ?*c.wl_buffer {
+        return g.slots[g.last_slot].buf;
+    }
+
+    pub fn markCommitted(g: *ShmGpu) void {
+        g.slots[g.last_slot].busy = true;
+    }
+
+    fn ensureStripes(g: *ShmGpu, n: usize) !void {
+        while (g.stripe_lists_back.items.len < n) {
+            try g.stripe_lists_back.append(g.gpa, .empty);
+            try g.stripe_lists_front.append(g.gpa, .empty);
+        }
+        for (g.stripe_lists_back.items[0..n]) |*l| l.clearRetainingCapacity();
+        for (g.stripe_lists_front.items[0..n]) |*l| l.clearRetainingCapacity();
+        try g.stripe_hashes.resize(g.gpa, n);
+    }
+
+    fn hashQuad(h: *std.hash.Wyhash, q: Quad) void {
+        h.update(std.mem.asBytes(&q));
+    }
+
+    pub fn present(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
+        const t0 = if (g.log_timer) nowNs() else 0;
+        const slot = try g.acquireBuffer();
+        const stripes: usize = (g.height + stripe_h - 1) / stripe_h;
+        try g.ensureStripes(stripes);
+        g.pending_damage.clearRetainingCapacity();
+
+        // Bucket quads by pixel stripe.
+        for (back, 0..) |q, qi| {
+            if (q.w == 0 or q.h == 0) continue;
+            const y0 = @max(0, @as(i32, q.y));
+            const y1 = @min(@as(i32, @intCast(g.height)), @as(i32, q.y) + @as(i32, q.h));
+            if (y0 >= y1) continue;
+            const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
+            const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
+            for (s0..s1 + 1) |si| try g.stripe_lists_back.items[si].append(g.gpa, @intCast(qi));
+        }
+        for (front, 0..) |q, qi| {
+            if (q.w == 0 or q.h == 0) continue;
+            const y0 = @max(0, @as(i32, q.y));
+            const y1 = @min(@as(i32, @intCast(g.height)), @as(i32, q.y) + @as(i32, q.h));
+            if (y0 >= y1) continue;
+            const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
+            const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
+            for (s0..s1 + 1) |si| try g.stripe_lists_front.items[si].append(g.gpa, @intCast(qi));
+        }
+
+        const pixels: [*]u32 = @ptrCast(@alignCast(slot.mem.ptr));
+        const bg_u32: u32 = (@as(u32, 0xff) << 24) | (@as(u32, bg.r) << 16) | (@as(u32, bg.g) << 8) | bg.b;
+        const w = g.width;
+        const h = g.height;
+
+        var run_start: ?u32 = null;
+        for (0..stripes) |si| {
+            var wh = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+            wh.update(std.mem.asBytes(&bg_u32));
+            for (g.stripe_lists_back.items[si].items) |qi| hashQuad(&wh, back[qi]);
+            wh.update(&.{0xaa});
+            for (g.stripe_lists_front.items[si].items) |qi| hashQuad(&wh, front[qi]);
+            const sh = wh.final();
+            g.stripe_hashes.items[si] = sh;
+
+            const dirty = !slot.valid or slot.stripe_hash[si] != sh;
+            if (!dirty) {
+                if (run_start) |rs| {
+                    const y1: u32 = @intCast(@min(h, si * stripe_h));
+                    try g.pending_damage.append(g.gpa, .{ .x = 0, .y = @intCast(rs), .w = @intCast(w), .h = @intCast(y1 - rs) });
+                    run_start = null;
+                }
+                continue;
+            }
+            slot.stripe_hash[si] = sh;
+            const sy0: u32 = @intCast(si * stripe_h);
+            const sy1: u32 = @intCast(@min(h, (si + 1) * stripe_h));
+            if (run_start == null) run_start = sy0;
+
+            @memset(pixels[sy0 * w .. sy1 * w], bg_u32);
+            for (g.stripe_lists_back.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, back[qi]);
+            for (g.stripe_lists_front.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, front[qi]);
+        }
+        if (run_start) |rs| {
+            try g.pending_damage.append(g.gpa, .{ .x = 0, .y = @intCast(rs), .w = @intCast(w), .h = @intCast(h - rs) });
+        }
+        slot.valid = true;
+
+        if (g.log_timer) {
+            const elapsed_us = (nowNs() - t0) / 1000;
+            std.debug.print("frame rendered in {d} us (damage rects={d}, back={d}, front={d})\n", .{
+                elapsed_us, g.pending_damage.items.len, back.len, front.len,
+            });
+        }
+    }
+
+    inline fn blendChan(dst: u32, src: u32, a: u32) u32 {
+        return ((dst * (255 - a) + src * a + 128) * 257) >> 16;
+    }
+
+    fn blitQuad(g: *const ShmGpu, pixels: [*]u32, fb_w: u32, sy0: u32, sy1: u32, q: Quad) void {
+        const x0: i32 = @max(0, @as(i32, q.x));
+        const x1: i32 = @min(@as(i32, @intCast(fb_w)), @as(i32, q.x) + @as(i32, q.w));
+        const y0: i32 = @max(@as(i32, @intCast(sy0)), @as(i32, q.y));
+        const y1: i32 = @min(@as(i32, @intCast(sy1)), @as(i32, q.y) + @as(i32, q.h));
+        if (x0 >= x1 or y0 >= y1) return;
+
+        const ux0: u32 = @intCast(x0);
+        const ux1: u32 = @intCast(x1);
+        const fg_r: u32 = q.color[0];
+        const fg_g: u32 = q.color[1];
+        const fg_b: u32 = q.color[2];
+        const col_u32: u32 = 0xff000000 | (fg_r << 16) | (fg_g << 8) | fg_b;
+
+        switch (q.kind) {
+            .solid => {
+                var y: u32 = @intCast(y0);
+                while (y < @as(u32, @intCast(y1))) : (y += 1) {
+                    @memset(pixels[y * fb_w + ux0 .. y * fb_w + ux1], col_u32);
+                }
+            },
+            .glyph => {
+                var y: i32 = y0;
+                while (y < y1) : (y += 1) {
+                    const v: u32 = @intCast(@as(i32, q.v) + (y - @as(i32, q.y)));
+                    if (v >= atlas_size) continue;
+                    const row_px = pixels[@as(u32, @intCast(y)) * fb_w ..];
+                    var x: i32 = x0;
+                    while (x < x1) : (x += 1) {
+                        const u: u32 = @intCast(@as(i32, q.u) + (x - @as(i32, q.x)));
+                        if (u >= atlas_size) continue;
+                        const ai = (v * atlas_size + u) * 3;
+                        const ar: u32 = g.atlas[ai];
+                        const ag: u32 = g.atlas[ai + 1];
+                        const ab: u32 = g.atlas[ai + 2];
+                        if ((ar | ag | ab) == 0) continue;
+                        const ux: u32 = @intCast(x);
+                        if (ar == 255 and ag == 255 and ab == 255) {
+                            row_px[ux] = col_u32;
+                        } else {
+                            const d = row_px[ux];
+                            const dr = (d >> 16) & 0xff;
+                            const dg = (d >> 8) & 0xff;
+                            const db = d & 0xff;
+                            const rr = blendChan(dr, fg_r, ar);
+                            const rg = blendChan(dg, fg_g, ag);
+                            const rb = blendChan(db, fg_b, ab);
+                            row_px[ux] = 0xff000000 | (rr << 16) | (rg << 8) | rb;
+                        }
+                    }
+                }
+            },
+            .dashed => {
+                const period: i32 = @max(2, q.period);
+                const half = @divTrunc(period, 2);
+                var y: u32 = @intCast(y0);
+                while (y < @as(u32, @intCast(y1))) : (y += 1) {
+                    const row_px = pixels[y * fb_w ..];
+                    var x: i32 = x0;
+                    while (x < x1) : (x += 1) {
+                        if (@mod(x, period) < half) row_px[@intCast(x)] = col_u32;
+                    }
+                }
+            },
+            .curly => {
+                const h_f: f32 = @floatFromInt(@max(1, q.h));
+                const mid = h_f * 0.5;
+                const thick = @max(1.0, h_f * 0.2);
+                const period: f32 = @floatFromInt(@max(2, q.period));
+                var y: i32 = y0;
+                while (y < y1) : (y += 1) {
+                    const ly: f32 = @floatFromInt(y - @as(i32, q.y));
+                    const row_px = pixels[@as(u32, @intCast(y)) * fb_w ..];
+                    var x: i32 = x0;
+                    while (x < x1) : (x += 1) {
+                        const wave = mid + (mid - thick) * @sin(@as(f32, @floatFromInt(x)) * 6.2831853 / period);
+                        const cov = std.math.clamp(thick * 0.5 + 0.5 - @abs(ly - wave), 0.0, 1.0);
+                        if (cov <= 0.0) continue;
+                        const ux: u32 = @intCast(x);
+                        if (cov >= 1.0) {
+                            row_px[ux] = col_u32;
+                        } else {
+                            const a: u32 = @intFromFloat(cov * 255.0);
+                            const d = row_px[ux];
+                            const rr = blendChan((d >> 16) & 0xff, fg_r, a);
+                            const rg = blendChan((d >> 8) & 0xff, fg_g, a);
+                            const rb = blendChan(d & 0xff, fg_b, a);
+                            row_px[ux] = 0xff000000 | (rr << 16) | (rg << 8) | rb;
+                        }
+                    }
+                }
+            },
+        }
+    }
+};

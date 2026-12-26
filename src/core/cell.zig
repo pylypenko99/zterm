@@ -68,7 +68,7 @@ comptime {
 }
 
 pub const Extra = struct {
-    combining: [4]u32 = @splat(0),
+    combining: [8]u32 = @splat(0),
     underline_color: Color = .{},
     /// Hyperlink id, 0 means none.
     link: u32 = 0,

@@ -6,6 +6,7 @@ const Shared = struct {
     render: *std.Build.Module,
     input: *std.Build.Module,
     config: *std.Build.Module,
+    app: *std.Build.Module,
 
     fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) Shared {
         const make = struct {
@@ -18,10 +19,15 @@ const Shared = struct {
             .render = make(b, target, optimize, "src/render/root.zig"),
             .input = make(b, target, optimize, "src/input/root.zig"),
             .config = make(b, target, optimize, "src/config/root.zig"),
+            .app = make(b, target, optimize, "src/app/root.zig"),
         };
         s.render.addImport("core", s.core);
         s.config.addImport("core", s.core);
         s.config.addImport("input", s.input);
+        s.app.addImport("core", s.core);
+        s.app.addImport("input", s.input);
+        s.app.addImport("config", s.config);
+        s.app.addImport("render", s.render);
         return s;
     }
 
@@ -30,6 +36,7 @@ const Shared = struct {
         m.addImport("render", s.render);
         m.addImport("input", s.input);
         m.addImport("config", s.config);
+        m.addImport("app", s.app);
     }
 };
 
@@ -37,7 +44,11 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.lang.Optimize, "optimize", "Optimization mode (default fast)") orelse .fast;
 
-    if (target.result.os.tag == .windows) windowsApp(b, target, optimize);
+    if (target.result.os.tag == .windows) {
+        windowsApp(b, target, optimize);
+    } else if (target.result.os.tag == .linux and target.result.abi != .musl) {
+        linuxApp(b, target, optimize);
+    }
 
     const bench = b.addExecutable(.{ .name = "zterm-bench", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench.zig"),
@@ -63,7 +74,7 @@ pub fn build(b: *std.Build) void {
     for (tests(b, linux)) |t| linux_step.dependOn(&b.addInstallArtifact(t, .{}).step);
 }
 
-fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [4]*std.Build.Step.Compile {
+fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [5]*std.Build.Step.Compile {
     const s = Shared.init(b, target, .safe);
     const core_tests = b.createModule(.{ .root_source_file = b.path("src/core/tests.zig"), .target = target, .optimize = .safe });
     return .{
@@ -71,7 +82,50 @@ fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [4]*std.Build.Step.Com
         b.addTest(.{ .name = "test-input", .root_module = s.input }),
         b.addTest(.{ .name = "test-config", .root_module = s.config }),
         b.addTest(.{ .name = "test-render", .root_module = s.render }),
+        b.addTest(.{ .name = "test-app", .root_module = s.app }),
     };
+}
+
+fn waylandProto(b: *std.Build, xml_path: []const u8, name: []const u8) struct { hdr: std.Build.LazyPath, src: std.Build.LazyPath } {
+    const hdr_cmd = b.addSystemCommand(&.{ "wayland-scanner", "client-header", xml_path });
+    const hdr = hdr_cmd.addOutputFileArg(b.fmt("{s}-client-protocol.h", .{name}));
+    const src_cmd = b.addSystemCommand(&.{ "wayland-scanner", "private-code", xml_path });
+    const src = src_cmd.addOutputFileArg(b.fmt("{s}-client-protocol.c", .{name}));
+    return .{ .hdr = hdr, .src = src };
+}
+
+fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    const xdg_shell = waylandProto(b, "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml", "xdg-shell");
+    const xdg_deco = waylandProto(b, "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", "xdg-decoration-unstable-v1");
+
+    const bindings = b.addTranslateC(.{
+        .root_source_file = b.path("src/linux/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bindings.addIncludePath(xdg_shell.hdr.dirname());
+    bindings.addIncludePath(xdg_deco.hdr.dirname());
+    bindings.addSystemIncludePath(.{ .cwd_relative = "/usr/include/freetype2" });
+
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addImport("c", bindings.createModule());
+    Shared.init(b, target, optimize).addTo(mod);
+    mod.addIncludePath(xdg_shell.hdr.dirname());
+    mod.addIncludePath(xdg_deco.hdr.dirname());
+    mod.addCSourceFile(.{ .file = xdg_shell.src, .flags = &.{} });
+    mod.addCSourceFile(.{ .file = xdg_deco.src, .flags = &.{} });
+    for ([_][]const u8{ "wayland-client", "wayland-cursor", "xkbcommon", "freetype", "fontconfig" }) |lib| {
+        mod.linkSystemLibrary(lib, .{});
+    }
+
+    const exe = b.addExecutable(.{ .name = "zterm", .root_module = mod });
+    b.installArtifact(exe);
+    b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

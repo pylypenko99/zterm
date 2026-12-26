@@ -18,24 +18,76 @@ pub const Pty = struct {
     }
 
     pub fn spawn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
-        // Everything is prepared before fork: the child may only make system calls.
+        return spawnWithEnv(gpa, env, &.{}, argv, cwd, cols, lines);
+    }
+
+    pub fn spawnRawEnv(gpa: std.mem.Allocator, env_pairs: []const []const u8, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const args = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
         for (args, argv) |*a, s| a.* = (try arena.dupeSentinel(u8, s, 0)).ptr;
-        const vars = try arena.allocSentinel(?[*:0]const u8, env.count(), null);
-        for (vars, env.keys(), env.values()) |*v, k, x| {
-            const s = try std.mem.concat(arena, u8, &.{ k, "=", x, "\x00" });
-            v.* = s[0 .. s.len - 1 :0].ptr;
+        const vars = try arena.allocSentinel(?[*:0]const u8, env_pairs.len, null);
+        for (vars, env_pairs) |*v, kv| v.* = (try arena.dupeSentinel(u8, kv, 0)).ptr;
+
+        var path_val: []const u8 = "/usr/bin:/bin";
+        for (env_pairs) |kv| {
+            if (std.mem.startsWith(u8, kv, "PATH=")) path_val = kv[5..];
         }
+        return spawnPrepared(gpa, arena, args, vars, path_val, argv[0], cwd, cols, lines);
+    }
+
+    pub fn spawnWithEnv(
+        gpa: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        extra_env: []const [2][]const u8,
+        argv: []const []const u8,
+        cwd: ?[]const u8,
+        cols: usize,
+        lines: usize,
+    ) !Pty {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const args = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+        for (args, argv) |*a, s| a.* = (try arena.dupeSentinel(u8, s, 0)).ptr;
+
+        var merged: std.ArrayList([]const u8) = .empty;
+        for (env.keys(), env.values()) |k, x| {
+            var overridden = false;
+            for (extra_env) |e| if (std.mem.eql(u8, k, e[0])) {
+                overridden = true;
+                break;
+            };
+            if (overridden) continue;
+            try merged.append(arena, try std.mem.concat(arena, u8, &.{ k, "=", x }));
+        }
+        for (extra_env) |e| {
+            try merged.append(arena, try std.mem.concat(arena, u8, &.{ e[0], "=", e[1] }));
+        }
+        const vars = try arena.allocSentinel(?[*:0]const u8, merged.items.len, null);
+        for (vars, merged.items) |*v, kv| v.* = (try arena.dupeSentinel(u8, kv, 0)).ptr;
+        return spawnPrepared(gpa, arena, args, vars, env.get("PATH") orelse "/usr/bin:/bin", argv[0], cwd, cols, lines);
+    }
+
+    fn spawnPrepared(
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        args: [:null]?[*:0]const u8,
+        vars: [:null]?[*:0]const u8,
+        path_val: []const u8,
+        prog: []const u8,
+        cwd: ?[]const u8,
+        cols: usize,
+        lines: usize,
+    ) !Pty {
         var paths: std.ArrayList([*:0]const u8) = .empty;
-        if (std.mem.findScalar(u8, argv[0], '/') != null) {
+        if (std.mem.findScalar(u8, prog, '/') != null) {
             try paths.append(arena, args[0].?);
         } else {
-            var it = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "/usr/bin:/bin", ':');
+            var it = std.mem.tokenizeScalar(u8, path_val, ':');
             while (it.next()) |dir| {
-                const s = try std.mem.concat(arena, u8, &.{ dir, "/", argv[0], "\x00" });
+                const s = try std.mem.concat(arena, u8, &.{ dir, "/", prog, "\x00" });
                 try paths.append(arena, s[0 .. s.len - 1 :0].ptr);
             }
         }
@@ -95,9 +147,12 @@ pub const Pty = struct {
         }
     }
 
-    pub fn close(p: *Pty) void {
+    pub fn close(p: *Pty) i32 {
         _ = linux.close(p.fd);
-        var status: i32 = 0;
-        _ = linux.wait4(p.pid, &status, 0, null);
+        var status: u32 = 0;
+        _ = linux.wait4(p.pid, @ptrCast(&status), 0, null);
+        // WIFEXITED / WEXITSTATUS
+        if ((status & 0x7f) == 0) return @intCast((status >> 8) & 0xff);
+        return @intCast(128 + (status & 0x7f));
     }
 };

@@ -35,10 +35,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (total == 0) {
         std.debug.print("{s}: the command printed nothing\n", .{args[1]});
-        return pty.close();
+        _ = pty.close();
+        return;
     }
     const secs = @as(f64, @floatFromInt(now() - start)) / std.time.ns_per_s;
     const mib = @as(f64, @floatFromInt(total)) / (1 << 20);
     std.debug.print("{s:<6} {d:>7.1} MiB in {d:>6.1} ms = {d:>7.1} MiB/s, {d} bytes per read\n", .{ args[1], mib, secs * 1000, mib / secs, total / @max(reads, 1) });
-    pty.close();
+    _ = pty.close();
 }

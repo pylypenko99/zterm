@@ -42,6 +42,8 @@ const Cursor = struct {
     extra: cell.Extra = .{},
     /// The last column was written; the next character wraps first.
     pending: bool = false,
+    /// A zero-width joiner (U+200D) was just attached to the previous cell.
+    zwj_pending: bool = false,
     charsets: [4]Charset = @splat(.ascii),
     gl: u2 = 0,
     origin: bool = false,
@@ -187,6 +189,7 @@ pub const Terminal = struct {
     }
 
     pub fn printAscii(t: *Terminal, text: []const u8) void {
+        t.cur.zwj_pending = false;
         if (t.modes.insert or t.cur.charsets[t.cur.gl] != .ascii) {
             for (text) |b| t.print(b);
             return;
@@ -216,9 +219,13 @@ pub const Terminal = struct {
         t.last_cp = text[text.len - 1];
     }
 
+    inline fn isEmojiModifier(cp: u21) bool {
+        return cp >= 0x1f3fb and cp <= 0x1f3ff;
+    }
+
     pub fn printRun(t: *Terminal, cps: []const u21) void {
         if (cps.len == 0) return;
-        if (t.modes.insert or !t.modes.autowrap or t.cur.charsets[t.cur.gl] != .ascii) {
+        if (t.cur.zwj_pending or t.modes.insert or !t.modes.autowrap or t.cur.charsets[t.cur.gl] != .ascii) {
             for (cps) |cp| t.print(cp);
             return;
         }
@@ -227,6 +234,7 @@ pub const Terminal = struct {
         // `x == cols` represents pos.x = cols - 1 with pending wrap set.
         var x: usize = if (t.cur.pending) cols else t.cur.pos.x;
         var row_started = false;
+        var zwj = false;
         var narrow = t.cur.pen;
         var wide_head = t.cur.pen;
         wide_head.flags.wide = true;
@@ -236,51 +244,94 @@ pub const Terminal = struct {
         var last_cp: u21 = 0;
 
         for (cps) |cp| {
-            const w = width.of(cp);
-            if (w == 1) {
+            // Fast emoji skin-tone check only for astral codepoints.
+            if (cp >= 0x10000 and isEmojiModifier(cp)) {
+                if (row_started) {
+                    if (x == cols) row.touch(cols) else {
+                        splitWide(row, x);
+                        row.touch(x);
+                    }
+                    row.dirty = true;
+                    row_started = false;
+                }
                 if (x == cols) {
+                    t.cur.pos.x = cols - 1;
+                    t.cur.pending = true;
+                } else {
+                    t.cur.pos.x = x;
+                    t.cur.pending = false;
+                }
+                t.combine(cp);
+                continue;
+            }
+            const w = width.of(cp);
+            if (w == 1 or w == 2) {
+                if (zwj) {
+                    zwj = false;
+                    t.cur.zwj_pending = false;
                     if (row_started) {
-                        row.touch(cols);
+                        if (x == cols) row.touch(cols) else {
+                            splitWide(row, x);
+                            row.touch(x);
+                        }
                         row.dirty = true;
+                        row_started = false;
                     }
-                    t.wrap();
-                    row = t.screen().row(t.cur.pos.y);
-                    x = 0;
-                    row_started = false;
-                }
-                if (!row_started) {
-                    splitWide(row, x);
-                    row_started = true;
-                }
-                narrow.cp = cp;
-                row.cells[x] = narrow;
-                x += 1;
-                last_cp = cp;
-            } else if (w == 2) {
-                if (x + 2 > cols) {
-                    if (x < cols) {
-                        if (!row_started) splitWide(row, x);
-                        row.cells[x].flags.filler = true;
-                        row.used = cols;
-                        row.dirty = true;
-                    } else if (row_started) {
-                        row.touch(cols);
-                        row.dirty = true;
+                    if (x == cols) {
+                        t.cur.pos.x = cols - 1;
+                        t.cur.pending = true;
+                    } else {
+                        t.cur.pos.x = x;
+                        t.cur.pending = false;
                     }
-                    t.wrap();
-                    row = t.screen().row(t.cur.pos.y);
-                    x = 0;
-                    row_started = false;
+                    t.combine(cp);
+                    continue;
                 }
-                if (!row_started) {
-                    splitWide(row, x);
-                    row_started = true;
+                if (w == 1) {
+                    if (x == cols) {
+                        if (row_started) {
+                            row.touch(cols);
+                            row.dirty = true;
+                        }
+                        t.wrap();
+                        row = t.screen().row(t.cur.pos.y);
+                        x = 0;
+                        row_started = false;
+                    }
+                    if (!row_started) {
+                        splitWide(row, x);
+                        row_started = true;
+                    }
+                    narrow.cp = cp;
+                    row.cells[x] = narrow;
+                    x += 1;
+                    last_cp = cp;
+                } else {
+                    if (x + 2 > cols) {
+                        if (x < cols) {
+                            if (!row_started) splitWide(row, x);
+                            row.cells[x].flags.filler = true;
+                            row.used = cols;
+                            row.dirty = true;
+                        } else if (row_started) {
+                            row.touch(cols);
+                            row.dirty = true;
+                        }
+                        t.wrap();
+                        row = t.screen().row(t.cur.pos.y);
+                        x = 0;
+                        row_started = false;
+                    }
+                    if (!row_started) {
+                        splitWide(row, x);
+                        row_started = true;
+                    }
+                    wide_head.cp = cp;
+                    row.cells[x] = wide_head;
+                    row.cells[x + 1] = wide_tail;
+                    x += 2;
+                    last_cp = cp;
                 }
-                wide_head.cp = cp;
-                row.cells[x] = wide_head;
-                row.cells[x + 1] = wide_tail;
-                x += 2;
-                last_cp = cp;
             } else {
                 if (row_started) {
                     if (x == cols) {
@@ -300,6 +351,7 @@ pub const Terminal = struct {
                     t.cur.pending = false;
                 }
                 t.combine(cp);
+                if (cp == 0x200d) zwj = true;
             }
         }
         if (row_started) {
@@ -321,7 +373,20 @@ pub const Terminal = struct {
     pub fn print(t: *Terminal, raw: u21) void {
         const cp = translate(t.cur.charsets[t.cur.gl], raw);
         const w: usize = width.of(cp);
+        if (t.cur.zwj_pending) {
+            t.cur.zwj_pending = false;
+            if (w > 0) return t.combine(cp);
+        }
         if (w == 0) return t.combine(cp);
+        if (cp >= 0x10000 and isEmojiModifier(cp)) {
+            const row = t.screen().row(t.cur.pos.y);
+            var px = t.cur.pos.x;
+            if (!t.cur.pending) {
+                if (px > 0) px -= 1 else px = 0;
+            }
+            if (row.cells[px].flags.tail and px > 0) px -= 1;
+            if (row.cells[px].cp >= 0x2600) return t.combine(cp);
+        }
         const cols = t.main.cols;
         if (t.cur.pending and t.modes.autowrap) t.wrap();
         if (t.cur.pos.x + w > cols) {
@@ -355,7 +420,7 @@ pub const Terminal = struct {
         t.last_cp = cp;
     }
 
-    /// Attaches a zero-width character to the previously printed cell.
+    /// Attaches a zero-width character (or ZWJ-joined emoji) to the previously printed cell.
     fn combine(t: *Terminal, cp: u21) void {
         const row = t.screen().row(t.cur.pos.y);
         var x = t.cur.pos.x;
@@ -371,6 +436,7 @@ pub const Terminal = struct {
             slot.* = cp;
             const id = t.extras.intern(t.gpa, e);
             if (id != 0) c.extra = id;
+            if (cp == 0x200d) t.cur.zwj_pending = true;
             row.dirty = true;
             return;
         };
@@ -408,24 +474,28 @@ pub const Terminal = struct {
     fn setCol(t: *Terminal, x: usize) void {
         t.cur.pos.x = @min(x, t.main.cols - 1);
         t.cur.pending = false;
+        t.cur.zwj_pending = false;
     }
 
     /// Absolute row, honouring origin mode.
     fn setRow(t: *Terminal, y: usize) void {
         t.cur.pos.y = if (t.modes.origin) @min(t.top + y, t.bot) else @min(y, t.main.lines - 1);
         t.cur.pending = false;
+        t.cur.zwj_pending = false;
     }
 
     fn moveUp(t: *Terminal, n: usize) void {
         const limit = if (t.cur.pos.y >= t.top) t.top else 0;
         t.cur.pos.y = @max(t.cur.pos.y -| n, limit);
         t.cur.pending = false;
+        t.cur.zwj_pending = false;
     }
 
     fn moveDown(t: *Terminal, n: usize) void {
         const limit = if (t.cur.pos.y <= t.bot) t.bot else t.main.lines - 1;
         t.cur.pos.y = @min(t.cur.pos.y + n, limit);
         t.cur.pending = false;
+        t.cur.zwj_pending = false;
     }
 
     fn tab(t: *Terminal, n: usize) void {
@@ -581,6 +651,7 @@ pub const Terminal = struct {
             0x09 => t.tab(1),
             0x0a...0x0c => {
                 t.cur.pending = false;
+                t.cur.zwj_pending = false;
                 if (t.modes.newline) t.cur.pos.x = 0;
                 t.lineFeed();
             },
@@ -634,6 +705,7 @@ pub const Terminal = struct {
     }
 
     pub fn csi(t: *Terminal, c: Csi) void {
+        t.cur.zwj_pending = false;
         const n: usize = c.get(0, 1);
         if (c.inter != 0) return t.csiInter(c);
         switch (c.prefix) {

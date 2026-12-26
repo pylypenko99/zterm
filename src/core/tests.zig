@@ -362,7 +362,30 @@ test "compact history eviction across chunks, clearHistory, and scroll regions" 
     }
 }
 
+test "grapheme ZWJ emoji and skin tone modifiers attach to previous cell" {
+    var f = try Fixture.init(10, 2, 0);
+    defer f.deinit();
+    // Family emoji sequence joined by ZWJ (U+200D)
+    f.feed("👨\u{200d}👩\u{200d}👧x");
+    const c0 = f.t.main.row(0).cells[0];
+    try expectEqual(@as(u32, 0x1f468), c0.cp);
+    const ex = f.t.extras.get(c0.extra);
+    try expectEqual(@as(u32, 0x200d), ex.combining[0]);
+    try expectEqual(@as(u32, 0x1f469), ex.combining[1]);
+    try expectEqual(@as(u32, 0x200d), ex.combining[2]);
+    try expectEqual(@as(u32, 0x1f467), ex.combining[3]);
+    try expectEqual(@as(u32, 'x'), f.t.main.row(0).cells[2].cp);
+
+    // Skin-tone modifier attaches to emoji
+    f.feed("\x1b[2;1H👍🏽y");
+    const c1 = f.t.main.row(1).cells[0];
+    try expectEqual(@as(u32, 0x1f44d), c1.cp);
+    try expectEqual(@as(u32, 0x1f3fd), f.t.extras.get(c1.extra).combining[0]);
+    try expectEqual(@as(u32, 'y'), f.t.main.row(1).cells[2].cp);
+}
+
 test {
     _ = @import("toml.zig");
+    _ = @import("search.zig");
     _ = @import("selection.zig");
 }

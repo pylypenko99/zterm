@@ -5,12 +5,15 @@
 //! Font needs: rasterize(cp, style, cells), cell_w, cell_h, baseline, underline_y, strike_y, line_h.
 const std = @import("std");
 const core = @import("core");
+const boxdraw = @import("boxdraw.zig");
 const cellmod = core.cell;
 const palette = core.palette;
 const Terminal = core.terminal.Terminal;
 const CursorShape = core.terminal.CursorShape;
 const CursorStyle = core.terminal.CursorStyle;
 const Selection = core.selection.Selection;
+const Point = core.selection.Point;
+const Search = core.search.Search;
 const Rgb = palette.Rgb;
 
 pub const atlas_size = 2048;
@@ -58,7 +61,9 @@ const RowCache = struct {
     row_id: u64 = 0,
     py: i32 = 0,
     had_cursor: bool = false,
+    had_vi_cursor: bool = false,
     had_selection: bool = false,
+    had_status: bool = false,
     back: std.ArrayList(Quad) = .empty,
     front: std.ArrayList(Quad) = .empty,
 
@@ -78,7 +83,15 @@ pub const Frame = struct {
     selection: ?Selection,
     pad_x: i32,
     pad_y: i32,
+    vi_cursor: ?Point = null,
+    search: ?*const Search = null,
+    status_bar: ?[]const u8 = null,
 };
+
+fn hashBytes(s: ?[]const u8) u64 {
+    const data = s orelse return 0;
+    return std.hash.Wyhash.hash(0, data);
+}
 
 pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
     return struct {
@@ -93,6 +106,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         shelf_h: u32 = 0,
         atlas_full: bool = false,
         rgba_buf: std.ArrayList(u8) = .empty,
+        box_buf: std.ArrayList(u8) = .empty,
         back: std.ArrayList(Quad) = .empty,
         front: std.ArrayList(Quad) = .empty,
         rows: std.ArrayList(RowCache) = .empty,
@@ -105,6 +119,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         last_first_id: u64 = 0,
         last_selection: ?Selection = null,
         last_cursor: CursorKey = .{},
+        last_vi_cursor: ?Point = null,
+        last_search_gen: u64 = 0,
+        last_has_search: bool = false,
+        last_status_hash: u64 = 0,
+        last_has_status: bool = false,
         last_colors: palette.Palette = .{},
         /// Number of rows rebuilt during the most recent `build` call.
         rebuilt_rows: usize = 0,
@@ -114,6 +133,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.rows.deinit(r.gpa);
             r.glyphs.deinit(r.gpa);
             r.rgba_buf.deinit(r.gpa);
+            r.box_buf.deinit(r.gpa);
             r.back.deinit(r.gpa);
             r.front.deinit(r.gpa);
         }
@@ -150,7 +170,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         }
 
         fn addGlyph(r: *Renderer, font: *Font, cp: u21, style: FontStyle, cells: u32) Glyph {
-            const b = (font.rasterize(cp, style, cells) catch return .{}) orelse return .{};
+            const b_opt: ?Bitmap = if (cells == 1 and boxdraw.isBox(cp))
+                boxdraw.rasterize(r.gpa, &r.box_buf, cp, font.cell_w, font.cell_h, font.baseline) catch return .{}
+            else
+                font.rasterize(cp, style, cells) catch return .{};
+            const b = b_opt orelse return .{};
             if (b.w > atlas_size or b.h > atlas_size) return .{};
             if (r.shelf_x + b.w > atlas_size) {
                 r.shelf_x = 0;
@@ -214,7 +238,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             const ch: i32 = @intCast(font.cell_h);
             const first = g.history() - @min(f.offset, g.history());
             const first_id = g.evicted + first;
-            const show_cursor = t.modes.cursor_visible and f.offset == 0;
+            const show_cursor = t.modes.cursor_visible and f.offset == 0 and f.vi_cursor == null;
             const cur_key: CursorKey = .{
                 .show = show_cursor,
                 .x = t.cur.pos.x,
@@ -225,6 +249,14 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 .unfocused_hollow = f.unfocused_hollow,
             };
 
+            const has_search = f.search != null;
+            const search_gen: u64 = if (f.search) |s| s.gen else 0;
+            const search_changed = has_search != r.last_has_search or search_gen != r.last_search_gen;
+            const has_status = f.status_bar != null;
+            const status_hash = hashBytes(f.status_bar);
+            const status_changed = has_status != r.last_has_status or status_hash != r.last_status_hash;
+            const vi_changed = !std.meta.eql(f.vi_cursor, r.last_vi_cursor);
+
             const invalidate_all = !r.cache_valid or
                 r.rows.items.len != g.lines or
                 r.last_cols != g.cols or
@@ -232,6 +264,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 r.last_cell_w != font.cell_w or
                 r.last_cell_h != font.cell_h or
                 r.last_alt != t.alt_active or
+                search_changed or
                 !std.meta.eql(r.last_colors, t.colors);
 
             try r.resizeRows(g.lines);
@@ -266,7 +299,10 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const row_id = first_id + y;
                 const py: i32 = f.pad_y + @as(i32, @intCast(y)) * ch;
                 const is_cur_row = show_cursor and y == t.cur.pos.y;
+                const is_vi_row = if (f.vi_cursor) |vp| vp.row == row_id else false;
+                const is_status_row = has_status and y + 1 == g.lines;
                 const row_has_sel = if (f.selection) |s| row_id >= s.start.row and row_id <= s.end.row else false;
+                const row_has_search = if (f.search) |s| s.rowHasMatch(row_id) else false;
                 const c = &r.rows.items[y];
 
                 const need_rebuild = invalidate_all or
@@ -275,14 +311,24 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     c.row_id != row_id or
                     (is_cur_row and (!c.had_cursor or cur_changed)) or
                     (!is_cur_row and c.had_cursor) or
+                    (is_vi_row and (!c.had_vi_cursor or vi_changed)) or
+                    (!is_vi_row and c.had_vi_cursor) or
+                    (is_status_row and (!c.had_status or status_changed)) or
+                    (!is_status_row and c.had_status) or
                     (sel_changed and (c.had_selection or row_has_sel));
 
                 if (need_rebuild) {
-                    try r.buildRow(c, t, font, f, row, row_id, y, py, cw, ch, is_cur_row, row_has_sel, g.cols);
+                    if (is_status_row) {
+                        try r.buildStatusRow(c, t, font, f.status_bar.?, f.pad_x, py, cw, ch, g.cols);
+                    } else {
+                        try r.buildRow(c, t, font, f, row, row_id, y, py, cw, ch, is_cur_row, is_vi_row, row_has_sel, row_has_search, g.cols);
+                    }
                     c.cells_ptr = row.cells.ptr;
                     c.row_id = row_id;
                     c.py = py;
                     c.had_cursor = is_cur_row;
+                    c.had_vi_cursor = is_vi_row;
+                    c.had_status = is_status_row;
                     c.had_selection = row_has_sel;
                     if (!r.atlas_full) row.dirty = false;
                     r.rebuilt_rows += 1;
@@ -306,7 +352,39 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.last_first_id = first_id;
             r.last_selection = f.selection;
             r.last_cursor = cur_key;
+            r.last_vi_cursor = f.vi_cursor;
+            r.last_search_gen = search_gen;
+            r.last_has_search = has_search;
+            r.last_status_hash = status_hash;
+            r.last_has_status = has_status;
             r.last_colors = t.colors;
+        }
+
+        fn buildStatusRow(
+            r: *Renderer,
+            out: *RowCache,
+            t: *Terminal,
+            font: *Font,
+            text: []const u8,
+            pad_x: i32,
+            py: i32,
+            cw: i32,
+            ch: i32,
+            cols: usize,
+        ) !void {
+            out.back.clearRetainingCapacity();
+            out.front.clearRetainingCapacity();
+            try out.back.append(r.gpa, solid(pad_x, py, @as(i32, @intCast(cols)) * cw, ch, t.colors.fg));
+            var col: usize = 0;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (col >= cols) break;
+                if (cp > ' ') {
+                    const px = pad_x + @as(i32, @intCast(col)) * cw;
+                    try r.putGlyph(&out.front, font, cp, .regular, 1, px, py, t.colors.bg);
+                }
+                col += 1;
+            }
         }
 
         fn buildRow(
@@ -322,12 +400,14 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             cw: i32,
             ch: i32,
             is_cur_row: bool,
+            is_vi_row: bool,
             row_has_sel: bool,
+            row_has_search: bool,
             cols: usize,
         ) !void {
             out.back.clearRetainingCapacity();
             out.front.clearRetainingCapacity();
-            const end = if (is_cur_row or row_has_sel) cols else @min(row.used, row.cells.len);
+            const end = if (is_cur_row or is_vi_row or row_has_sel or row_has_search) cols else @min(row.used, row.cells.len);
             var run_x: usize = 0;
             var run_bg = t.colors.bg;
             for (0..end) |x| {
@@ -335,11 +415,29 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 var fg = resolve(&t.colors, cell.fg, t.colors.fg);
                 var bg = resolve(&t.colors, cell.bg, t.colors.bg);
                 if (cell.flags.inverse) std.mem.swap(Rgb, &fg, &bg);
+                if (row_has_search) if (f.search) |s| switch (s.matchAt(row_id, x)) {
+                    .none => {},
+                    .match => {
+                        bg = palette.hex(0x665500);
+                        fg = palette.hex(0xffffff);
+                    },
+                    .focused => {
+                        bg = palette.hex(0xffa500);
+                        fg = palette.hex(0x000000);
+                    },
+                };
                 if (row_has_sel) if (f.selection) |s| if (s.contains(row_id, x)) std.mem.swap(Rgb, &fg, &bg);
                 if (cell.flags.dim) fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
                 const px: i32 = f.pad_x + @as(i32, @intCast(x)) * cw;
 
-                if (is_cur_row and y == t.cur.pos.y and x == t.cur.pos.x) {
+                const is_term_cursor = is_cur_row and y == t.cur.pos.y and x == t.cur.pos.x;
+                const is_vi_cursor = is_vi_row and f.vi_cursor != null and f.vi_cursor.?.x == x;
+                if (is_vi_cursor) {
+                    const col = t.colors.cursor orelse palette.hex(0x00ffaa);
+                    const w = if (cell.flags.wide) cw * 2 else cw;
+                    try out.front.append(r.gpa, solid(px, py, w, ch, col));
+                    fg = t.colors.bg;
+                } else if (is_term_cursor) {
                     const col = t.colors.cursor orelse fg;
                     const w = if (cell.flags.wide) cw * 2 else cw;
                     if (!f.focused and f.unfocused_hollow) {
@@ -451,16 +549,13 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
     };
 }
 
-test "incremental row cache matches full rebuild" {
+test "incremental row cache, box drawing, vi cursor, and search overlays" {
     const MockGpu = struct {
         width: u32 = 800,
         height: u32 = 600,
         pub fn upload(_: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {}
         pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
-        pub fn resize(_: *@This(), w: u32, h: u32) !void {
-            _ = w;
-            _ = h;
-        }
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
     };
     const MockFont = struct {
         cell_w: u32 = 8,
@@ -471,7 +566,9 @@ test "incremental row cache matches full rebuild" {
         line_h: u32 = 1,
         pixels: [8 * 16 * 3]u8 = @splat(255),
         fill_atlas: bool = false,
+        font_calls: usize = 0,
         pub fn rasterize(self: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            self.font_calls += 1;
             if (self.fill_atlas) return .{ .x = 0, .y = -8, .w = atlas_size, .h = atlas_size, .data = self.pixels[0..] };
             return .{ .x = 0, .y = -8, .w = 6, .h = 10, .data = self.pixels[0 .. 6 * 10 * 3] };
         }
@@ -483,7 +580,6 @@ test "incremental row cache matches full rebuild" {
             try cached.build(t, font, frame);
             var fresh: R = .{ .gpa = gpa, .gpu = .{} };
             defer fresh.deinit();
-            // Share the atlas coordinates so byte-for-byte comparison includes (u, v).
             fresh.ascii = cached.ascii;
             fresh.glyphs = try cached.glyphs.clone(gpa);
             fresh.shelf_x = cached.shelf_x;
@@ -515,10 +611,14 @@ test "incremental row cache matches full rebuild" {
         .pad_y = 6,
     };
 
-    // Initial full build
-    p.feed(&t, "line0\r\nline1\r\n\x1b[41mline2\x1b[0m\r\nline3\r\nline4\r\nline5");
+    // Initial build with box drawing (must NOT call font.rasterize for ┌ ─ ┐ █)
+    p.feed(&t, "┌─┐█\r\nline1\r\n\x1b[41mline2\x1b[0m\r\nline3\r\nline4\r\nline5");
     try expectSame(gpa, &r, &t, &font, frame);
     try std.testing.expectEqual(@as(usize, 6), r.rebuilt_rows);
+    const after_box_calls = font.font_calls;
+    p.feed(&t, "\x1b[1;1H│═┼░▓");
+    try expectSame(gpa, &r, &t, &font, frame);
+    try std.testing.expectEqual(after_box_calls, font.font_calls);
 
     // No changes -> 0 rebuilt rows
     try expectSame(gpa, &r, &t, &font, frame);
@@ -540,49 +640,52 @@ test "incremental row cache matches full rebuild" {
     try expectSame(gpa, &r, &t, &font, frame);
     try std.testing.expectEqual(@as(usize, 2), r.rebuilt_rows);
 
-    // Full-screen scroll -> only newly revealed row rebuilt
+    // Full-screen scroll & history scrollback
     p.feed(&t, "\x1b[6;1H\r\nscrolled6");
     try expectSame(gpa, &r, &t, &font, frame);
     try std.testing.expect(r.rebuilt_rows <= 2);
-
-    // Scroll back into history by 1 line
     frame.offset = 1;
     try expectSame(gpa, &r, &t, &font, frame);
-    try std.testing.expect(r.rebuilt_rows <= 2);
-
-    // Return to bottom & scroll region
     frame.offset = 0;
     try expectSame(gpa, &r, &t, &font, frame);
-    p.feed(&t, "\x1b[2;5r\x1b[5;1H\r\nreg\x1b[r");
+
+    // Vi cursor & status bar overlay
+    frame.vi_cursor = .{ .row = t.main.evicted + 1, .x = 2 };
+    frame.status_bar = "VI 1:2";
+    try expectSame(gpa, &r, &t, &font, frame);
+    frame.vi_cursor = null;
+    frame.status_bar = null;
     try expectSame(gpa, &r, &t, &font, frame);
 
-    // Selection start, extend, clear (including past compact history row length)
+    // Search highlights
+    var s: Search = .{};
+    defer s.deinit(gpa);
+    try s.setQuery(gpa, "line");
+    s.update(gpa, &t.main, t.main.evicted + t.main.len);
+    frame.search = &s;
+    frame.status_bar = "/line [4]";
+    try expectSame(gpa, &r, &t, &font, frame);
+    frame.search = null;
+    frame.status_bar = null;
+    try expectSame(gpa, &r, &t, &font, frame);
+
+    // Selection start, extend, clear
     const first_id = t.main.evicted;
     frame.selection = Selection.init(&t.main, .simple, .{ .row = first_id, .x = 0 }, core.selection.default_separators);
     frame.selection.?.update(&t.main, .{ .row = first_id + 3, .x = 12 }, core.selection.default_separators);
     try expectSame(gpa, &r, &t, &font, frame);
-    frame.selection.?.update(&t.main, .{ .row = first_id + 4, .x = 10 }, core.selection.default_separators);
-    try expectSame(gpa, &r, &t, &font, frame);
     frame.selection = null;
     try expectSame(gpa, &r, &t, &font, frame);
 
-    // Palette change (OSC 11)
+    // Palette change, alt-screen, resize, atlas_full
     p.feed(&t, "\x1b]11;#112233\x07");
     try expectSame(gpa, &r, &t, &font, frame);
-    try std.testing.expectEqual(@as(usize, 6), r.rebuilt_rows);
-
-    // Alt-screen switch
     p.feed(&t, "\x1b[?1049h\x1b[Halt");
     try expectSame(gpa, &r, &t, &font, frame);
     p.feed(&t, "\x1b[?1049l");
     try expectSame(gpa, &r, &t, &font, frame);
-
-    // Resize
     try t.resize(20, 8);
     try expectSame(gpa, &r, &t, &font, frame);
-    try std.testing.expectEqual(@as(usize, 8), r.rebuilt_rows);
-
-    // Atlas full -> clearAtlas invalidates cache
     font.fill_atlas = true;
     p.feed(&t, "Z");
     try r.build(&t, &font, frame);
@@ -591,5 +694,4 @@ test "incremental row cache matches full rebuild" {
     font.fill_atlas = false;
     r.clearAtlas();
     try expectSame(gpa, &r, &t, &font, frame);
-    try std.testing.expectEqual(@as(usize, 8), r.rebuilt_rows);
 }

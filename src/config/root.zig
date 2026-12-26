@@ -36,9 +36,15 @@ pub const Config = struct {
     env: []const [2][]const u8 = &.{},
     /// Earlier entries win.
     bindings: []const input.Binding = &input.default_bindings,
+    mouse_bindings: []const input.MouseBinding = &.{},
 
-    pub fn action(cfg: *const Config, key: input.Key, mods: input.Mods) ?input.Action {
-        for (cfg.bindings) |b| if (b.key == key and b.mods == mods) return b.action;
+    pub fn action(cfg: *const Config, key: input.Key, mods: input.Mods, mode: input.ModeMask) ?input.Action {
+        for (cfg.bindings) |b| if (b.key == key and b.mods == mods and b.mode.matches(mode)) return b.action;
+        return null;
+    }
+
+    pub fn mouseAction(cfg: *const Config, button: input.MouseButton, mods: input.Mods, mode: input.ModeMask) ?input.Action {
+        for (cfg.mouse_bindings) |b| if (b.button == button and b.mods == mods and b.mode.matches(mode)) return b.action;
         return null;
     }
 };
@@ -186,6 +192,15 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     }
     try all.appendSlice(arena, &input.default_bindings);
     cfg.bindings = all.items;
+
+    var mall: std.ArrayList(input.MouseBinding) = .empty;
+    const muser = v.list("mouse.bindings");
+    var mi = muser.len;
+    while (mi > 0) {
+        mi -= 1;
+        if (try mouseBinding(arena, muser[mi])) |b| try mall.append(arena, b);
+    }
+    cfg.mouse_bindings = mall.items;
     return cfg;
 }
 
@@ -199,25 +214,36 @@ fn command(arena: Allocator, v: toml.Value) !?[]const []const u8 {
 
 fn binding(arena: Allocator, v: toml.Value) !?input.Binding {
     const name = v.str("key") orelse return null;
-    if (v.str("mode") != null) {
-        std.log.warn("binding for {s}: mode is not supported yet, skipped", .{name});
-        return null;
-    }
     const key = input.keyFromName(name) orelse {
         std.log.warn("unknown key {s}", .{name});
         return null;
     };
     const mods = input.parseMods(v.str("mods") orelse "");
-    if (v.str("chars")) |s| return .{ .key = key, .mods = mods, .action = .{ .chars = s } };
+    const mode = if (v.str("mode")) |m| input.parseModeFilter(m) else input.ModeFilter{};
+    if (v.str("chars")) |s| return .{ .key = key, .mods = mods, .mode = mode, .action = .{ .chars = s } };
     if (v.get("command")) |x| {
-        return .{ .key = key, .mods = mods, .action = .{ .command = try command(arena, x) orelse return null } };
+        return .{ .key = key, .mods = mods, .mode = mode, .action = .{ .command = try command(arena, x) orelse return null } };
     }
     const a = v.str("action") orelse return null;
     const act = input.actions.get(a) orelse {
         std.log.warn("action {s} is not supported yet", .{a});
         return null;
     };
-    return .{ .key = key, .mods = mods, .action = act };
+    return .{ .key = key, .mods = mods, .mode = mode, .action = act };
+}
+
+fn mouseBinding(arena: Allocator, v: toml.Value) !?input.MouseBinding {
+    const bname = v.str("mouse") orelse return null;
+    const button = input.parseMouseButton(bname) orelse return null;
+    const mods = input.parseMods(v.str("mods") orelse "");
+    const mode = if (v.str("mode")) |m| input.parseModeFilter(m) else input.ModeFilter{};
+    if (v.str("chars")) |s| return .{ .button = button, .mods = mods, .mode = mode, .action = .{ .chars = s } };
+    if (v.get("command")) |x| {
+        return .{ .button = button, .mods = mods, .mode = mode, .action = .{ .command = try command(arena, x) orelse return null } };
+    }
+    const a = v.str("action") orelse return null;
+    const act = input.actions.get(a) orelse return null;
+    return .{ .button = button, .mods = mods, .mode = mode, .action = act };
 }
 
 test "settings from TOML" {
@@ -244,6 +270,14 @@ test "settings from TOML" {
         \\key = "V"
         \\mods = "Control|Shift"
         \\action = "None"
+        \\[[keyboard.bindings]]
+        \\key = "K"
+        \\mode = "~Alt|Vi"
+        \\action = "ScrollLineUp"
+        \\[[mouse.bindings]]
+        \\mouse = "Middle"
+        \\mods = "Control"
+        \\action = "Paste"
     };
     const cfg = try fromToml(arena, try p.parse());
     const eq = std.testing.expectEqual;
@@ -255,7 +289,10 @@ test "settings from TOML" {
     try eq(.beam, cfg.cursor.shape);
     try eq(palette.hex(0x010203), cfg.colors.table[1]);
     const mods: input.Mods = .{ .ctrl = true, .shift = true };
-    try eq(.new_window, std.meta.activeTag(cfg.action(.char('N'), mods).?));
-    try eq(.none, std.meta.activeTag(cfg.action(.char('V'), mods).?));
-    try eq(.copy, std.meta.activeTag(cfg.action(.char('C'), mods).?));
+    try eq(.new_window, std.meta.activeTag(cfg.action(.char('N'), mods, .{}).?));
+    try eq(.none, std.meta.activeTag(cfg.action(.char('V'), mods, .{}).?));
+    try eq(.copy, std.meta.activeTag(cfg.action(.char('C'), mods, .{}).?));
+    try eq(.scroll_line_up, std.meta.activeTag(cfg.action(.char('K'), .{}, .{ .vi = true }).?));
+    try eq(null, cfg.action(.char('K'), .{}, .{ .vi = true, .alt = true }));
+    try eq(.paste, std.meta.activeTag(cfg.mouseAction(.middle, .{ .ctrl = true }, .{}).?));
 }
