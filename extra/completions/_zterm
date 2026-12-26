@@ -1,23 +1,43 @@
 #compdef zterm
 
 _zterm() {
-    local -a modules msg_cmds
+    local -a modules themes msg_cmds
     modules=(
-        links hints search vi_mode command_palette mux shell_integration
+        links hints search vi_mode command_palette mux scrollbar shell_integration
         notifications paste_guard graphics boxdraw ligatures color_emoji
         primary_selection fractional_scale ime appearance theme ipc
         font_cache renderer kitty_keyboard
     )
+    themes=(
+        dark light auto zterm-dark zterm-light foot catppuccin-mocha
+        catppuccin-latte gruvbox-dark nord tokyo-night dracula solarized-light
+    )
     msg_cmds=(
         'ls:List windows and panes'
+        'sessions:List detached/named sessions'
+        'ls-sessions:List detached/named sessions'
+        'detach:Detach active persistent session'
+        'attach:Attach to named session'
+        'kill-session:Kill named detached session'
+        'themes:List themes'
+        'install-theme:Install theme file'
+        'profiles:List configured profiles'
         'new-window:Open a new window'
         'reload-config:Reload configuration'
         'notify:Send a desktop notification'
         'new-tab:Open a new tab'
         'split:Split current pane'
+        'resize-pane:Resize active pane'
+        'tabs:List tabs'
+        'rename-tab:Rename active tab'
+        'pin-tab:Pin or unpin active tab'
+        'move-tab:Move active tab'
+        'broadcast:Toggle broadcast input'
         'close-pane:Close active pane'
         'set-theme:Switch color theme'
+        'config-editor:Control graphical config editor'
         'set-font-size:Set font size'
+        'font-rendering:Inspect or set font rendering settings'
         'set-opacity:Set window opacity'
         'send-text:Send text to active pane'
         'get-text:Get text from active pane'
@@ -33,6 +53,24 @@ _zterm() {
             '(-h --help)'{-h,--help}'[Show help message and exit]' \
             '(-f --force)'{-f,--force}'[Overwrite existing config file]' \
             '--config=[Target configuration file path]:config file:_files'
+        return
+    fi
+
+    if (( CURRENT >= 2 )) && [[ "${words[2]}" == "settings" ]]; then
+        _arguments \
+            '(-h --help)'{-h,--help}'[Show help message and exit]' \
+            '--config=[Configuration file path]:config file:_files'
+        return
+    fi
+
+    if (( CURRENT >= 2 )) && [[ "${words[2]}" == "theme" ]]; then
+        if (( CURRENT == 3 )); then
+            _values 'theme action' list install remove
+        elif [[ "${words[3]}" == "install" ]]; then
+            _files
+        elif [[ "${words[3]}" == "remove" ]]; then
+            _values 'theme' $themes
+        fi
         return
     fi
 
@@ -52,11 +90,29 @@ _zterm() {
             return
         fi
         case "${pos[1]}" in
+            new-window|new-tab)
+                _values 'option' '--profile=' '--cwd='
+                ;;
             split)
-                (( ${#pos[@]} == 1 )) && _values 'direction' horizontal vertical
+                (( ${#pos[@]} == 1 )) && _values 'direction' horizontal vertical '--cwd='
+                ;;
+            resize-pane)
+                (( ${#pos[@]} == 1 )) && _values 'direction' left right up down
+                ;;
+            move-tab)
+                (( ${#pos[@]} == 1 )) && _values 'direction' left right
+                ;;
+            pin-tab|broadcast)
+                (( ${#pos[@]} == 1 )) && _values 'state' on off toggle
                 ;;
             set-theme)
-                (( ${#pos[@]} == 1 )) && _values 'theme' dark light
+                (( ${#pos[@]} == 1 )) && _values 'theme' $themes
+                ;;
+            config-editor)
+                (( ${#pos[@]} == 1 )) && _values 'action' open close cancel revert validate save status set
+                ;;
+            install-theme)
+                (( ${#pos[@]} == 1 )) && _files
                 ;;
             module)
                 if (( ${#pos[@]} == 1 )); then
@@ -74,12 +130,15 @@ _zterm() {
         '(-v --version)'{-v,--version}'[Print version and exit]' \
         '--init-config=-[Generate full documented config file]:config file:_files' \
         '--force[Overwrite existing config file with init-config]' \
+        '--check-config=-[Validate config and imports]:config file:_files' \
+        '--config-editor[Open graphical config editor on launch]' \
         '--shell=[Default shell executable]:shell:_command_names -e' \
+        '(-d --working-directory)'{-d,--working-directory=}'[Initial working directory]:directory:_files -/' \
         '--opacity=[Background opacity (0.0..1.0)]:opacity:' \
         '--opacity-cells[Apply opacity to non-default cell backgrounds]' \
         '--blur[Enable Wayland background blur]' \
         '--renderer=[Renderer backend]:renderer:(shm gpu auto)' \
-        '--theme=[Initial color theme]:theme:(dark light)' \
+        '--theme=[Initial color theme]:theme:(dark light auto)' \
         '--config=[Path to config file]:config file:_files' \
         '(-W --window-size-chars)'{-W,--window-size-chars=}'[Initial size (COLSxLINES)]:size:' \
         '--history=[Scrollback history lines]:lines:' \
@@ -88,8 +147,12 @@ _zterm() {
         '--session=[Override session file path]:session file:_files' \
         '--server[Run as background daemon]' \
         '--client[Open a new window via running server]' \
+        '--attach=[Attach to or create named persistent session]:session name:' \
+        '--session-name=[Alias for --attach]:session name:' \
+        '--profile=[Launch using named profile]:profile name:' \
+        '--list-profiles[List configured profiles and exit]' \
         '-e[Execute command]:command:_command_names -e' \
-        '1:subcommand:(init-config msg)'
+        '1:subcommand:(init-config settings theme msg)'
 }
 
 _zterm "$@"

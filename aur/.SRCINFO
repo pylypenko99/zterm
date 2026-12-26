@@ -9,6 +9,7 @@ pkgbase = zterm-git
 	makedepends = git
 	makedepends = zig>=0.17.1
 	makedepends = wayland-protocols
+	makedepends = ncurses
 	depends = glibc
 	depends = wayland
 	depends = libglvnd
@@ -20,6 +21,7 @@ pkgbase = zterm-git
 	optdepends = xdg-utils: open clickable URLs and file paths via xdg-open
 	optdepends = libnotify: desktop notifications (OSC 9/99/777 via notify-send)
 	optdepends = noto-fonts-emoji: color emoji rendering
+	optdepends = xdg-desktop-portal: automatic dark/light theme detection (theme.mode = "auto")
 	provides = zterm
 	conflicts = zterm
 	backup = etc/xdg/zterm/zterm.toml

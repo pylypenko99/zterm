@@ -1,0 +1,87 @@
+.TH ZTERM.TOML 5 "December 2026" "zterm 0.1.0" "File Formats"
+.SH NAME
+zterm.toml \- configuration file for zterm(1)
+.SH DESCRIPTION
+\fBzterm\fR reads TOML configuration compatible with \fBalacritty.toml\fR plus modular
+feature tables under \fB[modules]\fR. Files are searched in this order:
+.IP 1. 3
+Path passed via \fB\-\-config=\fIPATH\fR
+.IP 2. 3
+\fI$XDG_CONFIG_HOME/zterm/zterm.toml\fR (or \fI~/.config/zterm/zterm.toml\fR)
+.IP 3. 3
+\fI$XDG_CONFIG_HOME/alacritty/alacritty.toml\fR
+.IP 4. 3
+\fI/etc/xdg/zterm/zterm.toml\fR
+.PP
+Use \fBzterm init-config\fR to generate a fully commented template and
+\fBzterm \-\-check-config\fR to strictly validate syntax, imports, keys, and value ranges.
+.SH TOP-LEVEL SECTIONS
+.TP
+.B [general]
+\fBimport\fR (array of paths, depth limit 5), \fBlive_config_reload\fR (bool),
+\fBworking_directory\fR (path or \fB"None"\fR), \fBsave_session\fR (bool),
+\fBsession_file\fR (string).
+.TP
+.B [terminal]
+\fBshell\fR (string or \fB{ program, args }\fR), \fBterm\fR (default \fB"xterm-256color"\fR;
+set \fB"zterm"\fR or \fB"zterm-direct"\fR to use the bundled terminfo),
+\fBosc52\fR (\fBDisabled\fR, \fBOnlyCopy\fR, \fBOnlyPaste\fR, \fBCopyPaste\fR),
+\fBconfirm_multiline_paste\fR (bool).
+.TP
+.B [window]
+\fBdimensions\fR (\fBcolumns\fR, \fBlines\fR), \fBpadding\fR (\fBx\fR, \fBy\fR),
+\fBdynamic_padding\fR (bool), \fBopacity\fR (0.0..1.0), \fBopacity_cells\fR (bool),
+\fBblur\fR (bool), \fBrenderer\fR (\fBshm\fR, \fBgpu\fR, \fBauto\fR),
+\fBgamma_blending\fR (bool), \fBtitle\fR, \fBdynamic_title\fR, \fBstartup_mode\fR,
+\fBdecorations\fR (\fBFull\fR, \fBNone\fR), \fBclass\fR (\fBinstance\fR, \fBgeneral\fR).
+.TP
+.B [font]
+\fBnormal\fR, \fBbold\fR, \fBitalic\fR, \fBbold_italic\fR (\fBfamily\fR, \fBstyle\fR),
+\fBsize\fR (pt), \fBoffset\fR (\fBx\fR, \fBy\fR), \fBglyph_offset\fR (\fBx\fR, \fBy\fR),
+\fBantialias\fR (\fBgrayscale\fR, \fBlcd\fR, \fBnone\fR),
+\fBhinting\fR (\fBnone\fR, \fBslight\fR, \fBmedium\fR, \fBfull\fR),
+\fBthickness\fR (\-1.0..2.0), \fBcontrast\fR (0.1..4.0), \fBligatures\fR,
+\fBbuiltin_box_drawing\fR.
+.TP
+.B [scrolling]
+\fBhistory\fR (0..1000000), \fBmultiplier\fR (0..1000).
+.TP
+.B [cursor]
+\fBstyle\fR (\fBshape\fR, \fBblinking\fR), \fBblink_interval\fR (ms),
+\fBblink_timeout\fR (sec), \fBthickness\fR (0.01..1.0),
+\fBvi_mode_style\fR, \fBunfocused_hollow\fR.
+.TP
+.B [colors] and [colors.light]
+\fBtheme\fR (\fBdark\fR, \fBlight\fR, \fBauto\fR), \fBscheme\fR, \fBlight_scheme\fR,
+\fBdraw_bold_text_with_bright_colors\fR, \fBprimary\fR, \fBcursor\fR,
+\fBvi_mode_cursor\fR, \fBselection\fR, \fBnormal\fR, \fBbright\fR, \fBdim\fR,
+\fBindexed_colors\fR, \fBsearch\fR, \fBtabs\fR, \fBpane\fR, \fBpalette\fR.
+.TP
+.B [profiles.\fINAME\fB]
+Named launch profiles with optional \fBshell\fR, \fBworking_directory\fR,
+\fBtitle\fR, \fBtheme\fR, \fBfont.family\fR, \fBfont.size\fR, \fBopacity\fR, and \fBenv\fR.
+.TP
+.B [mouse]
+\fBhide_when_typing\fR (bool), \fB[[mouse.bindings]]\fR.
+.TP
+.B [bell]
+\fBduration\fR (ms), \fBcolor\fR, \fBcommand\fR, \fBnotify_threshold_sec\fR.
+.SH MODULES ([modules])
+Set \fBpreset = "minimal"\fR to disable optional features and re-enable only what you need.
+Available modules (all support \fBenabled = true|false\fR):
+\fBlinks\fR, \fBhints\fR (including \fB[[modules.hints.rules]]\fR),
+\fBsearch\fR, \fBvi_mode\fR, \fBcommand_palette\fR,
+\fBmux\fR (\fBtabs\fR, \fBsplits\fR, \fBshow_tab_bar\fR, \fBsplit_gap\fR, \fBunfocused_split_opacity\fR),
+\fBscrollbar\fR (\fBenabled\fR, \fBwidth\fR, \fBauto_hide\fR, \fBmin_thumb_px\fR),
+\fBshell_integration\fR (\fBprompt_jumps\fR, \fBcopy_last_output\fR, \fBpipe_pager\fR, \fBauto_inject\fR),
+\fBnotifications\fR, \fBpaste_guard\fR, \fBgraphics\fR, \fBboxdraw\fR,
+\fBligatures\fR, \fBcolor_emoji\fR, \fBprimary_selection\fR, \fBfractional_scale\fR,
+\fBime\fR, \fBappearance\fR,
+\fBtheme\fR (\fBmode = "dark" | "light" | "auto"\fR, \fBcolor_scheme_reporting\fR),
+\fBipc\fR, \fBfont_cache\fR, \fBrenderer\fR, \fBkitty_keyboard\fR.
+.SH BINDINGS
+Use \fB[[keyboard.bindings]]\fR with \fBkey\fR, \fBmods\fR, optional \fBmode\fR,
+and \fBaction\fR (e.g. \fBToggleBroadcastInput\fR, \fBChooseTheme\fR, \fBConfigEditor\fR),
+\fBchars\fR, or \fBcommand\fR.
+.SH SEE ALSO
+.BR zterm (1)

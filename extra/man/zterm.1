@@ -1,0 +1,157 @@
+.TH ZTERM 1 "December 2026" "zterm 0.1.0" "User Commands"
+.SH NAME
+zterm, zterm-client \- fast, modular Wayland terminal emulator written in Zig
+.SH SYNOPSIS
+.B zterm
+[\fIOPTIONS\fR] [\fB\-\-\fR | \fB\-e\fR \fICOMMAND\fR...]
+.br
+.B zterm init-config
+[\fB\-\-force\fR] [\fB\-\-config=\fIPATH\fR]
+.br
+.B zterm settings
+[\fB\-\-config=\fIPATH\fR]
+.br
+.B zterm theme
+<\fBlist\fR | \fBinstall\fR \fIFILE\fR [\fB\-\-name=\fINAME\fR] | \fBremove\fR \fINAME\fR>
+.br
+.B zterm msg
+[\fB\-\-socket=\fIPATH\fR] \fICOMMAND\fR [\fIARGS\fR...]
+.br
+.B zterm-client
+[\fIOPTIONS\fR] [\fB\-\-\fR | \fB\-e\fR \fICOMMAND\fR...]
+.SH DESCRIPTION
+.B zterm
+is a fast, modular Wayland terminal emulator written in Zig featuring a SIMD VT parser,
+incremental row caching, 23 independently toggleable modules, tabs and splits,
+server/client daemon mode with shared font cache, optional EGL/GLES2 rendering,
+and Alacritty-compatible TOML configuration.
+.PP
+.B zterm-client
+is a zero-libc static launcher that connects to a running \fBzterm --server\fR daemon
+or sends IPC commands via \fBzterm-client msg\fR.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show usage information and exit.
+.TP
+.BR \-v ", " \-\-version
+Print version information and exit.
+.TP
+.BI \-\-config= PATH
+Use an alternate TOML configuration file.
+.TP
+.B \-\-config-editor
+Open the built-in graphical configuration editor on launch.
+.TP
+.BI \-\-check-config [=PATH]
+Validate TOML syntax, imports, keys, and value ranges without opening a window.
+.TP
+.BI \-\-init-config [=PATH]
+Write the full documented default configuration template and exit (use \fB\-\-force\fR to overwrite).
+.TP
+.BI \-\-shell= PATH
+Override the default shell executable.
+.TP
+.BR \-d ", " \-\-working-directory= \fIDIR\fR
+Set the initial working directory (supported by both \fBzterm\fR and \fBzterm-client\fR).
+.TP
+.BI \-\-opacity= FLOAT
+Set background opacity in the range 0.0..1.0.
+.TP
+.B \-\-opacity-cells
+Apply opacity to non-default cell background colors.
+.TP
+.B \-\-blur
+Enable Wayland background blur (\fIext-background-effect-v1\fR).
+.TP
+.BI \-\-renderer= MODE
+Select Linux renderer backend: \fBshm\fR, \fBgpu\fR, or \fBauto\fR.
+.TP
+.BI \-\-theme= THEME
+Initial color theme mode: \fBdark\fR, \fBlight\fR, or \fBauto\fR (follows desktop portal).
+.TP
+.BR \-W ", " \-\-window-size-chars= \fICOLxLINE\fR
+Set initial window size in character cells (e.g. \fB100x30\fR).
+.TP
+.BI \-\-history= N
+Set scrollback history line limit.
+.TP
+.B \-\-latency-log
+Log key-to-frame latency samples to stderr.
+.TP
+.BI \-\-restore-session [=PATH]
+Restore tabs, splits, ratios, and working directories from a session file.
+.TP
+.BI \-\-session= PATH
+Override the session file path.
+.TP
+.BI \-\-server [=SOCKET]
+Run as a background daemon with shared \fBFontCache\fR and persistent named sessions.
+.TP
+.BI \-\-client [=SOCKET]
+Open a new window via a running \fBzterm --server\fR instance.
+.TP
+.BI \-\-attach= NAME
+Attach to (or create) a named persistent session (alias: \fB\-\-session-name\fR).
+.TP
+.BI \-\-profile= NAME
+Launch using a named \fB[profiles.NAME]\fR section from the config file.
+.TP
+.B \-\-list-profiles
+List configured profiles and exit.
+.TP
+.BR \-s ", " \-\-socket= \fIPATH\fR
+(\fBzterm-client\fR) Specify the Unix IPC socket path.
+.SH SUBCOMMANDS
+.TP
+.B init-config
+Generate a full documented configuration file at \fI~/.config/zterm/zterm.toml\fR.
+.TP
+.B settings
+Launch \fBzterm\fR directly into the graphical configuration editor.
+.TP
+.B theme
+Manage themes: \fBlist\fR, \fBinstall FILE [--name=NAME]\fR, \fBremove NAME\fR.
+.TP
+.B msg
+Send an IPC command to a running instance:
+\fBls\fR, \fBsessions\fR, \fBdetach\fR, \fBattach\fR, \fBkill-session\fR,
+\fBthemes\fR, \fBinstall-theme\fR, \fBprofiles\fR, \fBnew-window\fR,
+\fBnew-tab\fR, \fBsplit\fR, \fBresize-pane\fR, \fBtabs\fR, \fBrename-tab\fR,
+\fBpin-tab\fR, \fBmove-tab\fR, \fBbroadcast\fR, \fBclose-pane\fR,
+\fBset-theme\fR, \fBconfig-editor\fR, \fBset-font-size\fR, \fBfont-rendering\fR,
+\fBset-opacity\fR, \fBsend-text\fR, \fBget-text\fR, \fBnotify\fR,
+\fBreload-config\fR, \fBlatency\fR, \fBsave-session\fR, \fBrestore-session\fR,
+\fBmodules\fR, \fBmodule\fR.
+.SH PROTOCOLS
+Wayland: \fIxdg-shell\fR, \fIxdg-decoration\fR, \fIxdg-activation-v1\fR,
+\fIxdg-toplevel-icon-v1\fR, \fIwp-cursor-shape-v1\fR, \fIwp-fractional-scale-v1\fR,
+\fIwp-viewporter\fR, \fIzwp-primary-selection-v1\fR, \fIzwp-text-input-v3\fR,
+\fIext-background-effect-v1\fR, drag-and-drop (\fItext/uri-list\fR & \fItext/plain\fR).
+.PP
+VT: SIMD parser, truecolor SGR, styled/colored underlines, Kitty keyboard & graphics,
+Sixel, OSC 7/8/9/52/99/133/777, synchronized output (\fBCSI ?2026\fR),
+Unicode grapheme clustering (\fBCSI ?2027\fR), color-scheme reporting (\fBCSI ?2031\fR),
+and in-band window resize notifications (\fBCSI ?2048\fR).
+.SH ENVIRONMENT
+.TP
+.B ZTERM_SHELL
+Preferred default shell when \fBterminal.shell\fR is unset.
+.TP
+.B ZTERM_LISTEN_SOCKET
+IPC socket path inherited by child shells for \fBzterm msg\fR.
+.TP
+.B ZTERM_RESOURCES_DIR
+Override location of shell integration scripts.
+.SH FILES
+.TP
+.I ~/.config/zterm/zterm.toml
+User configuration file (falls back to \fI~/.config/alacritty/alacritty.toml\fR and \fI/etc/xdg/zterm/zterm.toml\fR).
+.TP
+.I /usr/share/zterm/shell-integration/
+Shell integration scripts for \fBbash\fR, \fBzsh\fR, and \fBfish\fR.
+.TP
+.I /usr/share/terminfo/z/zterm
+Terminfo definitions for \fBzterm\fR and \fBzterm-direct\fR.
+.SH SEE ALSO
+.BR zterm.toml (5)

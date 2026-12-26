@@ -131,6 +131,8 @@ blur = true
 | `title` | string | `"zterm"` | Початковий заголовок вікна |
 | `dynamic_title` | bool | `true` | Дозволити програмам змінювати заголовок через OSC 0/2 |
 | `startup_mode` | string | `"Windowed"` | `"Windowed"`, `"Maximized"`, `"Fullscreen"` |
+| `decorations` | string | `"Full"` | `"Full"` (системна рамка) або `"None"` (без рамки) |
+| `class.instance` / `class.general` | string | `"zterm"` | Wayland `app_id` / клас вікна |
 
 ### `[font]`
 
@@ -147,6 +149,8 @@ blur = true
 | `contrast` | float | `1.0` | Контрастність покриття гліфів (`0.1..4.0`, степенева крива `1 / contrast`; працює разом із `antialias` та `gamma_blending`, не чіпає кольорові емодзі) |
 | `size` | float | `11.25` | Розмір у пунктах (`1..200`) |
 | `ligatures` | bool | `true` | Лігатури HarfBuzz (із fast-path для звичайного тексту) |
+| `builtin_box_drawing` | bool | `true` | Вбудований рендер рамок, блоків і Powerline |
+| `glyph_offset.x` / `glyph_offset.y` | int | `0` / `0` | Зміщення гліфа всередині клітинки в px (`-64..64`) |
 
 ### `[scrolling]`
 
@@ -178,7 +182,7 @@ blur = true
 
 ```toml
 [colors]
-theme = "dark"            # "dark" | "light"
+theme = "dark"            # "dark" | "light" | "auto" (портал робочого столу)
 scheme = "zterm-dark"     # вбудована або користувацька тема (~/.config/zterm/themes/<name>.toml)
 light_scheme = "zterm-light"
 draw_bold_text_with_bright_colors = false
@@ -301,7 +305,10 @@ shell = { program = "sudo", args = ["-i"] }
 | `bell.color` | string | `"#ffffff"` | Колір візуального спалаху (`#rrggbb` / `0xrrggbb` / `rgb:r/g/b`) |
 | `bell.command` | string / table | — | Зовнішня команда при BEL (рядок або `{ program, args }`) |
 | `terminal.shell` | string / table | `$SHELL` | Оболонка за замовчуванням |
+| `terminal.term` | string | `"xterm-256color"` | Значення `TERM` (доступні вбудовані terminfo `"zterm"` і `"zterm-direct"`) |
+| `terminal.osc52` | string | `"OnlyCopy"` | Політика OSC 52: `"Disabled"`, `"OnlyCopy"`, `"OnlyPaste"`, `"CopyPaste"` |
 | `terminal.confirm_multiline_paste` | bool | `true` | Підтвердження багаторядкової вставки без `bracketed paste` |
+| `mouse.hide_when_typing` | bool | `false` | Ховати курсор миші під час набору тексту |
 | `paste.confirm_multiline` | bool | `true` | Псевдонім для `terminal.confirm_multiline_paste` |
 | `notifications.threshold_sec` | int | `10` | Поріг тривалості команди OSC 133 для авто-сповіщення (с) |
 | `bell.notify_threshold_sec` | int | `10` | Псевдонім для `notifications.threshold_sec` |
@@ -327,8 +334,9 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `search` | `enabled=true`, `regex=true`, `smart_case=true` | Пошук по історії (`Ctrl+Shift+F` / `Ctrl+Shift+B`). `regex=false` — лише звичайний текст, `smart_case=false` — регістр завжди важливий |
 | `vi_mode` | `enabled=true` | Клавіатурна навігація й виділення (`Ctrl+Shift+Space`) |
 | `command_palette` | `enabled=true`, `max_items=10` | Палітра команд (`Ctrl+Shift+P`) |
-| `mux` | `enabled=true`, `tabs=true`, `splits=true`, `show_tab_bar="auto"`, `split_gap=2` | Вкладки, спліт-панелі та zoom (`auto`/`always`/`never`) |
-| `shell_integration` | `enabled=true`, `prompt_jumps=true`, `copy_last_output=true`, `pipe_pager=""` | Мітки OSC 133, стрибки між промптами, копіювання/пейджер виводу |
+| `mux` | `enabled=true`, `tabs=true`, `splits=true`, `show_tab_bar="auto"`, `split_gap=2`, `unfocused_split_opacity=1.0` | Вкладки, спліт-панелі, zoom (`auto`/`always`/`never`) та приглушення неактивних сплітів |
+| `scrollbar` | `enabled=false`, `width=6`, `auto_hide=true`, `min_thumb_px=24` | Опційна тонка смуга прокручування для історії (із перетягуванням мишею) |
+| `shell_integration` | `enabled=true`, `prompt_jumps=true`, `copy_last_output=true`, `pipe_pager=""`, `auto_inject=false` | Мітки OSC 133, стрибки між промптами, копіювання/пейджер виводу й автоінжекція скриптів (`/usr/share/zterm/shell-integration/`) |
 | `notifications` | `enabled=true`, `osc9=true`, `osc99=true`, `osc777=true`, `progress_bar=true`, `long_command_sec=10`, `only_unfocused=true` | Desktop-сповіщення та смужка прогресу `OSC 9;4` |
 | `paste_guard` | `enabled=true`, `confirm_multiline=true`, `strip_escape=true` | Захист від небезпечної багаторядкової вставки |
 | `graphics` | `enabled=true`, `kitty=true`, `sixel=true`, `max_memory_mb=64` | Kitty Graphics Protocol та Sixel |
@@ -339,7 +347,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `fractional_scale` | `enabled=true` | Дробове масштабування (`wp_fractional_scale_v1` + `wp_viewporter`) |
 | `ime` | `enabled=true` | Введення IME (`zwp_text_input_v3`) |
 | `appearance` | `enabled=true`, `opacity=1.0`, `opacity_cells=false`, `blur=false` | Прозорість та розмиття фону |
-| `theme` | `enabled=true`, `mode="dark"`, `color_scheme_reporting=true` | Тема dark/light та `CSI ?2031` / `CSI ?996n` |
+| `theme` | `enabled=true`, `mode="dark"`, `color_scheme_reporting=true` | Тема `dark`/`light`/`auto` (`org.freedesktop.portal.Settings`) та `CSI ?2031` / `CSI ?996n` |
 | `ipc` | `enabled=true`, `standalone_socket=true` | Unix-сокет для `zterm msg` |
 | `font_cache` | `enabled=true`, `max_idle_fonts=4`, `max_cached_glyphs=8192` | Спільний кеш шрифтів і гліфів між вікнами в `--server` |
 | `renderer` | `enabled=true`, `backend="shm"`, `row_cache=true`, `gamma_blending=false`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`shm`/`gpu`/`auto`), кеш рядків, гамма-змішування і коалесинг кадрів |
@@ -366,6 +374,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Наступна / попередня вкладка |
 | `Ctrl+Shift+D` / `Ctrl+Shift+R` | Спліт горизонтальний / вертикальний |
 | `Ctrl+Shift+M` | Zoom поточної панелі |
+| `Ctrl+Alt+B` | Увімкнути / вимкнути broadcast input (ввід у всі панелі вкладки) |
 | `Alt+Shift+Стрілки` | Перехід між спліт-панелями |
 | `Ctrl+Alt+Shift+Стрілки` | Змінити розмір активної панелі (або перетягнути межу мишею) |
 | `Ctrl+Shift+A` / подвійний клік по вкладці | Перейменувати вкладку (порожній рядок скидає назву) |
@@ -417,15 +426,16 @@ zterm [опції] -e <команда> [аргументи...]
 | `--config-editor` | Відкрити графічний редактор конфігурації при запуску (або `zterm settings`) |
 | `--check-config[=<path>]` | Перевірити TOML, імпорти, ключі та значення без відкриття вікна (повертає `0` або ненульовий код із `file:line: причина`) |
 | `--shell=<prog>` | Оболонка для запуску (має пріоритет над конфігом і `$SHELL`) |
+| `-d`, `--working-directory=<DIR>` | Початковий робочий каталог (підтримується в `zterm` і `zterm-client`) |
 | `-W`, `--window-size-chars=<C>x<L>` | Початковий розмір вікна (напр. `100x30`) |
 | `--history=<N>` | Ліміт рядків scrollback |
 | `--renderer=shm\|gpu\|auto` | Вибір рендер-бекенду (`wl_shm` або `EGL/GLES2`) |
 | `--opacity=<0..1>` | Непрозорість фону |
 | `--opacity-cells` | Також застосовувати прозорість до кольорових фонів клітинок |
 | `--blur` | Увімкнути розмиття фону |
-| `--theme=dark\|light` | Початкова тема |
+| `--theme=dark\|light\|auto` | Початкова тема (`auto` слухає системний портал) |
 | `--server[=<sock>]` | Запустити фоновий демон зі спільним `FontCache` |
-| `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` |
+| `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` (швидший окремий бінарник: `zterm-client`) |
 | `--attach=<NAME>` | Підключитися до іменованої постійної сесії (або створити її); псевдонім: `--session-name=<NAME>` |
 | `--profile=<NAME>` | Запустити вікно з іменованого профілю `[profiles.<NAME>]` (працює з `--client`) |
 | `--list-profiles` | Показати налаштовані профілі й вийти |
@@ -447,15 +457,16 @@ zterm msg tabs
 zterm msg profiles
 zterm msg themes
 zterm msg install-theme <path> [name]
-zterm msg new-window [--profile=NAME] [cmd...]
-zterm msg new-tab [--profile=NAME] [cmd...]
+zterm msg new-window [--profile=NAME] [--cwd=DIR] [cmd...]
+zterm msg new-tab [--profile=NAME] [--cwd=DIR] [cmd...]
 zterm msg rename-tab [title...]
 zterm msg pin-tab [on|off|toggle]
 zterm msg move-tab left|right|<index>
-zterm msg split horizontal|vertical
+zterm msg split horizontal|vertical [--cwd=DIR]
 zterm msg resize-pane left|right|up|down [step]
+zterm msg broadcast [on|off|toggle]
 zterm msg close-pane
-zterm msg set-theme dark|light|<name>
+zterm msg set-theme dark|light|auto|<name>
 zterm msg set-opacity 0.82
 zterm msg set-font-size 12.5
 zterm msg font-rendering [antialias=...] [hinting=...] [thickness=...] [contrast=...] [gamma_blending=on|off]

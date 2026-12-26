@@ -88,6 +88,11 @@ confirm_multiline_paste = true
 # За замовчуванням: "OnlyCopy"
 osc52 = "OnlyCopy"
 
+# Значення змінної середовища TERM.
+# За замовчуванням: "xterm-256color". Щоб використовувати вбудований terminfo
+# (із підтримкою кольорових підкреслень, Sync тощо), задайте "zterm" або "zterm-direct".
+term = "xterm-256color"
+
 # Розширений варіант вибору оболонки з аргументами (наприклад, login shell).
 # Замініть або розкоментуйте блок нижче (не задавайте разом із `terminal.shell`
 # вище, щоб уникнути дублювання ключа TOML).
@@ -352,6 +357,7 @@ threshold_sec = 10
 # Вибір / прев'ю теми наживо: Ctrl+Shift+K
 # IPC: `zterm msg set-theme light|dark|<name>` | `zterm theme list|install|remove`
 # Також керується модулем [modules.theme].
+# "dark" | "light" | "auto" (системна тема через org.freedesktop.portal.Settings)
 theme = "dark"
 
 # Використовувати яскраву палітру ANSI (8..15) для жирного тексту з кольорами 0..7.
@@ -586,12 +592,22 @@ splits = true              # горизонтальні/вертикальні �
 # Видимість панелі вкладок: "auto" | "always" | "never"
 show_tab_bar = "auto"
 split_gap = 2              # проміжок між панелями у пікселях (діапазон: 0..24)
+unfocused_split_opacity = 1.0  # приглушення неактивних сплітів (0.2..1.0; 1.0 — без змін)
+
+# Опційна тонка смуга прокручування для історії (scrollback)
+[modules.scrollbar]
+enabled = false
+width = 6                  # ширина у пікселях (діапазон: 2..24)
+auto_hide = true           # ховати, коли історія порожня
+min_thumb_px = 24          # мінімальна висота повзунка у пікселях (діапазон: 8..120)
 
 # 10.7. Інтеграція з оболонкою (OSC 133: маркери промптів та вивід команд)
 [modules.shell_integration]
 enabled = true
 prompt_jumps = true        # перехід між промптами (Ctrl+Shift+Z / Ctrl+Shift+X)
 copy_last_output = true    # копіювати вивід останньої команди (Ctrl+Shift+Y)
+# Автоматично підключати скрипти з /usr/share/zterm/shell-integration/ для bash/zsh/fish.
+auto_inject = false
 # Зовнішній пейджер для PipeLastOutput (Ctrl+Shift+G) / PipeScrollback (Ctrl+Shift+E).
 # Порожній рядок — системний типовий варіант.
 pipe_pager = ""
@@ -658,7 +674,7 @@ blur = false               # розмиття фону (ext-background-effect-v1
 # 10.18. Теми та повідомлення про зміну схеми (CSI ?2031)
 [modules.theme]
 enabled = true
-mode = "dark"              # "dark" | "light"
+mode = "dark"              # "dark" | "light" | "auto" (портал робочого столу)
 color_scheme_reporting = true  # повідомляти TUI-програмам про зміну dark/light
 
 # 10.19. IPC-сервер і керування через `zterm msg`
@@ -724,8 +740,10 @@ enabled = true
 #                 MoveTabLeft, MoveTabRight, SplitHorizontal, SplitVertical,
 #                 FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
 #                 ResizePaneLeft, ResizePaneRight, ResizePaneUp, ResizePaneDown,
-#                 TogglePaneZoom
-#    Вигляд:      ToggleTheme, IncreaseOpacity, DecreaseOpacity, ResetOpacity,
+#                 TogglePaneZoom, ToggleBroadcastInput/BroadcastInput
+#    Вигляд:      ToggleTheme, ChooseTheme/ThemePicker, ConfigEditor,
+#                 NewTabProfile, NewWindowProfile,
+#                 IncreaseOpacity, DecreaseOpacity, ResetOpacity,
 #                 IncreaseFontSize, DecreaseFontSize, ResetFontSize
 #    Вікно:       ToggleFullscreen, ToggleMaximized, Minimize,
 #                 CreateNewWindow/SpawnNewInstance

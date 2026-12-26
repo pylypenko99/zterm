@@ -41,8 +41,9 @@ max_memory_mb = 32
 | `search` | `[modules.search]` | `enabled`, `regex`, `smart_case` |
 | `vi_mode` | `[modules.vi_mode]` | `enabled` |
 | `command_palette` | `[modules.command_palette]` | `enabled`, `max_items` |
-| `mux` | `[modules.mux]` | `enabled`, `tabs`, `splits`, `show_tab_bar` (`auto`/`always`/`never`), `split_gap` |
-| `shell_integration` | `[modules.shell_integration]` | `enabled`, `prompt_jumps`, `copy_last_output`, `pipe_pager` |
+| `mux` | `[modules.mux]` | `enabled`, `tabs`, `splits`, `show_tab_bar` (`auto`/`always`/`never`), `split_gap`, `unfocused_split_opacity` |
+| `scrollbar` | `[modules.scrollbar]` | `enabled`, `width`, `auto_hide`, `min_thumb_px` |
+| `shell_integration` | `[modules.shell_integration]` | `enabled`, `prompt_jumps`, `copy_last_output`, `pipe_pager`, `auto_inject` |
 | `notifications` | `[modules.notifications]` | `enabled`, `osc9`, `osc99`, `osc777`, `progress_bar`, `long_command_sec`, `only_unfocused` |
 | `paste_guard` | `[modules.paste_guard]` | `enabled`, `confirm_multiline`, `strip_escape` |
 | `graphics` | `[modules.graphics]` | `enabled`, `kitty`, `sixel`, `max_memory_mb` |
@@ -53,7 +54,7 @@ max_memory_mb = 32
 | `fractional_scale` | `[modules.fractional_scale]` | `enabled` |
 | `ime` | `[modules.ime]` | `enabled` |
 | `appearance` | `[modules.appearance]` | `enabled`, `opacity`, `opacity_cells`, `blur` |
-| `theme` | `[modules.theme]` | `enabled`, `mode` (`dark`/`light`), `color_scheme_reporting` |
+| `theme` | `[modules.theme]` | `enabled`, `mode` (`dark`/`light`/`auto`), `color_scheme_reporting` |
 | `ipc` | `[modules.ipc]` | `enabled`, `standalone_socket` |
 | `font_cache` | `[modules.font_cache]` | `enabled`, `max_idle_fonts`, `max_cached_glyphs` |
 | `renderer` | `[modules.renderer]` | `enabled`, `backend` (`shm`/`gpu`/`auto`), `row_cache`, `frame_coalesce_lower_us`, `frame_coalesce_upper_us` |
@@ -161,6 +162,16 @@ max_memory_mb = 32
    - [x] Порівняти енергоспоживання SHM та GPU на ноутбуці у спокої, під час набору тексту й безперервного прокручування за однакових умов.
    - [x] Автоматизувати перевірку регресій пропускної здатності, затримки, часу запуску й пікової пам'яті. Зберігати результати повторних запусків разом із параметрами середовища.
    - [x] Провести багатогодинний тест із потоком логів, відкриттям і закриттям панелей та змінами конфігу. Відстежувати використання пам'яті, кількість файлових дескрипторів і затримки.
+
+7. **Подальші покращення (Wayland UX, VT-стандарти, Windows-паритет та пакування)**
+   - [x] Wayland `wp-cursor-shape-v1`, `xdg-activation-v1`, `xdg-toplevel-icon-v1` та Drag-and-Drop (`text/uri-list` / `text/plain`).
+   - [x] Автовизначення системної теми (`theme.mode = "auto"` через `org.freedesktop.portal.Settings`).
+   - [x] Скрипти `shell-integration` (`bash`, `zsh`, `fish`) з опційним `auto_inject`, `terminal.term` і `terminfo` (`zterm`, `zterm-direct`).
+   - [x] `--working-directory` / `-d` у `zterm`, `zterm-client` та `--cwd` у `zterm msg`.
+   - [x] Unicode Grapheme Clustering (`CSI ?2027`) та In-Band Window Resize (`CSI ?2048`).
+   - [x] Опційний скролбар (`[modules.scrollbar]`), приглушення неактивних сплітів (`unfocused_split_opacity`) і broadcast input (`Ctrl+Alt+B` / `zterm msg broadcast`).
+   - [x] Windows-паритет у `src/main.zig`: `mux`, `ConfigEditor`, профілі, теми, сесії, скролбар, приглушення сплітів, broadcast input, Drag-and-Drop (`WM_DROPFILES`).
+   - [x] Оновлені completions (`zterm` + `zterm-client`), `zterm.desktop` (`zterm-client`), man-сторінки (`zterm(1)`, `zterm.toml(5)`), `README.md`, `docs/CONFIG.md`, `docs/zterm.example.toml` і `aur/PKGBUILD`.
 
 ## Заміри
 

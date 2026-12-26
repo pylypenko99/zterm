@@ -14,4 +14,4 @@ Actions=new-client;
 
 [Desktop Action new-client]
 Name=New Client Window
-Exec=zterm --client
+Exec=zterm-client

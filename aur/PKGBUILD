@@ -21,11 +21,13 @@ makedepends=(
   'git'
   'zig>=0.17.1'
   'wayland-protocols'
+  'ncurses'
 )
 optdepends=(
   'xdg-utils: open clickable URLs and file paths via xdg-open'
   'libnotify: desktop notifications (OSC 9/99/777 via notify-send)'
   'noto-fonts-emoji: color emoji rendering'
+  'xdg-desktop-portal: automatic dark/light theme detection (theme.mode = "auto")'
 )
 provides=('zterm')
 conflicts=('zterm')
@@ -69,6 +71,17 @@ package() {
   install -Dm644 extra/completions/zterm.bash "$pkgdir/usr/share/bash-completion/completions/zterm"
   install -Dm644 extra/completions/zterm.fish "$pkgdir/usr/share/fish/vendor_completions.d/zterm.fish"
   install -Dm644 extra/completions/_zterm "$pkgdir/usr/share/zsh/site-functions/_zterm"
+  install -Dm644 extra/completions/zterm-client.bash "$pkgdir/usr/share/bash-completion/completions/zterm-client"
+  install -Dm644 extra/completions/zterm-client.fish "$pkgdir/usr/share/fish/vendor_completions.d/zterm-client.fish"
+  install -Dm644 extra/completions/_zterm-client "$pkgdir/usr/share/zsh/site-functions/_zterm-client"
+  install -Dm644 extra/man/zterm.1 "$pkgdir/usr/share/man/man1/zterm.1"
+  install -Dm644 extra/man/zterm.toml.5 "$pkgdir/usr/share/man/man5/zterm.toml.5"
+  install -Dm644 extra/shell-integration/zterm.bash "$pkgdir/usr/share/zterm/shell-integration/zterm.bash"
+  install -Dm644 extra/shell-integration/zterm.zsh "$pkgdir/usr/share/zterm/shell-integration/zterm.zsh"
+  install -Dm644 extra/shell-integration/zsh/.zshrc "$pkgdir/usr/share/zterm/shell-integration/zsh/.zshrc"
+  install -Dm644 extra/shell-integration/zterm.fish "$pkgdir/usr/share/zterm/shell-integration/zterm.fish"
+  install -dm755 "$pkgdir/usr/share/terminfo"
+  tic -x -o "$pkgdir/usr/share/terminfo" extra/terminfo/zterm.terminfo
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 docs/CONFIG.md "$pkgdir/usr/share/doc/$pkgname/CONFIG.md"

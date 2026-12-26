@@ -1,0 +1,70 @@
+#compdef zterm-client
+
+_zterm_client() {
+    local -a modules themes msg_cmds
+    modules=(
+        links hints search vi_mode command_palette mux scrollbar shell_integration
+        notifications paste_guard graphics boxdraw ligatures color_emoji
+        primary_selection fractional_scale ime appearance theme ipc
+        font_cache renderer kitty_keyboard
+    )
+    themes=(
+        dark light auto zterm-dark zterm-light foot catppuccin-mocha
+        catppuccin-latte gruvbox-dark nord tokyo-night dracula solarized-light
+    )
+    msg_cmds=(
+        ls sessions ls-sessions detach attach kill-session themes install-theme
+        profiles new-window reload-config notify new-tab split resize-pane tabs
+        rename-tab pin-tab move-tab broadcast close-pane set-theme config-editor
+        set-font-size font-rendering set-opacity send-text get-text latency
+        save-session restore-session modules module
+    )
+
+    if (( CURRENT >= 2 )) && [[ "${words[2]}" == "msg" ]]; then
+        local -a pos
+        local i
+        for (( i = 3; i < CURRENT; i++ )); do
+            [[ "${words[i]}" == --socket=* ]] && continue
+            pos+=("${words[i]}")
+        done
+        if [[ "$words[CURRENT]" == --socket=* ]]; then
+            _files
+            return
+        fi
+        if (( ${#pos[@]} == 0 )); then
+            _values 'msg command' $msg_cmds
+            return
+        fi
+        case "${pos[1]}" in
+            new-window|new-tab) _values 'option' '--profile=' '--cwd=' ;;
+            split) (( ${#pos[@]} == 1 )) && _values 'direction' horizontal vertical '--cwd=' ;;
+            resize-pane) (( ${#pos[@]} == 1 )) && _values 'direction' left right up down ;;
+            move-tab) (( ${#pos[@]} == 1 )) && _values 'direction' left right ;;
+            pin-tab|broadcast) (( ${#pos[@]} == 1 )) && _values 'state' on off toggle ;;
+            set-theme) (( ${#pos[@]} == 1 )) && _values 'theme' $themes ;;
+            config-editor) (( ${#pos[@]} == 1 )) && _values 'action' open close cancel revert validate save status set ;;
+            install-theme) (( ${#pos[@]} == 1 )) && _files ;;
+            module)
+                if (( ${#pos[@]} == 1 )); then
+                    _values 'module' $modules
+                elif (( ${#pos[@]} == 2 )); then
+                    _values 'state' on off toggle
+                fi
+                ;;
+        esac
+        return
+    fi
+
+    _arguments -C \
+        '(-h --help)'{-h,--help}'[Show help message and exit]' \
+        '(-v --version)'{-v,--version}'[Print version and exit]' \
+        '(-s --socket --server-socket)'{-s,--socket=,--server-socket=}'[Server Unix socket path]:socket:_files' \
+        '--profile=[Launch using named profile]:profile name:' \
+        '--attach=[Attach to or create named persistent session]:session name:' \
+        '--session-name=[Alias for --attach]:session name:' \
+        '(-d --working-directory)'{-d,--working-directory=}'[Initial working directory]:directory:_files -/' \
+        '-e[Execute command]:command:_command_names -e' \
+        '1:subcommand:(msg)'
+}
+
+_zterm_client "$@"
