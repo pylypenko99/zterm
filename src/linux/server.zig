@@ -148,13 +148,85 @@ pub fn accept(listen_fd: linux.fd_t) ?linux.fd_t {
     return @intCast(rc);
 }
 
+fn appendU32(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u32) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    try out.appendSlice(gpa, &b);
+}
+
+fn appendStr(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try appendU32(out, gpa, @intCast(s.len));
+    try out.appendSlice(gpa, s);
+}
+
+fn appendKvStr(out: *std.ArrayList(u8), gpa: std.mem.Allocator, k: []const u8, v: []const u8) !void {
+    try appendU32(out, gpa, @intCast(k.len + 1 + v.len));
+    try out.appendSlice(gpa, k);
+    try out.append(gpa, '=');
+    try out.appendSlice(gpa, v);
+}
+
+const BufReader = struct {
+    fd: linux.fd_t,
+    buf: [4096]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    fn readExact(r: *BufReader, dst: []u8) !void {
+        var got: usize = 0;
+        while (got < dst.len) {
+            if (r.start < r.end) {
+                const avail = @min(dst.len - got, r.end - r.start);
+                @memcpy(dst[got..][0..avail], r.buf[r.start..][0..avail]);
+                r.start += avail;
+                got += avail;
+                continue;
+            }
+            if (dst.len - got >= r.buf.len) {
+                const rc = linux.read(r.fd, dst.ptr + got, dst.len - got);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return error.EndOfStream;
+                        got += rc;
+                    },
+                    .INTR => continue,
+                    else => return error.ReadFailed,
+                }
+            } else {
+                const rc = linux.read(r.fd, &r.buf, r.buf.len);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return error.EndOfStream;
+                        r.start = 0;
+                        r.end = rc;
+                    },
+                    .INTR => continue,
+                    else => return error.ReadFailed,
+                }
+            }
+        }
+    }
+
+    fn readStr(r: *BufReader, gpa: std.mem.Allocator) ![]u8 {
+        var len_buf: [4]u8 = undefined;
+        try r.readExact(&len_buf);
+        const n = std.mem.readInt(u32, &len_buf, .little);
+        if (n > 1 << 20) return error.TooLarge;
+        const out = try gpa.alloc(u8, n);
+        errdefer gpa.free(out);
+        if (n > 0) try r.readExact(out);
+        return out;
+    }
+};
+
 pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
+    var br: BufReader = .{ .fd = fd };
     var first: [4]u8 = undefined;
-    try readExact(fd, &first);
+    try br.readExact(&first);
     const word0 = std.mem.readInt(u32, &first, .little);
     if (word0 == msg_magic) {
         var argc_buf: [4]u8 = undefined;
-        try readExact(fd, &argc_buf);
+        try br.readExact(&argc_buf);
         const argc = std.mem.readInt(u32, &argc_buf, .little);
         if (argc > 1024) return error.TooLarge;
         var req: ClientRequest = .{ .msg = .{} };
@@ -162,16 +234,16 @@ pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
         if (argc > 0) {
             req.msg.argv = try gpa.alloc([]u8, argc);
             @memset(req.msg.argv, &.{});
-            for (req.msg.argv) |*a| a.* = try readStr(gpa, fd);
+            for (req.msg.argv) |*a| a.* = try br.readStr(gpa);
         }
         return req;
     }
 
     if (word0 == attach_magic) {
-        const name = try readStr(gpa, fd);
+        const name = try br.readStr(gpa);
         errdefer gpa.free(name);
         var hdr: [12]u8 = undefined;
-        try readExact(fd, &hdr);
+        try br.readExact(&hdr);
         const has_cwd = std.mem.readInt(u32, hdr[0..4], .little);
         const argc = std.mem.readInt(u32, hdr[4..8], .little);
         const envc = std.mem.readInt(u32, hdr[8..12], .little);
@@ -183,25 +255,25 @@ pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
             req.attach.name = &.{};
             req.deinit(gpa);
         }
-        if (has_cwd != 0) req.attach.cwd = try readStr(gpa, fd);
+        if (has_cwd != 0) req.attach.cwd = try br.readStr(gpa);
         if (argc > 0) {
             req.attach.argv = try gpa.alloc([]u8, argc);
             @memset(req.attach.argv, &.{});
-            for (req.attach.argv) |*a| a.* = try readStr(gpa, fd);
+            for (req.attach.argv) |*a| a.* = try br.readStr(gpa);
         }
         if (envc > 0) {
             req.attach.env = try gpa.alloc([]u8, envc);
             @memset(req.attach.env, &.{});
-            for (req.attach.env) |*e| e.* = try readStr(gpa, fd);
+            for (req.attach.env) |*e| e.* = try br.readStr(gpa);
         }
         return req;
     }
 
     if (word0 == spawn_profile_magic) {
-        const profile = try readStr(gpa, fd);
+        const profile = try br.readStr(gpa);
         errdefer gpa.free(profile);
         var hdr: [12]u8 = undefined;
-        try readExact(fd, &hdr);
+        try br.readExact(&hdr);
         const has_cwd = std.mem.readInt(u32, hdr[0..4], .little);
         const argc = std.mem.readInt(u32, hdr[4..8], .little);
         const envc = std.mem.readInt(u32, hdr[8..12], .little);
@@ -212,22 +284,22 @@ pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
             req.spawn.profile = null;
             req.deinit(gpa);
         }
-        if (has_cwd != 0) req.spawn.cwd = try readStr(gpa, fd);
+        if (has_cwd != 0) req.spawn.cwd = try br.readStr(gpa);
         if (argc > 0) {
             req.spawn.argv = try gpa.alloc([]u8, argc);
             @memset(req.spawn.argv, &.{});
-            for (req.spawn.argv) |*a| a.* = try readStr(gpa, fd);
+            for (req.spawn.argv) |*a| a.* = try br.readStr(gpa);
         }
         if (envc > 0) {
             req.spawn.env = try gpa.alloc([]u8, envc);
             @memset(req.spawn.env, &.{});
-            for (req.spawn.env) |*e| e.* = try readStr(gpa, fd);
+            for (req.spawn.env) |*e| e.* = try br.readStr(gpa);
         }
         return req;
     }
 
     var rest: [8]u8 = undefined;
-    try readExact(fd, &rest);
+    try br.readExact(&rest);
     const has_cwd = word0;
     const argc = std.mem.readInt(u32, rest[0..4], .little);
     const envc = std.mem.readInt(u32, rest[4..8], .little);
@@ -235,16 +307,16 @@ pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
 
     var req: ClientRequest = .{ .spawn = .{} };
     errdefer req.deinit(gpa);
-    if (has_cwd != 0) req.spawn.cwd = try readStr(gpa, fd);
+    if (has_cwd != 0) req.spawn.cwd = try br.readStr(gpa);
     if (argc > 0) {
         req.spawn.argv = try gpa.alloc([]u8, argc);
         @memset(req.spawn.argv, &.{});
-        for (req.spawn.argv) |*a| a.* = try readStr(gpa, fd);
+        for (req.spawn.argv) |*a| a.* = try br.readStr(gpa);
     }
     if (envc > 0) {
         req.spawn.env = try gpa.alloc([]u8, envc);
         @memset(req.spawn.env, &.{});
-        for (req.spawn.env) |*e| e.* = try readStr(gpa, fd);
+        for (req.spawn.env) |*e| e.* = try br.readStr(gpa);
     }
     return req;
 }
@@ -278,29 +350,26 @@ pub fn runClientWithProfile(gpa: std.mem.Allocator, path: []const u8, profile: ?
     const addr = try makeAddr(path);
     if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Connect;
 
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, 4096);
+
     if (profile) |pname| {
-        var magic_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &magic_buf, spawn_profile_magic, .little);
-        try writeAll(fd, &magic_buf);
-        try writeStr(fd, pname);
+        try appendU32(&out, gpa, spawn_profile_magic);
+        try appendStr(&out, gpa, pname);
     }
 
     var cwd_buf: [4096]u8 = undefined;
     const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
     const cwd: ?[]const u8 = if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
 
-    var hdr: [12]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], if (cwd != null) 1 else 0, .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(argv.len), .little);
-    std.mem.writeInt(u32, hdr[8..12], @intCast(env.count()), .little);
-    try writeAll(fd, &hdr);
-    if (cwd) |d| try writeStr(fd, d);
-    for (argv) |a| try writeStr(fd, a);
-    for (env.keys(), env.values()) |k, v| {
-        const kv = try std.fmt.allocPrint(gpa, "{s}={s}", .{ k, v });
-        defer gpa.free(kv);
-        try writeStr(fd, kv);
-    }
+    try appendU32(&out, gpa, if (cwd != null) 1 else 0);
+    try appendU32(&out, gpa, @intCast(argv.len));
+    try appendU32(&out, gpa, @intCast(env.count()));
+    if (cwd) |d| try appendStr(&out, gpa, d);
+    for (argv) |a| try appendStr(&out, gpa, a);
+    for (env.keys(), env.values()) |k, v| try appendKvStr(&out, gpa, k, v);
+    try writeAll(fd, out.items);
 
     var reply: [4]u8 = undefined;
     try readExact(fd, &reply);
@@ -318,27 +387,24 @@ pub fn runAttachClient(gpa: std.mem.Allocator, path: []const u8, name: []const u
     const addr = try makeAddr(path);
     if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Connect;
 
-    var magic_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &magic_buf, attach_magic, .little);
-    try writeAll(fd, &magic_buf);
-    try writeStr(fd, name);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, 4096);
+
+    try appendU32(&out, gpa, attach_magic);
+    try appendStr(&out, gpa, name);
 
     var cwd_buf: [4096]u8 = undefined;
     const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
     const cwd: ?[]const u8 = if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
 
-    var hdr: [12]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], if (cwd != null) 1 else 0, .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(argv.len), .little);
-    std.mem.writeInt(u32, hdr[8..12], @intCast(env.count()), .little);
-    try writeAll(fd, &hdr);
-    if (cwd) |d| try writeStr(fd, d);
-    for (argv) |a| try writeStr(fd, a);
-    for (env.keys(), env.values()) |k, v| {
-        const kv = try std.fmt.allocPrint(gpa, "{s}={s}", .{ k, v });
-        defer gpa.free(kv);
-        try writeStr(fd, kv);
-    }
+    try appendU32(&out, gpa, if (cwd != null) 1 else 0);
+    try appendU32(&out, gpa, @intCast(argv.len));
+    try appendU32(&out, gpa, @intCast(env.count()));
+    if (cwd) |d| try appendStr(&out, gpa, d);
+    for (argv) |a| try appendStr(&out, gpa, a);
+    for (env.keys(), env.values()) |k, v| try appendKvStr(&out, gpa, k, v);
+    try writeAll(fd, out.items);
 
     var reply: [4]u8 = undefined;
     try readExact(fd, &reply);
@@ -357,11 +423,13 @@ pub fn runMsg(gpa: std.mem.Allocator, path: []const u8, argv: []const []const u8
     const addr = try makeAddr(path);
     if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Connect;
 
-    var hdr: [8]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], msg_magic, .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(argv.len), .little);
-    try writeAll(fd, &hdr);
-    for (argv) |a| try writeStr(fd, a);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, 256);
+    try appendU32(&out, gpa, msg_magic);
+    try appendU32(&out, gpa, @intCast(argv.len));
+    for (argv) |a| try appendStr(&out, gpa, a);
+    try writeAll(fd, out.items);
 
     var rhdr: [5]u8 = undefined;
     try readExact(fd, &rhdr);
@@ -475,5 +543,37 @@ test "isValidSessionName and socketpair round-trips for spawn, attach, and msg" 
         defer req.deinit(gpa);
         try std.testing.expectEqualStrings("detach", req.msg.argv[0]);
         try std.testing.expectEqualStrings("work", req.msg.argv[1]);
+    }
+
+    // Large spawn request (>4096 bytes) spanning multiple BufReader refills
+    {
+        var fds: [2]linux.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try appendU32(&out, gpa, 0); // has_cwd
+        try appendU32(&out, gpa, 1); // argc
+        try appendU32(&out, gpa, 40); // envc
+        try appendStr(&out, gpa, "/bin/sh");
+        var val: [160]u8 = @splat('v');
+        for (0..40) |idx| {
+            var key_buf: [16]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "K{d:0>3}", .{idx});
+            try appendKvStr(&out, gpa, key, &val);
+        }
+        try std.testing.expect(out.items.len > 4096);
+        try writeAll(fds[0], out.items);
+
+        var req = try recvRequest(gpa, fds[1]);
+        defer req.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), req.spawn.argv.len);
+        try std.testing.expectEqualStrings("/bin/sh", req.spawn.argv[0]);
+        try std.testing.expectEqual(@as(usize, 40), req.spawn.env.len);
+        try std.testing.expect(std.mem.startsWith(u8, req.spawn.env[0], "K000=vvv"));
+        try std.testing.expect(std.mem.startsWith(u8, req.spawn.env[39], "K039=vvv"));
+        try std.testing.expectEqual(@as(usize, 5 + val.len), req.spawn.env[39].len);
     }
 }

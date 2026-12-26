@@ -4,6 +4,9 @@ const appmod = @import("app");
 const config = @import("config");
 const core = @import("core");
 const server = @import("server.zig");
+const Pty = @import("pty.zig").Pty;
+const wl_util = @import("wl_util.zig");
+const wl_window = @import("wl_window.zig");
 const WaylandApp = @import("wayland.zig").WaylandApp;
 const Options = @import("wayland.zig").Options;
 
@@ -417,6 +420,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     opts.log_render_timer = if (init.environ_map.get("ZTERM_RENDER_TIMER")) |v| std.mem.eql(u8, v, "1") else false;
+    opts.startup_log = init.environ_map.get("ZTERM_STARTUP_LOG");
     if (!opts.log_latency) {
         opts.log_latency = if (init.environ_map.get("ZTERM_LATENCY_LOG")) |v| std.mem.eql(u8, v, "1") else false;
     }
@@ -456,24 +460,86 @@ pub fn main(init: std.process.Init) !void {
         cfg.modules.theme.mode = t;
     }
 
-    const app = try WaylandApp.init(gpa, cfg, cfg_path, loaded.imports, init.io, init.environ_map, opts);
-    defer app.deinit();
-
-    if (!opts.server_mode) {
-        const has_command = cmd.items.len > 0;
-        const win = if (profile_name) |pn| blk: {
-            const pr = cfg.findProfile(pn) orelse {
+    const has_command = cmd.items.len > 0;
+    const selected_prof: ?*const config.Profile = if (!opts.server_mode) blk: {
+        if (profile_name) |pn| {
+            break :blk cfg.findProfile(pn) orelse {
                 const msg = std.fmt.allocPrint(gpa, "zterm: unknown profile: {s}\n", .{pn}) catch "zterm: unknown profile\n";
                 server.writeAll(2, msg) catch {};
                 std.process.exit(1);
             };
-            break :blk try app.createWindowWithProfile(pr, if (has_command) cmd.items else null, null, null, -1, null);
-        } else try app.createWindow(if (has_command) cmd.items else cfg.shell, cfg.cwd, null, -1, null);
+        }
+        break :blk null;
+    } else null;
+
+    var pre_server_fd: std.os.linux.fd_t = -1;
+    var pre_socket_path: ?[]u8 = null;
+    var pre_pty: ?Pty = null;
+    var early_spawn_ns: u64 = 0;
+    const should_restore = appmod.session.shouldRestore(opts.restore_session, cfg.save_session, has_command);
+    if (!opts.server_mode) {
+        if (cfg.modules.ipc.enabled and cfg.modules.ipc.standalone_socket) {
+            const sp = if (opts.socket_path) |s|
+                try gpa.dupe(u8, s)
+            else
+                try server.defaultPidSocketPath(gpa, init.environ_map);
+            if (server.listen(sp)) |sfd| {
+                pre_server_fd = sfd;
+                pre_socket_path = sp;
+                opts.pre_server_fd = sfd;
+                opts.pre_socket_path = sp;
+            } else |_| {
+                gpa.free(sp);
+            }
+        }
+        const has_wl = init.environ_map.get("WAYLAND_DISPLAY") != null or init.environ_map.get("WAYLAND_SOCKET") != null;
+        if (has_wl and !should_restore) {
+            const argv = if (has_command) cmd.items else if (selected_prof) |pr| (pr.shell orelse cfg.shell) else cfg.shell;
+            const cwd = if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
+            const prof_env: []const [2][]const u8 = if (selected_prof) |pr| pr.env else &.{};
+            early_spawn_ns = wl_util.nowNs();
+            pre_pty = wl_window.Window.spawnStandalonePty(
+                gpa,
+                init.environ_map,
+                pre_socket_path,
+                cfg.env,
+                prof_env,
+                argv,
+                cwd,
+                opts.cols orelse cfg.cols,
+                opts.lines orelse cfg.lines,
+            ) catch null;
+        }
+    }
+    errdefer {
+        if (pre_pty) |*p| _ = p.close();
+        if (pre_server_fd >= 0) _ = std.os.linux.close(pre_server_fd);
+        if (pre_socket_path) |sp| {
+            if (gpa.dupeSentinel(u8, sp, 0) catch null) |spz| {
+                defer gpa.free(spz);
+                _ = std.os.linux.unlink(spz.ptr);
+            }
+            gpa.free(sp);
+        }
+    }
+
+    const app = try WaylandApp.init(gpa, cfg, cfg_path, loaded.imports, init.io, init.environ_map, opts);
+    pre_server_fd = -1;
+    pre_socket_path = null;
+    defer app.deinit();
+
+    if (!opts.server_mode) {
+        const pty_to_take = pre_pty;
+        pre_pty = null;
+        const win = if (selected_prof) |pr|
+            try app.createWindowWithProfileAndPrePty(pr, if (has_command) cmd.items else null, null, pty_to_take, early_spawn_ns)
+        else
+            try app.createWindowWithPrePty(if (has_command) cmd.items else cfg.shell, cfg.cwd, pty_to_take, early_spawn_ns);
         win.runs_command = has_command;
         if (opts.restore_session and has_command) {
             std.debug.print("zterm: --restore-session is ignored when a command is given\n", .{});
         }
-        if (appmod.session.shouldRestore(opts.restore_session, cfg.save_session, has_command)) {
+        if (should_restore) {
             win.restoreSession(opts.session_path) catch {};
         }
         if (opts.open_config_editor) win.openConfigEditor();

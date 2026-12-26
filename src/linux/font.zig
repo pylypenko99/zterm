@@ -1,6 +1,8 @@
 //! Shared FreeType + fontconfig + HarfBuzz font cache with LCD, grayscale or monochrome glyphs,
 //! BGRA color emoji (`FT_LOAD_COLOR`), and fast ligature shaping.
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const c = @import("c");
 const render = @import("render");
 
@@ -257,6 +259,7 @@ pub const SharedFont = struct {
     }
 
     fn fallbackFace(sf: *SharedFont, cp: u21, style: Style) ?c.FT_Face {
+        sf.cache.ensureFontconfig();
         const gpa = sf.cache.gpa;
         const path = matchFont(gpa, sf.family, style, cp, false) catch return null;
         return sf.openFallbackPath(path);
@@ -266,6 +269,7 @@ pub const SharedFont = struct {
         if (sf.emoji_face) |ef| {
             if (c.FT_Get_Char_Index(ef, cp) != 0) return ef;
         }
+        sf.cache.ensureFontconfig();
         const path = matchFont(sf.cache.gpa, "emoji", .regular, cp, true) catch return null;
         const face = sf.openFallbackPath(path) orelse return null;
         if ((face.*.face_flags & c.FT_FACE_FLAG_COLOR) == 0 or c.FT_Get_Char_Index(face, cp) == 0) return null;
@@ -397,16 +401,11 @@ pub const SharedFont = struct {
         const i = @backingInt(style);
         if (sf.faces[i] != null) return sf.faces[i];
         const fam: [:0]const u8 = sf.style_families[i] orelse sf.family;
-        const path = SharedFont.matchFont(sf.cache.gpa, fam, style, null, false) catch null;
-        if (path) |p| {
-            defer sf.cache.gpa.free(p);
-            var face: c.FT_Face = null;
-            if (c.FT_New_Face(sf.cache.ft, p.ptr, 0, &face) == 0) {
-                SharedFont.loadFaceSize(face, sf.pixel_size);
-                sf.faces[i] = face;
-                sf.hb_fonts[i] = c.hb_ft_font_create_referenced(face);
-                return face;
-            }
+        if (sf.cache.openFaceByStyle(fam, style)) |face| {
+            SharedFont.loadFaceSize(face, sf.pixel_size);
+            sf.faces[i] = face;
+            sf.hb_fonts[i] = c.hb_ft_font_create_referenced(face);
+            return face;
         }
         sf.faces[i] = sf.faces[0];
         sf.hb_fonts[i] = sf.hb_fonts[0];
@@ -564,6 +563,61 @@ fn expandMaskRow(dst: []u8, src: []const u8, pixel_mode: anytype, antialias: Ant
     }
 }
 
+fn envSlice(name: [*:0]const u8) ?[]const u8 {
+    const ptr = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(ptr);
+    return if (s.len > 0) s else null;
+}
+
+fn mixStatMtime(h: *std.hash.Wyhash, path_z: [*:0]const u8) void {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path_z, 0, .{ .MTIME = true }, &st)) == .SUCCESS) {
+        h.update(std.mem.asBytes(&st.mtime.sec));
+        h.update(std.mem.asBytes(&st.mtime.nsec));
+    } else {
+        h.update(&.{0});
+    }
+}
+
+fn computeFontConfigFingerprint(out: *[24]u8) []const u8 {
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    mixStatMtime(&h, "/etc/fonts/conf.d");
+    mixStatMtime(&h, "/etc/fonts/fonts.conf");
+    mixStatMtime(&h, "/var/cache/fontconfig");
+    var buf: [4096]u8 = undefined;
+    if (envSlice("XDG_CONFIG_HOME")) |xc| {
+        if (std.fmt.bufPrintSentinel(&buf, "{s}/fontconfig", .{xc}, 0)) |pz| mixStatMtime(&h, pz.ptr) else |_| h.update(&.{0});
+    } else if (envSlice("HOME")) |home| {
+        if (std.fmt.bufPrintSentinel(&buf, "{s}/.config/fontconfig", .{home}, 0)) |pz| mixStatMtime(&h, pz.ptr) else |_| h.update(&.{0});
+    } else {
+        h.update(&.{0});
+    }
+    if (envSlice("XDG_CACHE_HOME")) |xc| {
+        if (std.fmt.bufPrintSentinel(&buf, "{s}/fontconfig", .{xc}, 0)) |pz| mixStatMtime(&h, pz.ptr) else |_| h.update(&.{0});
+    } else if (envSlice("HOME")) |home| {
+        if (std.fmt.bufPrintSentinel(&buf, "{s}/.cache/fontconfig", .{home}, 0)) |pz| mixStatMtime(&h, pz.ptr) else |_| h.update(&.{0});
+    } else {
+        h.update(&.{0});
+    }
+    return std.fmt.bufPrint(out, "v1:{x:0>16}", .{h.final()}) catch "v1:0";
+}
+
+fn writeAllFd(fd: linux.fd_t, bytes: []const u8) bool {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const rc = linux.write(fd, rest.ptr, rest.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return false;
+                rest = rest[rc..];
+            },
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub const FontCache = struct {
     gpa: std.mem.Allocator,
     ft: c.FT_Library,
@@ -571,19 +625,202 @@ pub const FontCache = struct {
     enabled: bool = true,
     max_idle_fonts: usize = 4,
     max_cached_glyphs: usize = 8192,
+    fc_inited: bool = false,
+    path_cache_path: ?[:0]u8 = null,
+    path_cache_fp: [24]u8 = @splat(0),
+    path_cache_fp_len: usize = 0,
+    path_cache: std.StringHashMapUnmanaged([:0]u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) !FontCache {
+        var cache_path: ?[:0]u8 = null;
+        if (!builtin.is_test and
+            std.c.getenv("FONTCONFIG_FILE") == null and
+            std.c.getenv("FONTCONFIG_PATH") == null and
+            std.c.getenv("ZTERM_NO_FONT_CACHE") == null)
+        {
+            if (envSlice("XDG_CACHE_HOME")) |xc| {
+                cache_path = std.fmt.allocPrintSentinel(gpa, "{s}/zterm/font-paths-v1.txt", .{xc}, 0) catch null;
+            } else if (envSlice("HOME")) |home| {
+                cache_path = std.fmt.allocPrintSentinel(gpa, "{s}/.cache/zterm/font-paths-v1.txt", .{home}, 0) catch null;
+            }
+        }
+        return initWithOwnedCachePath(gpa, cache_path);
+    }
+
+    fn initWithOwnedCachePath(gpa: std.mem.Allocator, owned_path: ?[:0]u8) !FontCache {
+        errdefer if (owned_path) |p| gpa.free(p);
         var ft: c.FT_Library = null;
         if (c.FT_Init_FreeType(&ft) != 0) return error.FreeTypeInit;
         _ = c.FT_Library_SetLcdFilter(ft, c.FT_LCD_FILTER_DEFAULT);
-        _ = c.FcInit();
-        return .{ .gpa = gpa, .ft = ft };
+        var fc: FontCache = .{
+            .gpa = gpa,
+            .ft = ft,
+            .path_cache_path = owned_path,
+        };
+        const fp = computeFontConfigFingerprint(&fc.path_cache_fp);
+        fc.path_cache_fp_len = fp.len;
+        fc.loadPathCache();
+        return fc;
+    }
+
+    fn ensureFontconfig(fc: *FontCache) void {
+        if (!fc.fc_inited) {
+            _ = c.FcInit();
+            fc.fc_inited = true;
+        }
+    }
+
+    fn pathCacheFp(fc: *const FontCache) []const u8 {
+        return fc.path_cache_fp[0..fc.path_cache_fp_len];
+    }
+
+    fn loadPathCache(fc: *FontCache) void {
+        const path_z = fc.path_cache_path orelse return;
+        const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        var buf: [16384]u8 = undefined;
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = linux.read(fd, buf[len..].ptr, buf.len - len);
+            switch (linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) break;
+                    len += n;
+                },
+                .INTR => continue,
+                else => return,
+            }
+        }
+        var lines = std.mem.splitScalar(u8, buf[0..len], '\n');
+        const first = lines.next() orelse return;
+        var expected_buf: [32]u8 = undefined;
+        const expected = std.fmt.bufPrint(&expected_buf, "fp={s}", .{fc.pathCacheFp()}) catch return;
+        if (!std.mem.eql(u8, first, expected)) return;
+        var count: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0 or count >= 64) continue;
+            const sep = std.mem.findScalar(u8, line, '\t') orelse continue;
+            const key = line[0..sep];
+            const val = line[sep + 1 ..];
+            if (key.len == 0 or val.len == 0) continue;
+            if (fc.path_cache.getPtr(key)) |existing| {
+                const val_z = fc.gpa.dupeSentinel(u8, val, 0) catch continue;
+                fc.gpa.free(existing.*);
+                existing.* = val_z;
+            } else {
+                const key_dup = fc.gpa.dupe(u8, key) catch continue;
+                const val_z = fc.gpa.dupeSentinel(u8, val, 0) catch {
+                    fc.gpa.free(key_dup);
+                    continue;
+                };
+                fc.path_cache.put(fc.gpa, key_dup, val_z) catch {
+                    fc.gpa.free(key_dup);
+                    fc.gpa.free(val_z);
+                    continue;
+                };
+                count += 1;
+            }
+        }
+    }
+
+    fn savePathCache(fc: *FontCache) void {
+        const path_z = fc.path_cache_path orelse return;
+        if (std.fs.path.dirname(path_z)) |dir| {
+            var dir_buf: [4096]u8 = undefined;
+            if (std.fs.path.dirname(dir)) |parent| {
+                if (parent.len > 0) {
+                    if (std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{parent}, 0)) |pz| {
+                        _ = linux.mkdir(pz.ptr, 0o755);
+                    } else |_| {}
+                }
+            }
+            if (dir.len > 0) {
+                if (std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{dir}, 0)) |dz| {
+                    _ = linux.mkdir(dz.ptr, 0o755);
+                } else |_| {}
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(fc.gpa);
+        out.appendSlice(fc.gpa, "fp=") catch return;
+        out.appendSlice(fc.gpa, fc.pathCacheFp()) catch return;
+        out.append(fc.gpa, '\n') catch return;
+        var it = fc.path_cache.iterator();
+        while (it.next()) |e| {
+            out.appendSlice(fc.gpa, e.key_ptr.*) catch return;
+            out.append(fc.gpa, '\t') catch return;
+            out.appendSlice(fc.gpa, e.value_ptr.*) catch return;
+            out.append(fc.gpa, '\n') catch return;
+        }
+        var tmp_buf: [4096]u8 = undefined;
+        const tmp_z = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.tmp.{d}", .{ path_z, linux.getpid() }, 0) catch return;
+        const rc = linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        if (linux.errno(rc) != .SUCCESS) return;
+        const fd: linux.fd_t = @intCast(rc);
+        const wrote = writeAllFd(fd, out.items);
+        _ = linux.close(fd);
+        if (!wrote) {
+            _ = linux.unlink(tmp_z.ptr);
+            return;
+        }
+        if (linux.errno(linux.rename(tmp_z.ptr, path_z.ptr)) != .SUCCESS) {
+            _ = linux.unlink(tmp_z.ptr);
+        }
+    }
+
+    fn putPathCache(fc: *FontCache, key: []const u8, path: []const u8) void {
+        if (fc.path_cache.getPtr(key)) |existing| {
+            if (std.mem.eql(u8, existing.*, path)) return;
+            const val_z = fc.gpa.dupeSentinel(u8, path, 0) catch return;
+            fc.gpa.free(existing.*);
+            existing.* = val_z;
+        } else {
+            if (fc.path_cache.count() >= 64) return;
+            const key_dup = fc.gpa.dupe(u8, key) catch return;
+            const val_z = fc.gpa.dupeSentinel(u8, path, 0) catch {
+                fc.gpa.free(key_dup);
+                return;
+            };
+            fc.path_cache.put(fc.gpa, key_dup, val_z) catch {
+                fc.gpa.free(key_dup);
+                fc.gpa.free(val_z);
+                return;
+            };
+        }
+        fc.savePathCache();
+    }
+
+    fn openFaceByStyle(fc: *FontCache, family: [:0]const u8, style: Style) ?c.FT_Face {
+        var key_buf: [512]u8 = undefined;
+        const key_opt: ?[]const u8 = std.fmt.bufPrint(&key_buf, "{d}:{s}", .{ @backingInt(style), family }) catch null;
+        if (key_opt) |key| {
+            if (fc.path_cache.get(key)) |cached_path| {
+                var face: c.FT_Face = null;
+                if (c.FT_New_Face(fc.ft, cached_path.ptr, 0, &face) == 0) return face;
+            }
+        }
+        fc.ensureFontconfig();
+        const path = SharedFont.matchFont(fc.gpa, family, style, null, false) catch return null;
+        defer fc.gpa.free(path);
+        var face: c.FT_Face = null;
+        if (c.FT_New_Face(fc.ft, path.ptr, 0, &face) != 0) return null;
+        if (key_opt) |key| fc.putPathCache(key, path);
+        return face;
     }
 
     pub fn deinit(fc: *FontCache) void {
         var it = fc.map.valueIterator();
         while (it.next()) |sf| sf.*.deinit();
         fc.map.deinit(fc.gpa);
+        var pit = fc.path_cache.iterator();
+        while (pit.next()) |e| {
+            fc.gpa.free(e.key_ptr.*);
+            fc.gpa.free(e.value_ptr.*);
+        }
+        fc.path_cache.deinit(fc.gpa);
+        if (fc.path_cache_path) |p| fc.gpa.free(p);
         _ = c.FT_Done_FreeType(fc.ft);
     }
 
@@ -630,15 +867,10 @@ pub const FontCache = struct {
         var faces: [4]c.FT_Face = @splat(null);
         var hb_fonts: [4]?*c.hb_font_t = @splat(null);
         // Load only Regular face eagerly; Bold/Italic/BoldItalic load lazily on first use (cuts startup FcFontMatch by 75%).
-        const path0 = SharedFont.matchFont(fc.gpa, fam_z, .regular, null, false) catch null;
-        if (path0) |p| {
-            defer fc.gpa.free(p);
-            var face: c.FT_Face = null;
-            if (c.FT_New_Face(fc.ft, p.ptr, 0, &face) == 0) {
-                SharedFont.loadFaceSize(face, px);
-                faces[0] = face;
-                hb_fonts[0] = c.hb_ft_font_create_referenced(face);
-            }
+        if (fc.openFaceByStyle(fam_z, .regular)) |face| {
+            SharedFont.loadFaceSize(face, px);
+            faces[0] = face;
+            hb_fonts[0] = c.hb_ft_font_create_referenced(face);
         }
         if (faces[0] == null) return error.NoFont;
 
@@ -1059,4 +1291,72 @@ test "font cache separates hinting and thickness keys and evicts cleanly" {
     fc.release(b);
     fc.release(a);
     try std.testing.expectEqual(@as(usize, 0), fc.map.count());
+}
+
+test "font path cache avoids FcInit on hit and falls back on mismatch or missing file" {
+    const gpa = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zterm-font-cache-test-{d}.txt", .{linux.getpid()}, 0);
+    defer _ = linux.unlink(tmp_path.ptr);
+
+    // 1. Cold cache initializes fontconfig and saves resolved path to disk.
+    {
+        const p1 = try gpa.dupeSentinel(u8, tmp_path, 0);
+        var fc = try FontCache.initWithOwnedCachePath(gpa, p1);
+        defer fc.deinit();
+        try std.testing.expect(!fc.fc_inited);
+        const sf = try fc.acquireSpec(.{ .normal = "monospace" }, 16.0);
+        defer fc.release(sf);
+        try std.testing.expect(fc.fc_inited);
+        try std.testing.expect(fc.path_cache.get("0:monospace") != null);
+    }
+
+    // 2. Warm cache hit loads FreeType face directly without calling FcInit.
+    {
+        const p2 = try gpa.dupeSentinel(u8, tmp_path, 0);
+        var fc = try FontCache.initWithOwnedCachePath(gpa, p2);
+        defer fc.deinit();
+        const sf = try fc.acquireSpec(.{ .normal = "monospace" }, 16.0);
+        defer fc.release(sf);
+        try std.testing.expect(!fc.fc_inited);
+    }
+
+    // 3. Mismatched fingerprint invalidates cache and falls back cleanly.
+    {
+        const rc = linux.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        _ = writeAllFd(fd, "fp=v0:deadbeefdeadbeef\n0:monospace\t/no/such/font.ttf\n");
+        _ = linux.close(fd);
+
+        const p3 = try gpa.dupeSentinel(u8, tmp_path, 0);
+        var fc = try FontCache.initWithOwnedCachePath(gpa, p3);
+        defer fc.deinit();
+        try std.testing.expect(fc.path_cache.get("0:monospace") == null);
+        const sf = try fc.acquireSpec(.{ .normal = "monospace" }, 16.0);
+        defer fc.release(sf);
+        try std.testing.expect(fc.fc_inited);
+    }
+
+    // 4. Valid fingerprint pointing to missing font file falls back cleanly and refreshes cache.
+    {
+        var fp_buf: [24]u8 = undefined;
+        const fp = computeFontConfigFingerprint(&fp_buf);
+        var body_buf: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "fp={s}\n0:monospace\t/tmp/definitely-missing-zterm-font.ttf\n", .{fp});
+        const rc = linux.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        _ = writeAllFd(fd, body);
+        _ = linux.close(fd);
+
+        const p4 = try gpa.dupeSentinel(u8, tmp_path, 0);
+        var fc = try FontCache.initWithOwnedCachePath(gpa, p4);
+        defer fc.deinit();
+        const sf = try fc.acquireSpec(.{ .normal = "monospace" }, 16.0);
+        defer fc.release(sf);
+        try std.testing.expect(fc.fc_inited);
+        const refreshed = fc.path_cache.get("0:monospace").?;
+        try std.testing.expect(!std.mem.eql(u8, refreshed, "/tmp/definitely-missing-zterm-font.ttf"));
+    }
 }

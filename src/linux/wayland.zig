@@ -18,6 +18,7 @@ const wl_util = @import("wl_util.zig");
 const wl_window = @import("wl_window.zig");
 const wl_input = @import("wl_input.zig");
 const wl_clipboard = @import("wl_clipboard.zig");
+const Pty = @import("pty.zig").Pty;
 
 const mux = appmod.mux;
 
@@ -34,9 +35,12 @@ pub const Options = struct {
     command: []const []const u8 = &.{},
     log_render_timer: bool = false,
     log_latency: bool = false,
+    startup_log: ?[]const u8 = null,
     restore_session: bool = false,
     session_path: ?[]const u8 = null,
     open_config_editor: bool = false,
+    pre_server_fd: linux.fd_t = -1,
+    pre_socket_path: ?[]u8 = null,
 };
 
 pub const PointerShape = enum { text, hand, resize_ew, resize_ns, grab };
@@ -93,6 +97,7 @@ pub const WaylandApp = struct {
     // Pointer / keyboard
     keyboard: ?*c.wl_keyboard = null,
     pointer: ?*c.wl_pointer = null,
+    cursor_theme_loaded: bool = false,
     cursor_theme: ?*c.wl_cursor_theme = null,
     cursor_surface: ?*c.wl_surface = null,
     cursor_text: ?*c.wl_cursor = null,
@@ -177,16 +182,6 @@ pub const WaylandApp = struct {
             app.text_input = c.zwp_text_input_manager_v3_get_text_input(tm, seat);
             if (app.text_input) |ti| _ = c.zwp_text_input_v3_add_listener(ti, &wl_input.text_input_listener, app);
         };
-        app.cursor_theme = c.wl_cursor_theme_load(null, 24, app.shm.?);
-        if (app.cursor_theme) |ct| {
-            app.cursor_text = c.wl_cursor_theme_get_cursor(ct, "xterm") orelse c.wl_cursor_theme_get_cursor(ct, "left_ptr");
-            app.cursor_hand = c.wl_cursor_theme_get_cursor(ct, "hand2") orelse c.wl_cursor_theme_get_cursor(ct, "pointer") orelse app.cursor_text;
-            app.cursor_ew = c.wl_cursor_theme_get_cursor(ct, "ew-resize") orelse c.wl_cursor_theme_get_cursor(ct, "col-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_h_double_arrow") orelse app.cursor_text;
-            app.cursor_ns = c.wl_cursor_theme_get_cursor(ct, "ns-resize") orelse c.wl_cursor_theme_get_cursor(ct, "row-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_v_double_arrow") orelse app.cursor_text;
-            app.cursor_grab = c.wl_cursor_theme_get_cursor(ct, "grabbing") orelse c.wl_cursor_theme_get_cursor(ct, "grab") orelse c.wl_cursor_theme_get_cursor(ct, "fleur") orelse app.cursor_hand;
-        }
-        app.cursor_surface = c.wl_compositor_create_surface(app.compositor.?);
-
         wl_util.epollAdd(epfd, c.wl_display_get_fd(display));
         wl_util.epollAdd(epfd, app.repeat_fd);
         wl_util.epollAdd(epfd, app.reload_timer_fd);
@@ -196,22 +191,35 @@ pub const WaylandApp = struct {
         }
 
         // Listen on an IPC socket when enabled (always in --server mode; standalone gated by standalone_socket).
-        const want_sock = opts.server_mode or (cfg.modules.ipc.enabled and cfg.modules.ipc.standalone_socket);
-        if (want_sock) {
-            const sp = if (opts.socket_path) |s|
-                try gpa.dupe(u8, s)
-            else if (opts.server_mode)
-                try server.defaultSocketPath(gpa, env)
-            else
-                try server.defaultPidSocketPath(gpa, env);
-            if (server.listen(sp)) |sfd| {
-                app.socket_path = sp;
-                app.server_fd = sfd;
-                wl_util.epollAdd(epfd, sfd);
-            } else |_| {
-                gpa.free(sp);
-                if (opts.server_mode) return error.Listen;
+        if (opts.pre_server_fd >= 0) {
+            app.server_fd = opts.pre_server_fd;
+            app.socket_path = opts.pre_socket_path;
+            wl_util.epollAdd(epfd, app.server_fd);
+        } else {
+            const want_sock = opts.server_mode or (cfg.modules.ipc.enabled and cfg.modules.ipc.standalone_socket);
+            if (want_sock) {
+                const sp = if (opts.socket_path) |s|
+                    try gpa.dupe(u8, s)
+                else if (opts.server_mode)
+                    try server.defaultSocketPath(gpa, env)
+                else
+                    try server.defaultPidSocketPath(gpa, env);
+                if (server.listen(sp)) |sfd| {
+                    app.socket_path = sp;
+                    app.server_fd = sfd;
+                    wl_util.epollAdd(epfd, sfd);
+                } else |_| {
+                    gpa.free(sp);
+                    if (opts.server_mode) return error.Listen;
+                }
             }
+        }
+        // Pre-warm default font in --server so the first client window renders immediately.
+        if (opts.server_mode) {
+            if (Font.acquireSpec(&app.font_cache, wl_window.fontSpec(&cfg), cfg.font_size * 96.0 / 72.0, cfg.modules.ligatures.enabled, cfg.modules.color_emoji.enabled)) |warm_font| {
+                var wf = warm_font;
+                wf.deinit();
+            } else |_| {}
         }
         return app;
     }
@@ -310,16 +318,31 @@ pub const WaylandApp = struct {
     }
 
     pub fn createWindow(app: *WaylandApp, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
-        return app.createWindowInternal(null, argv, cwd, raw_env, client_fd, session_name);
+        return app.createWindowInternal(null, argv, cwd, raw_env, client_fd, session_name, null, 0);
+    }
+
+    pub fn createWindowWithPrePty(app: *WaylandApp, argv: []const []const u8, cwd: ?[]const u8, pre_pty: ?Pty, pre_spawn_ns: u64) !*Window {
+        return app.createWindowInternal(null, argv, cwd, null, -1, null, pre_pty, pre_spawn_ns);
     }
 
     pub fn createWindowWithProfile(app: *WaylandApp, prof: *const config.Profile, argv_override: ?[]const []const u8, cwd_override: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
         const argv = argv_override orelse prof.shell orelse app.base_cfg.shell;
         const cwd = cwd_override orelse prof.cwd orelse app.base_cfg.cwd;
-        return app.createWindowInternal(prof, argv, cwd, raw_env, client_fd, session_name);
+        return app.createWindowInternal(prof, argv, cwd, raw_env, client_fd, session_name, null, 0);
     }
 
-    fn createWindowInternal(app: *WaylandApp, prof: ?*const config.Profile, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
+    pub fn createWindowWithProfileAndPrePty(app: *WaylandApp, prof: *const config.Profile, argv_override: ?[]const []const u8, cwd_override: ?[]const u8, pre_pty: ?Pty, pre_spawn_ns: u64) !*Window {
+        const argv = argv_override orelse prof.shell orelse app.base_cfg.shell;
+        const cwd = cwd_override orelse prof.cwd orelse app.base_cfg.cwd;
+        return app.createWindowInternal(prof, argv, cwd, null, -1, null, pre_pty, pre_spawn_ns);
+    }
+
+    fn createWindowInternal(app: *WaylandApp, prof: ?*const config.Profile, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8, pre_pty: ?Pty, pre_spawn_ns: u64) !*Window {
+        var pty_owned = pre_pty;
+        errdefer {
+            if (pty_owned) |*pp| _ = pp.close();
+        }
+
         var cfg = app.base_cfg;
         if (app.opts.cols) |v| cfg.cols = v;
         if (app.opts.lines) |v| cfg.lines = v;
@@ -373,20 +396,35 @@ pub const WaylandApp = struct {
             .blink_fd = try wl_util.createTimerFd(),
             .session_name = sname_dup,
             .client_fd = client_fd,
+            .child_spawn_ns = pre_spawn_ns,
         };
+        var surface_inited = false;
+        errdefer {
+            if (surface_inited) {
+                w.teardownDisplay();
+                w.workspace.deinit();
+                if (w.session_name) |sn| app.gpa.free(sn);
+                app.gpa.destroy(w);
+            }
+        }
 
-        const p = if (prof) |pr|
-            try w.spawnPaneWithProfileEnv(argv, cwd, raw_env, pr.env, cfg.cols, cfg.lines)
-        else
-            try w.spawnPane(argv, cwd, raw_env, cfg.cols, cfg.lines);
+        // Send initial Wayland surface commit before spawning/initializing the pane so the compositor
+        // prepares xdg_surface.configure in parallel with shell startup.
+        const win_title = if (prof) |pr| (pr.title orelse cfg.title) else cfg.title;
+        try app.initWindowSurface(w, win_title);
+        surface_inited = true;
+        _ = c.wl_display_flush(app.display);
+
+        const pty_to_use = pty_owned;
+        pty_owned = null;
+        const prof_env: []const [2][]const u8 = if (prof) |pr| pr.env else &.{};
+        const p = try w.spawnPaneInternal(argv, cwd, raw_env, prof_env, cfg.cols, cfg.lines, pty_to_use);
         w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
         w.workspace.tabs.items[0].root.leaf = p.id;
         w.workspace.tabs.items[0].active_pane = p.id;
         if (prof) |pr| w.applyProfileToPane(p, pr, 0);
         p.rect = .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
 
-        const win_title = if (prof) |pr| (pr.title orelse cfg.title) else cfg.title;
-        try app.initWindowSurface(w, win_title);
         try app.windows.append(app.gpa, w);
         if (app.focused_win == null) app.focused_win = w;
         return w;
@@ -638,9 +676,26 @@ pub const WaylandApp = struct {
         return true;
     }
 
+    fn ensureCursorTheme(app: *WaylandApp) void {
+        if (app.cursor_theme_loaded) return;
+        app.cursor_theme_loaded = true;
+        const shm = app.shm orelse return;
+        const comp = app.compositor orelse return;
+        app.cursor_theme = c.wl_cursor_theme_load(null, 24, shm);
+        if (app.cursor_theme) |ct| {
+            app.cursor_text = c.wl_cursor_theme_get_cursor(ct, "xterm") orelse c.wl_cursor_theme_get_cursor(ct, "left_ptr");
+            app.cursor_hand = c.wl_cursor_theme_get_cursor(ct, "hand2") orelse c.wl_cursor_theme_get_cursor(ct, "pointer") orelse app.cursor_text;
+            app.cursor_ew = c.wl_cursor_theme_get_cursor(ct, "ew-resize") orelse c.wl_cursor_theme_get_cursor(ct, "col-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_h_double_arrow") orelse app.cursor_text;
+            app.cursor_ns = c.wl_cursor_theme_get_cursor(ct, "ns-resize") orelse c.wl_cursor_theme_get_cursor(ct, "row-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_v_double_arrow") orelse app.cursor_text;
+            app.cursor_grab = c.wl_cursor_theme_get_cursor(ct, "grabbing") orelse c.wl_cursor_theme_get_cursor(ct, "grab") orelse c.wl_cursor_theme_get_cursor(ct, "fleur") orelse app.cursor_hand;
+        }
+        app.cursor_surface = c.wl_compositor_create_surface(comp);
+    }
+
     pub fn setPointerShape(app: *WaylandApp, shape: PointerShape, force: bool) void {
         if (!force and app.pointer_shape == shape) return;
         const ptr = app.pointer orelse return;
+        app.ensureCursorTheme();
         const cur = (switch (shape) {
             .text => app.cursor_text,
             .hand => app.cursor_hand,

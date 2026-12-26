@@ -273,6 +273,30 @@ pub const Window = struct {
     latency_count: usize = 0,
     latency_head: usize = 0,
 
+    // Startup timing instrumentation (`ZTERM_STARTUP_LOG`)
+    child_spawn_ns: u64 = 0,
+    first_frame_logged: bool = false,
+
+    fn logFirstFrame(w: *Window) void {
+        if (w.first_frame_logged) return;
+        w.first_frame_logged = true;
+        const target = w.app.opts.startup_log orelse return;
+        if (target.len == 0) return;
+        var buf: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "startup first_frame_ns={d} child_spawn_ns={d}\n", .{ wl_util.nowNs(), w.child_spawn_ns }) catch return;
+        if (std.mem.eql(u8, target, "1")) {
+            server.writeAll(2, line) catch {};
+        } else if (target[0] == '/') {
+            var path_buf: [4096]u8 = undefined;
+            const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{target}, 0) catch return;
+            const rc = linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
+            if (linux.errno(rc) != .SUCCESS) return;
+            const fd: linux.fd_t = @intCast(rc);
+            defer _ = linux.close(fd);
+            server.writeAll(fd, line) catch {};
+        }
+    }
+
     pub fn markKeySent(w: *Window) void {
         if (w.pending_key_ns == 0) w.pending_key_ns = wl_util.nowNs();
     }
@@ -356,16 +380,45 @@ pub const Window = struct {
         return .{ pw, ph };
     }
 
+    pub fn spawnStandalonePty(
+        gpa: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        socket_path: ?[]const u8,
+        cfg_env: []const [2][]const u8,
+        prof_env: []const [2][]const u8,
+        argv: []const []const u8,
+        cwd: ?[]const u8,
+        cols: usize,
+        lines: usize,
+    ) !Pty {
+        var extra: std.ArrayList([2][]const u8) = .empty;
+        defer extra.deinit(gpa);
+        try extra.append(gpa, .{ "TERM", "xterm-256color" });
+        try extra.append(gpa, .{ "COLORTERM", "truecolor" });
+        try extra.append(gpa, .{ "TERM_PROGRAM", "zterm" });
+        if (socket_path) |sp| try extra.append(gpa, .{ "ZTERM_LISTEN_SOCKET", sp });
+        for (cfg_env) |e| try extra.append(gpa, e);
+        for (prof_env) |e| try extra.append(gpa, e);
+        return Pty.spawnWithEnv(gpa, env, extra.items, argv, cwd, cols, lines);
+    }
+
     pub fn spawnPane(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, cols: usize, lines: usize) !*Pane {
-        return w.spawnPaneWithProfileEnv(argv, cwd, raw_env, &.{}, cols, lines);
+        return w.spawnPaneInternal(argv, cwd, raw_env, &.{}, cols, lines, null);
     }
 
     pub fn spawnPaneWithProfileEnv(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, prof_env: []const [2][]const u8, cols: usize, lines: usize) !*Pane {
+        return w.spawnPaneInternal(argv, cwd, raw_env, prof_env, cols, lines, null);
+    }
+
+    pub fn spawnPaneInternal(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, prof_env: []const [2][]const u8, cols: usize, lines: usize, pre_pty: ?Pty) !*Pane {
         var pcfg = w.cfg;
         pcfg.cols = cols;
         pcfg.lines = lines;
+        if (w.child_spawn_ns == 0) w.child_spawn_ns = wl_util.nowNs();
 
-        const pty = if (raw_env) |re| blk: {
+        var pty = if (pre_pty) |pp|
+            pp
+        else if (raw_env) |re| blk: {
             if (prof_env.len == 0) break :blk try Pty.spawnRawEnv(w.gpa, re, argv, cwd, cols, lines);
             var merged: std.ArrayList([]const u8) = .empty;
             defer merged.deinit(w.gpa);
@@ -392,17 +445,8 @@ pub const Window = struct {
                 try merged.append(w.gpa, kv);
             }
             break :blk try Pty.spawnRawEnv(w.gpa, merged.items, argv, cwd, cols, lines);
-        } else blk: {
-            var extra: std.ArrayList([2][]const u8) = .empty;
-            defer extra.deinit(w.gpa);
-            try extra.append(w.gpa, .{ "TERM", "xterm-256color" });
-            try extra.append(w.gpa, .{ "COLORTERM", "truecolor" });
-            try extra.append(w.gpa, .{ "TERM_PROGRAM", "zterm" });
-            if (w.app.socket_path) |sp| try extra.append(w.gpa, .{ "ZTERM_LISTEN_SOCKET", sp });
-            for (pcfg.env) |e| try extra.append(w.gpa, e);
-            for (prof_env) |e| try extra.append(w.gpa, e);
-            break :blk try Pty.spawnWithEnv(w.gpa, w.app.env, extra.items, argv, cwd, cols, lines);
-        };
+        } else try Window.spawnStandalonePty(w.gpa, w.app.env, w.app.socket_path, pcfg.env, prof_env, argv, cwd, cols, lines);
+        errdefer _ = pty.close();
 
         var state = try appmod.State.init(w.gpa, pcfg);
         state.term.cell_w = w.font.cell_w;
@@ -665,6 +709,7 @@ pub const Window = struct {
 
         if (w.renderer.gpu.isEgl()) {
             // EGL swaps & commits automatically.
+            if (!w.first_frame_logged) w.logFirstFrame();
             if (w.pty_dirty_seen) {
                 w.pty_dirty_seen = false;
                 w.recordLatency();
@@ -695,6 +740,10 @@ pub const Window = struct {
             w.frame_cb = cb;
         }
         c.wl_surface_commit(w.surface);
+        if (!w.first_frame_logged) {
+            _ = c.wl_display_flush(w.app.display);
+            w.logFirstFrame();
+        }
         if (w.pty_dirty_seen) {
             w.pty_dirty_seen = false;
             w.recordLatency();
@@ -1640,7 +1689,7 @@ pub const Window = struct {
         w.scheduleRender();
     }
 
-    fn teardownDisplay(w: *Window) void {
+    pub fn teardownDisplay(w: *Window) void {
         const epfd = w.app.epfd;
         wl_util.epollDel(epfd, w.timer_lower);
         wl_util.epollDel(epfd, w.timer_upper);

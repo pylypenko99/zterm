@@ -147,6 +147,17 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     b.installArtifact(exe);
     b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
 
+    const client_target = b.resolveTargetQuery(.{ .cpu_arch = target.result.cpu.arch, .os_tag = .linux, .abi = .musl });
+    const client_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/client_main.zig"),
+        .target = client_target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    client_mod.addImport("core", Shared.init(b, client_target, optimize).core);
+    const client_exe = b.addExecutable(.{ .name = "zterm-client", .root_module = client_mod });
+    b.installArtifact(client_exe);
+
     const font_test_mod = b.createModule(.{
         .root_source_file = b.path("src/linux/font.zig"),
         .target = target,
