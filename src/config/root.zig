@@ -453,7 +453,7 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
     if (v.boolAt("window.opacity_cells")) |b| cfg.opacity_cells = b;
     if (v.boolAt("window.blur")) |b| cfg.blur = b;
     if (v.str("window.renderer")) |s| {
-        if (std.mem.eql(u8, s, "gpu")) cfg.renderer = .gpu else if (std.mem.eql(u8, s, "auto")) cfg.renderer = .auto else if (std.mem.eql(u8, s, "shm")) cfg.renderer = .shm;
+        if (std.meta.stringToEnum(RendererMode, s)) |rm| cfg.renderer = rm;
     }
     if (v.boolAt("window.gamma_blending")) |b| cfg.gamma_blending = b;
     if (v.boolAt("window.dynamic_title")) |b| cfg.dynamic_title = b;
@@ -857,6 +857,22 @@ test "embedded default config template parses cleanly" {
     try std.testing.expect(cfg.modules.kitty_keyboard.enabled);
     try std.testing.expect(cfg.colors_light != null);
     try std.testing.expectEqualStrings(core.selection.default_separators, cfg.separators);
+}
+
+test "renderer mode parses vulkan and opengl" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var p1: toml.Parser = .{ .arena = arena, .s = "[window]\nrenderer = \"vulkan\"\n" };
+    const cfg1 = try fromToml(arena, try p1.parse());
+    try std.testing.expectEqual(RendererMode.vulkan, cfg1.renderer);
+    try std.testing.expectEqual(RendererMode.vulkan, cfg1.modules.renderer.backend);
+
+    var p2: toml.Parser = .{ .arena = arena, .s = "[modules.renderer]\nbackend = \"opengl\"\n" };
+    const cfg2 = try fromToml(arena, try p2.parse());
+    try std.testing.expectEqual(RendererMode.opengl, cfg2.renderer);
+    try std.testing.expectEqual(RendererMode.opengl, cfg2.modules.renderer.backend);
 }
 
 test "font.antialias: all values, missing and invalid keys" {

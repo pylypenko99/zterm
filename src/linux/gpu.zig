@@ -25,7 +25,7 @@ pub const LinuxGpu = union(enum) {
         h: u32,
         log_timer: bool,
     ) !LinuxGpu {
-        if (mode == .gpu or mode == .auto) {
+        if (mode == .gpu or mode == .auto or mode == .opengl) {
             if (egl.EglGpu.init(gpa, wl_dpy, wl_surf, w, h, log_timer)) |eg| {
                 return .{ .egl = eg };
             } else |err| {

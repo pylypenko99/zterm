@@ -6,7 +6,7 @@ const toml = core.toml;
 
 pub const Preset = enum { full, minimal };
 pub const TabBarVisibility = enum { auto, always, never };
-pub const RendererMode = enum { shm, gpu, auto };
+pub const RendererMode = enum { shm, gpu, auto, vulkan, opengl };
 pub const Theme = enum { dark, light, auto };
 pub const ToggleState = enum { on, off, toggle };
 

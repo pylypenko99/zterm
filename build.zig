@@ -247,25 +247,20 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     });
     mod.addImport("c", c_mod);
     Shared.init(b, target, optimize).addTo(mod);
-    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "d3d11", "dxgi", "dwrite" }) |lib| {
+    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "opengl32", "dwrite" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
-
-    const shaderc_mod = b.createModule(.{
-        .root_source_file = b.path("src/win/shaderc.zig"),
-        .target = target,
-        .optimize = .safe,
-    });
-    shaderc_mod.addImport("c", c_mod);
-    shaderc_mod.linkSystemLibrary("d3dcompiler_47", .{});
-    const shaderc = b.addRunArtifact(b.addExecutable(.{ .name = "shaderc", .root_module = shaderc_mod }));
-    mod.addAnonymousImport("vs.cso", .{ .root_source_file = shaderc.addOutputFileArg("vs.cso") });
-    mod.addAnonymousImport("ps.cso", .{ .root_source_file = shaderc.addOutputFileArg("ps.cso") });
 
     const exe = b.addExecutable(.{ .name = "zterm", .root_module = mod });
     exe.subsystem = .windows;
     b.installArtifact(exe);
     b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
+
+    const shaders_step = b.step("shaders", "Recompile Vulkan SPIR-V shaders using glslc");
+    const compile_vs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.vert", "-o", "src/win/shader.vert.spv" });
+    const compile_fs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.frag", "-o", "src/win/shader.frag.spv" });
+    shaders_step.dependOn(&compile_vs.step);
+    shaders_step.dependOn(&compile_fs.step);
 
     const pty_test_mod = b.createModule(.{
         .root_source_file = b.path("src/win/pty.zig"),
@@ -275,4 +270,13 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     pty_test_mod.addImport("c", c_mod);
     const pty_tests = b.addTest(.{ .name = "test-win-pty", .root_module = pty_test_mod });
     test_step.dependOn(&b.addRunArtifact(pty_tests).step);
+
+    const vk_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/vk.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    vk_test_mod.addImport("c", c_mod);
+    const vk_tests = b.addTest(.{ .name = "test-win-vk", .root_module = vk_test_mod });
+    test_step.dependOn(&b.addRunArtifact(vk_tests).step);
 }

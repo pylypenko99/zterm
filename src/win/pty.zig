@@ -1,6 +1,158 @@
-//! ConPTY session: child process, reader thread and a non-blocking writer.
+//! ConPTY session supporting OpenConsole (`conpty.dll` + `OpenConsole.exe`)
+//! with automatic fallback to inbox `kernel32.dll` ConHost.
 const std = @import("std");
 const c = @import("c");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+pub const Backend = enum { openconsole, conhost };
+
+pub const CreatePseudoConsoleFn = *const fn (c.COORD, c.HANDLE, c.HANDLE, c.DWORD, *c.HPCON) callconv(.winapi) c.HRESULT;
+pub const ResizePseudoConsoleFn = *const fn (c.HPCON, c.COORD) callconv(.winapi) c.HRESULT;
+pub const ClosePseudoConsoleFn = *const fn (c.HPCON) callconv(.winapi) void;
+
+pub const ConptyApi = struct {
+    backend: Backend,
+    dll: c.HMODULE = null,
+    create: CreatePseudoConsoleFn,
+    resize: ResizePseudoConsoleFn,
+    close: ClosePseudoConsoleFn,
+};
+
+var cached_lock: c.SRWLOCK = std.mem.zeroes(c.SRWLOCK);
+var cached_api: ?ConptyApi = null;
+
+fn fileExistsW(path: [*:0]const u16) bool {
+    const attr = c.GetFileAttributesW(path);
+    return attr != c.INVALID_FILE_ATTRIBUTES and (attr & c.FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+fn dirExistsW(path: [*:0]const u16) bool {
+    const attr = c.GetFileAttributesW(path);
+    return attr != c.INVALID_FILE_ATTRIBUTES and (attr & c.FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+fn inboxApi() ConptyApi {
+    return .{
+        .backend = .conhost,
+        .dll = null,
+        .create = &c.CreatePseudoConsole,
+        .resize = &c.ResizePseudoConsole,
+        .close = &c.ClosePseudoConsole,
+    };
+}
+
+fn loadConptyDll(gpa: std.mem.Allocator, dll_path_utf8: []const u8) !ConptyApi {
+    const dll_w = try std.unicode.utf8ToUtf16LeAllocZ(gpa, dll_path_utf8);
+    defer gpa.free(dll_w);
+    return loadConptyDllW(dll_w.ptr);
+}
+
+fn loadConptyDllW(dll_w: [*:0]const u16) !ConptyApi {
+    const dll = c.LoadLibraryExW(dll_w, null, c.LOAD_WITH_ALTERED_SEARCH_PATH) orelse return error.LoadConptyFailed;
+    errdefer _ = c.FreeLibrary(dll);
+    const p_create = c.GetProcAddress(dll, "CreatePseudoConsole") orelse return error.MissingConptyExport;
+    const p_resize = c.GetProcAddress(dll, "ResizePseudoConsole") orelse return error.MissingConptyExport;
+    const p_close = c.GetProcAddress(dll, "ClosePseudoConsole") orelse return error.MissingConptyExport;
+    return .{
+        .backend = .openconsole,
+        .dll = dll,
+        .create = @ptrCast(p_create),
+        .resize = @ptrCast(p_resize),
+        .close = @ptrCast(p_close),
+    };
+}
+
+fn dirOfW(path: []const u16) []const u16 {
+    var i: usize = path.len;
+    while (i > 0) : (i -= 1) {
+        if (path[i - 1] == '\\' or path[i - 1] == '/') return path[0 .. i - 1];
+    }
+    return &.{};
+}
+
+fn joinW(gpa: std.mem.Allocator, dir: []const u16, leaf: []const u16) ![:0]u16 {
+    const out = try gpa.allocSentinel(u16, dir.len + 1 + leaf.len, 0);
+    @memcpy(out[0..dir.len], dir);
+    out[dir.len] = '\\';
+    @memcpy(out[dir.len + 1 ..], leaf);
+    return out;
+}
+
+fn tryOpenConsoleInDir(gpa: std.mem.Allocator, dir: []const u16, require_exe: bool) ?ConptyApi {
+    if (dir.len == 0) return null;
+    const dll_p = joinW(gpa, dir, L("conpty.dll")) catch return null;
+    defer gpa.free(dll_p);
+    if (!fileExistsW(dll_p.ptr)) return null;
+    if (require_exe) {
+        const exe_p = joinW(gpa, dir, L("OpenConsole.exe")) catch return null;
+        defer gpa.free(exe_p);
+        if (!fileExistsW(exe_p.ptr)) return null;
+    }
+    return loadConptyDllW(dll_p.ptr) catch null;
+}
+
+fn parseBackendEnv(env: *const std.process.Environ.Map) ?Backend {
+    const val = env.get("ZTERM_CONPTY_BACKEND") orelse return null;
+    if (std.ascii.eqlIgnoreCase(val, "conhost")) return .conhost;
+    if (std.ascii.eqlIgnoreCase(val, "openconsole")) return .openconsole;
+    return null;
+}
+
+fn discoverOpenConsole(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !ConptyApi {
+    // 1. Explicit override via ZTERM_CONPTY_DLL (directory or full DLL path).
+    if (env.get("ZTERM_CONPTY_DLL")) |spec| {
+        if (spec.len > 0) {
+            const spec_w = try std.unicode.utf8ToUtf16LeAllocZ(gpa, spec);
+            defer gpa.free(spec_w);
+            if (dirExistsW(spec_w.ptr)) {
+                if (tryOpenConsoleInDir(gpa, spec_w, false)) |api| return api;
+                return error.OpenConsoleNotFound;
+            }
+            return try loadConptyDll(gpa, spec);
+        }
+    }
+
+    // 2. Side-by-side next to zterm.exe (requires both conpty.dll and OpenConsole.exe).
+    var buf: [32768]u16 = undefined;
+    const mod_len = c.GetModuleFileNameW(null, &buf, buf.len);
+    if (mod_len > 0 and mod_len < buf.len) {
+        const exe_dir = dirOfW(buf[0..mod_len]);
+        if (tryOpenConsoleInDir(gpa, exe_dir, true)) |api| return api;
+    }
+
+    // 3. Sibling conpty.dll next to OpenConsole.exe found on PATH.
+    const found_len = c.SearchPathW(null, L("OpenConsole.exe"), null, buf.len, &buf, null);
+    if (found_len > 0 and found_len < buf.len) {
+        const oc_dir = dirOfW(buf[0..found_len]);
+        if (tryOpenConsoleInDir(gpa, oc_dir, true)) |api| return api;
+    }
+
+    return error.OpenConsoleNotFound;
+}
+
+pub fn resolveApi(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, force_backend: ?Backend) !ConptyApi {
+    const mode = force_backend orelse parseBackendEnv(env);
+    if (mode) |m| {
+        if (m == .conhost) return inboxApi();
+        return discoverOpenConsole(gpa, env);
+    }
+    return discoverOpenConsole(gpa, env) catch inboxApi();
+}
+
+/// Returns the cached default ConPTY API (OpenConsole if available, otherwise inbox ConHost).
+/// Cached DLL handles stay loaded for process lifetime so no HPCON outlives its module.
+pub fn getDefaultApi(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !ConptyApi {
+    if (parseBackendEnv(env)) |m| {
+        return resolveApi(gpa, env, m);
+    }
+    c.AcquireSRWLockExclusive(&cached_lock);
+    defer c.ReleaseSRWLockExclusive(&cached_lock);
+    if (cached_api) |api| return api;
+    const resolved = try resolveApi(gpa, env, null);
+    cached_api = resolved;
+    return resolved;
+}
 
 /// Joins arguments the way Windows programs split them again.
 pub fn commandLine(gpa: std.mem.Allocator, argv: []const []const u8) ![:0]u16 {
@@ -84,6 +236,8 @@ fn buildEnvBlock(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, ex
 
 pub const Pty = struct {
     gpa: std.mem.Allocator,
+    api: ConptyApi,
+    backend: Backend,
     console: c.HPCON = null,
     /// Our ends of the pipes.
     input: c.HANDLE = null,
@@ -95,12 +249,29 @@ pub const Pty = struct {
     ready: c.CONDITION_VARIABLE = std.mem.zeroes(c.CONDITION_VARIABLE),
     queue: std.ArrayList(u8) = .empty,
 
+    pub fn backendName(p: *const Pty) []const u8 {
+        return switch (p.backend) {
+            .openconsole => "openconsole",
+            .conhost => "conhost",
+        };
+    }
+
     /// The child inherits the environment of this process.
     pub fn spawn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
         return spawnWithEnv(gpa, env, &.{}, argv, cwd, cols, lines);
     }
 
     pub fn spawnWithEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, extra_env: []const [2][]const u8, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
+        const api = try getDefaultApi(gpa, env);
+        return spawnWithApi(gpa, api, env, extra_env, argv, cwd, cols, lines);
+    }
+
+    pub fn spawnWithBackend(gpa: std.mem.Allocator, backend: Backend, env: *const std.process.Environ.Map, extra_env: []const [2][]const u8, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
+        const api = try resolveApi(gpa, env, backend);
+        return spawnWithApi(gpa, api, env, extra_env, argv, cwd, cols, lines);
+    }
+
+    fn spawnWithApi(gpa: std.mem.Allocator, api: ConptyApi, env: *const std.process.Environ.Map, extra_env: []const [2][]const u8, argv: []const []const u8, cwd: ?[]const u8, cols: usize, lines: usize) !Pty {
         const command = try commandLine(gpa, argv);
         defer gpa.free(command);
         const dir: ?[:0]u16 = if (cwd) |d| try std.unicode.utf8ToUtf16LeAllocZ(gpa, d) else null;
@@ -108,7 +279,7 @@ pub const Pty = struct {
         const env_block: ?[]u16 = if (extra_env.len > 0) try buildEnvBlock(gpa, env, extra_env) else null;
         defer if (env_block) |eb| gpa.free(eb);
 
-        var p: Pty = .{ .gpa = gpa };
+        var p: Pty = .{ .gpa = gpa, .api = api, .backend = api.backend };
         var child_in: c.HANDLE = null;
         var child_out: c.HANDLE = null;
         if (c.CreatePipe(&child_in, &p.input, null, 0) == 0) return error.Pipe;
@@ -124,12 +295,12 @@ pub const Pty = struct {
             _ = c.CloseHandle(p.output);
             p.output = null;
         };
-        const hr = c.CreatePseudoConsole(coord(cols, lines), child_in, child_out, 0, &p.console);
+        const hr = p.api.create(coord(cols, lines), child_in, child_out, 0, &p.console);
         _ = c.CloseHandle(child_in);
         _ = c.CloseHandle(child_out);
         if (hr < 0) return error.PseudoConsole;
         errdefer if (p.console != null) {
-            c.ClosePseudoConsole(p.console);
+            p.api.close(p.console);
             p.console = null;
         };
 
@@ -173,7 +344,7 @@ pub const Pty = struct {
         p.stopping.store(true, .release);
         c.WakeConditionVariable(&p.ready);
         if (p.console != null) {
-            c.ClosePseudoConsole(p.console);
+            p.api.close(p.console);
             p.console = null;
         }
     }
@@ -205,7 +376,7 @@ pub const Pty = struct {
     }
 
     pub fn resize(p: *Pty, cols: usize, lines: usize) void {
-        if (p.console != null) _ = c.ResizePseudoConsole(p.console, coord(cols, lines));
+        if (p.console != null) _ = p.api.resize(p.console, coord(cols, lines));
     }
 
     pub fn read(p: *Pty, buf: []u8) ?[]u8 {
@@ -257,10 +428,7 @@ test "commandLine quotes spaces and embedded quotes" {
     try std.testing.expectEqualSlices(u16, expected, cmd);
 }
 
-test "Pty.exited detects child termination and shutdown unblocks reader" {
-    var env = std.process.Environ.Map.init(std.testing.allocator);
-    defer env.deinit();
-    var pty = try Pty.spawn(std.testing.allocator, &env, &.{ "cmd.exe", "/c", "echo", "zterm-pty-test" }, null, 80, 24);
+fn runPtyLifecycleTest(pty: *Pty) !void {
     errdefer pty.close();
     try pty.start();
 
@@ -272,7 +440,7 @@ test "Pty.exited detects child termination and shutdown unblocks reader" {
             return 0;
         }
     };
-    const th = c.CreateThread(null, 0, Reader.run, &pty, 0, null);
+    const th = c.CreateThread(null, 0, Reader.run, pty, 0, null);
     try std.testing.expect(th != null);
     defer _ = c.CloseHandle(th);
 
@@ -284,4 +452,24 @@ test "Pty.exited detects child termination and shutdown unblocks reader" {
 
     pty.close();
     try std.testing.expect(!pty.exited());
+}
+
+test "Pty.exited detects child termination and shutdown unblocks reader (default/OpenConsole)" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var pty = try Pty.spawn(std.testing.allocator, &env, &.{ "cmd.exe", "/c", "echo", "zterm-pty-test" }, null, 80, 24);
+    if (discoverOpenConsole(std.testing.allocator, &env)) |probe| {
+        if (probe.dll != null) _ = c.FreeLibrary(probe.dll);
+        try std.testing.expectEqual(Backend.openconsole, pty.backend);
+    } else |_| {}
+    try runPtyLifecycleTest(&pty);
+}
+
+test "Pty supports explicit conhost fallback" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var pty = try Pty.spawnWithBackend(std.testing.allocator, .conhost, &env, &.{}, &.{ "cmd.exe", "/c", "echo", "zterm-conhost-test" }, null, 80, 24);
+    try std.testing.expectEqual(Backend.conhost, pty.backend);
+    try std.testing.expectEqualStrings("conhost", pty.backendName());
+    try runPtyLifecycleTest(&pty);
 }

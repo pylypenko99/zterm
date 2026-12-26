@@ -184,6 +184,7 @@ const App = struct {
     editor_owned_title: ?[]u8 = null,
     bell_until_ms: u64 = 0,
     focused: bool = true,
+    should_quit: bool = false,
     dirty: std.atomic.Value(bool) = .init(true),
     wake: c.HANDLE = null,
     dpi: u32 = 96,
@@ -389,7 +390,8 @@ const App = struct {
         const next = a.workspace.closePane(p.id);
         p.destroy();
         if (next == null or a.panes.items.len == 0) {
-            _ = c.DestroyWindow(a.hwnd);
+            a.should_quit = true;
+            c.PostQuitMessage(0);
             return;
         }
         a.relayout();
@@ -411,7 +413,7 @@ const App = struct {
 
     fn relayout(a: *App) void {
         if (a.panes.items.len == 0) return;
-        const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.width), .h = @intCast(a.renderer.gpu.height) };
+        const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.getWidth()), .h = @intCast(a.renderer.gpu.getHeight()) };
         a.workspace.layout(vp, a.tabBarH(), a.splitGap(), &a.pane_rects) catch return;
         for (a.pane_rects.items) |pr| {
             if (a.findPane(pr.id)) |p| p.updateGeom(pr.rect, &a.font);
@@ -444,8 +446,8 @@ const App = struct {
     fn render(a: *App) void {
         if (a.panes.items.len == 0) return;
         a.dirty.store(false, .release);
-        const gw: i32 = @intCast(a.renderer.gpu.width);
-        const gh: i32 = @intCast(a.renderer.gpu.height);
+        const gw: i32 = @intCast(a.renderer.gpu.getWidth());
+        const gh: i32 = @intCast(a.renderer.gpu.getHeight());
         const vp: mux.Rect = .{ .x = 0, .y = 0, .w = gw, .h = gh };
         a.workspace.layout(vp, a.tabBarH(), a.splitGap(), &a.pane_rects) catch return;
         if (a.pane_rects.items.len == 0) return;
@@ -582,7 +584,7 @@ const App = struct {
 
     fn applyOpacity(a: *App) void {
         const eff_op = if (a.cfg.modules.appearance.enabled) a.cfg.opacity else 1.0;
-        a.renderer.gpu.opacity = eff_op;
+        a.renderer.gpu.setOpacity(eff_op);
         if (!a.cfg.blur) {
             const ex = c.GetWindowLongPtrW(a.hwnd, c.GWL_EXSTYLE);
             if (eff_op < 0.999) {
@@ -1107,7 +1109,7 @@ const App = struct {
         if (fx.split_horizontal) a.splitPane(.horizontal);
         if (fx.split_vertical) a.splitPane(.vertical);
         if (fx.focus_pane) |dir| {
-            const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.width), .h = @intCast(a.renderer.gpu.height) };
+            const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.getWidth()), .h = @intCast(a.renderer.gpu.getHeight()) };
             if (a.workspace.focusDir(dir, vp, a.tabBarH(), a.splitGap()) != null) a.redraw();
         }
         if (fx.resize_pane) |dir| {
@@ -1171,7 +1173,10 @@ const App = struct {
         }
         if (fx.config_editor_save) a.saveConfigEditor();
         if (fx.config_editor_revert) a.revertConfigEditor(true);
-        if (fx.quit) _ = c.DestroyWindow(a.hwnd);
+        if (fx.quit) {
+            a.should_quit = true;
+            c.PostQuitMessage(0);
+        }
         if (fx.openUrl()) |uri| a.openLink(uri);
         if (fx.openPath()) |fp| a.openPath(fp);
         if (fx.hint_cmd) |hcmd| {
@@ -1329,7 +1334,7 @@ const App = struct {
         const v: u32 = @truncate(@as(usize, @bitCast(lp)));
         const x: i32 = @as(i16, @bitCast(@as(u16, @truncate(v))));
         const y: i32 = @as(i16, @bitCast(@as(u16, @truncate(v >> 16))));
-        const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.width), .h = @intCast(a.renderer.gpu.height) };
+        const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.getWidth()), .h = @intCast(a.renderer.gpu.getHeight()) };
 
         if (msg == c.WM_LBUTTONUP and (a.drag_divider != null or a.drag_tab != null or a.drag_scrollbar_pane != null)) {
             _ = c.ReleaseCapture();
@@ -1628,7 +1633,7 @@ const App = struct {
                 var pt: c.POINT = undefined;
                 var cur_id: usize = 32513; // IDC_IBEAM
                 if (c.GetCursorPos(&pt) != 0 and c.ScreenToClient(a.hwnd, &pt) != 0) {
-                    const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.width), .h = @intCast(a.renderer.gpu.height) };
+                    const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.getWidth()), .h = @intCast(a.renderer.gpu.getHeight()) };
                     if (a.cfg.modules.mux.enabled and a.cfg.modules.mux.splits) {
                         if (a.workspace.hitTestDivider(pt.x, pt.y, vp, a.tabBarH(), a.splitGap(), @max(4, a.scaled(4)))) |hit| {
                             cur_id = if (hit.dir == .horizontal) 32644 else 32645; // IDC_SIZEWE / IDC_SIZENS
@@ -1689,7 +1694,8 @@ const App = struct {
                 if (appmod.session.shouldAutosave(a.cfg.save_session, a.runs_command, a.panes.items.len)) {
                     a.saveSession(null) catch {};
                 }
-                _ = c.DestroyWindow(a.hwnd);
+                a.should_quit = true;
+                c.PostQuitMessage(0);
             },
             c.WM_DESTROY => c.PostQuitMessage(0),
             else => return null,
@@ -1699,7 +1705,7 @@ const App = struct {
 
     fn run(a: *App) void {
         while (true) {
-            if (a.reapClosedPanes()) return;
+            if (a.should_quit or a.reapClosedPanes()) return;
             var msg: c.MSG = undefined;
             while (c.PeekMessageW(&msg, null, 0, 0, c.PM_REMOVE) != 0) {
                 if (msg.message == c.WM_QUIT) return;
@@ -1708,9 +1714,8 @@ const App = struct {
                 _ = c.TranslateMessage(&msg);
                 _ = c.DispatchMessageW(&msg);
             }
-            if (a.reapClosedPanes()) return;
+            if (a.should_quit or a.reapClosedPanes()) return;
             if (a.dirty.load(.acquire) and c.IsIconic(a.hwnd) == 0) {
-                _ = c.WaitForSingleObjectEx(a.renderer.gpu.waitable, 100, 0);
                 a.render();
                 continue;
             }
@@ -1763,6 +1768,7 @@ pub fn main(init: std.process.Init) !void {
     var restore_session = false;
     var session_override: ?[]const u8 = null;
     var theme_override: ?config.Theme = null;
+    var renderer_override: ?config.RendererMode = null;
     var opacity_override: ?f32 = null;
     var blur_override = false;
     var cmd: std.ArrayList([]const u8) = .empty;
@@ -1806,6 +1812,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, a, "--theme=")) {
             const th = a["--theme=".len..];
             if (std.mem.eql(u8, th, "dark")) theme_override = .dark else if (std.mem.eql(u8, th, "light")) theme_override = .light else if (std.mem.eql(u8, th, "auto")) theme_override = .auto;
+        } else if (std.mem.startsWith(u8, a, "--renderer=")) {
+            renderer_override = std.meta.stringToEnum(config.RendererMode, a["--renderer=".len..]);
+        } else if (std.mem.eql(u8, a, "--renderer") and i + 1 < args.len) {
+            i += 1;
+            renderer_override = std.meta.stringToEnum(config.RendererMode, args[i]);
         } else if (std.mem.startsWith(u8, a, "--opacity=")) {
             if (std.fmt.parseFloat(f32, a["--opacity=".len..]) catch null) |f| opacity_override = std.math.clamp(f, 0.0, 1.0);
         } else if (std.mem.eql(u8, a, "--blur")) {
@@ -1833,6 +1844,10 @@ pub fn main(init: std.process.Init) !void {
         cfg.theme = t;
         cfg.modules.theme.mode = t;
     }
+    if (renderer_override) |rm| {
+        cfg.renderer = rm;
+        cfg.modules.renderer.backend = rm;
+    }
     if (opacity_override) |o| {
         cfg.opacity = o;
         cfg.modules.appearance.enabled = true;
@@ -1857,6 +1872,7 @@ pub fn main(init: std.process.Init) !void {
     const instance = c.GetModuleHandleW(null);
     var wc = std.mem.zeroes(c.WNDCLASSEXW);
     wc.cbSize = @sizeOf(c.WNDCLASSEXW);
+    wc.style = c.CS_OWNDC;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(null, 32513);
@@ -1907,7 +1923,7 @@ pub fn main(init: std.process.Init) !void {
         .hwnd = hwnd,
         .font = font,
         .font_size = init_font_size,
-        .renderer = .{ .gpa = gpa, .gpu = try Gpu.init(gpa, hwnd, width, height) },
+        .renderer = .{ .gpa = gpa, .gpu = try Gpu.init(gpa, cfg.renderer, hwnd, width, height) },
         .workspace = try mux.Workspace.init(gpa, 1),
         .runs_command = has_command,
         .session_path_override = session_override,
@@ -1938,5 +1954,8 @@ pub fn main(init: std.process.Init) !void {
     app.workspace.deinit();
     app.pane_rects.deinit(gpa);
     app.tab_infos.deinit(gpa);
+    app.renderer.gpu.deinit();
+    _ = c.DestroyWindow(hwnd);
+    app.font.deinit();
     c.ExitProcess(0);
 }

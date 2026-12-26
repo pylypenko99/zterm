@@ -482,7 +482,7 @@ const Ctx = struct {
         if (ctx.expectTable(mt, "renderer", "modules.renderer")) |t| {
             ctx.checkUnknown(t, "modules.renderer", &.{ "enabled", "backend", "row_cache", "gamma_blending", "frame_coalesce_lower_us", "frame_coalesce_upper_us" });
             ctx.checkBool(t, "enabled", "modules.renderer.enabled");
-            ctx.checkEnum(t, "backend", "modules.renderer.backend", &.{ "shm", "gpu", "auto" });
+            ctx.checkEnum(t, "backend", "modules.renderer.backend", &.{ "shm", "gpu", "auto", "vulkan", "opengl" });
             ctx.checkBool(t, "row_cache", "modules.renderer.row_cache");
             ctx.checkBool(t, "gamma_blending", "modules.renderer.gamma_blending");
             ctx.checkIntRange(t, "frame_coalesce_lower_us", "modules.renderer.frame_coalesce_lower_us", 0, 100_000);
@@ -645,7 +645,7 @@ const Ctx = struct {
             ctx.checkFloatRange(t, "opacity", "window.opacity", 0.0, 1.0);
             ctx.checkBool(t, "opacity_cells", "window.opacity_cells");
             ctx.checkBool(t, "blur", "window.blur");
-            ctx.checkEnum(t, "renderer", "window.renderer", &.{ "shm", "gpu", "auto" });
+            ctx.checkEnum(t, "renderer", "window.renderer", &.{ "shm", "gpu", "auto", "vulkan", "opengl" });
             ctx.checkBool(t, "gamma_blending", "window.gamma_blending");
             ctx.checkString(t, "title", "window.title", false);
             ctx.checkBool(t, "dynamic_title", "window.dynamic_title");

@@ -57,7 +57,7 @@ max_memory_mb = 32
 | `theme` | `[modules.theme]` | `enabled`, `mode` (`dark`/`light`/`auto`), `color_scheme_reporting` |
 | `ipc` | `[modules.ipc]` | `enabled`, `standalone_socket` |
 | `font_cache` | `[modules.font_cache]` | `enabled`, `max_idle_fonts`, `max_cached_glyphs` |
-| `renderer` | `[modules.renderer]` | `enabled`, `backend` (`shm`/`gpu`/`auto`), `row_cache`, `frame_coalesce_lower_us`, `frame_coalesce_upper_us` |
+| `renderer` | `[modules.renderer]` | `enabled`, `backend` (`shm`/`gpu`/`auto`/`vulkan`/`opengl`), `row_cache`, `frame_coalesce_lower_us`, `frame_coalesce_upper_us` |
 | `kitty_keyboard` | `[modules.kitty_keyboard]` | `enabled` |
 
 ## Зроблено
@@ -65,7 +65,7 @@ max_memory_mb = 32
 - [x] VT-парсер із SIMD, UTF-8, широкі та комбіновані символи
 - [x] Екран та історія в кільцевому буфері, перенесення рядків при зміні розміру
 - [x] SGR, 24-бітні кольори, стилі підкреслення, OSC 8 і 52, синхронізований вивід
-- [x] Windows: ConPTY, Direct3D 11, DirectWrite, запасні шрифти
+- [x] Windows: OpenConsole (із fallback на ConHost), Vulkan + OpenGL 3.3 Core, DirectWrite, запасні шрифти
 - [x] `zterm.toml` / `alacritty.toml` з імпортом, автовизначення оболонки (`$SHELL` / `ZTERM_SHELL` / `pwsh.exe`), прив'язки клавіш, автоматичне перезавантаження конфігу на Linux (`inotify`) і Windows та `zterm --check-config`
 - [x] Виділення: просте, слово, рядок, блок
 - [x] Повністю модульна архітектура (`[modules]` / `preset = "full" | "minimal"` / живе `zterm msg module`)
@@ -116,7 +116,7 @@ max_memory_mb = 32
 - [x] Таймер коалесингу кадрів (`delayed-render`) і daemon-режим (`--server` / `--client`) на Linux
 - [x] Спільний `FontCache` + кеш гліфів між вікнами в `--server`
 - [x] Опційний GPU-бекенд на Linux (EGL/GLES2 via `--renderer=gpu|auto` із fallback на `wl_shm`)
-- [ ] Перевірити новіший ConPTY з Windows Terminal
+- [x] Перевірити новіший ConPTY з Windows Terminal (OpenConsole loader + `scripts/fetch-openconsole.ps1`)
 
 ## 5. Linux
 
