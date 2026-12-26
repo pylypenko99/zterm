@@ -147,7 +147,7 @@ pub const FontCache = struct {
 
 pub const Renderer = struct {
     enabled: bool = true,
-    backend: RendererMode = .shm,
+    backend: RendererMode = .opengl,
     row_cache: bool = true,
     gamma_blending: bool = false,
     frame_coalesce_lower_us: u32 = 500,

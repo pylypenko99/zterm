@@ -262,6 +262,17 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     shaders_step.dependOn(&compile_vs.step);
     shaders_step.dependOn(&compile_fs.step);
 
+    const oc_step = b.step("openconsole", "Download latest Microsoft OpenConsole (conpty.dll + OpenConsole.exe) into zig-out/bin");
+    const fetch_oc = b.addSystemCommand(&.{
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/fetch-openconsole.ps1",
+    });
+    oc_step.dependOn(&fetch_oc.step);
+
     const pty_test_mod = b.createModule(.{
         .root_source_file = b.path("src/win/pty.zig"),
         .target = target,

@@ -1,6 +1,6 @@
 # zterm
 
-Швидкий, модульний термінал на Zig для **Linux (Wayland)** і **Windows (Vulkan / OpenGL 3.3 Core / OpenConsole)**. Сумісний з `alacritty.toml` і додає власну систему модулів (`~/.config/zterm/zterm.toml`).
+Швидкий, модульний термінал на Zig для **Linux (Wayland)** і **Windows (OpenGL 3.3 Core / Vulkan / OpenConsole)**. Сумісний з `alacritty.toml` і додає власну систему модулів (`~/.config/zterm/zterm.toml`).
 
 - Довідник конфігурації: [docs/CONFIG.md](docs/CONFIG.md)
 - Приклад конфігу: [docs/zterm.example.toml](docs/zterm.example.toml)
@@ -14,7 +14,7 @@
 - **Продуктивність**: вкладки й спліти (`mux`), приглушення неактивних сплітів (`unfocused_split_opacity`), **broadcast input** (`Ctrl+Alt+B`), Command Palette (`Ctrl+Shift+P`), пошук із regex (`Ctrl+Shift+F`), Vi-режим (`Ctrl+Shift+Space`), OSC 133 + готові скрипти `extra/shell-integration/{bash,zsh,fish}`, захист від багаторядкової вставки, постійні іменовані сесії та графічний редактор конфігурації (`Ctrl+,` / `zterm settings`).
 - **Графіка та типографіка**: Kitty Graphics Protocol + Sixel, Powerline/BoxDraw, HarfBuzz-лігатури, ZWJ/кольорові емодзі (`FT_LOAD_COLOR`), хінтинг/товщина/контрастність/гамма-змішування шрифтів.
 - **Wayland і VT-стандарти**: `wl_shm` + опційний `EGL/GLES2` (`--renderer=gpu|auto`), прозорість/розмиття (`ext-background-effect-v1`), `wp-cursor-shape-v1`, `xdg-activation-v1`, `xdg-toplevel-icon-v1`, Drag-and-Drop (`text/uri-list` / `text/plain`), авто-тема (`theme.mode = "auto"` через `org.freedesktop.portal.Settings`), Primary Selection, Fractional Scaling, IME (`zwp_text_input_v3`), `OSC 7/8/9/52/99/133/777`, `CSI ?2026` (sync), **`CSI ?2027`** (Unicode grapheme clustering), `CSI ?2031` (color-scheme reporting), **`CSI ?2048`** (in-band resize), власний `terminfo` (`zterm` / `zterm-direct`).
-- **Windows-паритет**: `src/main.zig` підтримує Vulkan (за замовчуванням) + OpenGL 3.3 Core (`--renderer=vulkan|opengl|auto`), OpenConsole (`conpty.dll` + `OpenConsole.exe` з fallback на вбудований ConHost; хелпер `scripts/fetch-openconsole.ps1`), `mux` (вкладки/спліти/zoom/перетягування), `ConfigEditor`, профілі, теми, сесії, скролбар, приглушення сплітів, broadcast input та Drag-and-Drop (`WM_DROPFILES`).
+- **Windows-паритет**: `src/main.zig` підтримує **OpenGL 3.3 Core (за замовчуванням)** + Vulkan 1.0 (`--renderer=opengl|vulkan|auto`), свіжий **OpenConsole** (`zig build openconsole` / `scripts/fetch-openconsole.ps1`, із fallback на вбудований ConHost), `mux` (вкладки/спліти/zoom/перетягування), `ConfigEditor`, профілі, теми, сесії, скролбар, приглушення сплітів, broadcast input та Drag-and-Drop (`WM_DROPFILES`).
 - **Оболонка за замовчуванням**: `ZTERM_SHELL` → `[terminal.shell]` → `$SHELL` → `/bin/sh` (на Windows: `ZTERM_SHELL` → `pwsh.exe` → `powershell.exe`).
 
 ## Встановлення (Arch Linux / AUR)
@@ -86,5 +86,5 @@ Windows (Ryzen 7 9700X, RX 6800 XT, Windows 11): звичайний текст 6
 | `src/config` | `zterm.toml` / `alacritty.toml`, валідатор, теми, профілі, реєстр `[modules]` (23 модулі) |
 | `src/app` | стан застосунку, `mux` (вкладки/спліти), `palette_ui`, `config_editor`, `session`, QuickSelect, DnD URI |
 | `src/linux` | Wayland, `wl_shm` + `EGL/GLES2`, FreeType/fontconfig/HarfBuzz `FontCache`, PTY, IPC, `zterm-client`, `portal_theme` |
-| `src/win` | Vulkan, OpenGL 3.3 Core, DirectWrite, OpenConsole / ConPTY |
+| `src/win` | OpenGL 3.3 Core, Vulkan, DirectWrite, OpenConsole / ConPTY |
 | `src/main.zig` | Win32 фронтенд (вкладки/спліти, `ConfigEditor`, профілі, теми, сесії, DnD, broadcast) |

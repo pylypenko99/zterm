@@ -152,14 +152,16 @@ opacity_cells = false
 # Прапор CLI: `--blur`
 blur = false
 
-# Бекенд рендерингу на Linux:
-#   "shm"  — програмний wl_shm (найлегший по пам'яті та швидкий старт)
-#   "gpu"  — апаратне прискорення EGL/GLES2
-#   "auto" — EGL/GLES2 з автоматичним fallback на wl_shm
-# За замовчуванням: "shm"
-# Прапор CLI: `--renderer=shm|gpu|auto`
+# Бекенд рендерингу:
+#   "opengl" — апаратне прискорення OpenGL (за замовчуванням: EGL/GLES2 на Linux, OpenGL 3.3 Core на Windows)
+#   "vulkan" — апаратне прискорення Vulkan 1.0 (Windows)
+#   "shm"    — програмний wl_shm (Linux; fallback якщо OpenGL/EGL недоступний)
+#   "gpu"    — апаратне прискорення (EGL/GLES2 на Linux, OpenGL 3.3 Core на Windows)
+#   "auto"   — апаратний бекенд з автоматичним fallback (OpenGL -> wl_shm / Vulkan)
+# За замовчуванням: "opengl"
+# Прапор CLI: `--renderer=opengl|vulkan|shm|gpu|auto`
 # Також керується модулем [modules.renderer].
-renderer = "shm"
+renderer = "opengl"
 
 # Гамма-коректне змішування шрифтів (linear light blending).
 # Тип: bool | За замовчуванням: false
@@ -691,7 +693,7 @@ max_cached_glyphs = 8192   # максимум кешованих растров�
 # 10.21. Рендерер і таймер коалесингу кадрів
 [modules.renderer]
 enabled = true
-backend = "shm"            # "shm" | "gpu" | "auto"
+backend = "opengl"         # "opengl" | "vulkan" | "shm" | "gpu" | "auto"
 row_cache = true           # інкрементальний кеш рядків (швидший перерендер)
 gamma_blending = false     # гамма-коректне змішування шрифтів (вимкнено за замовчуванням)
 # Нижня та верхня межі коалесингу кадрів у мікросекундах (діапазон: 0..100000).

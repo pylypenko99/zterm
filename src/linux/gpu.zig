@@ -1,5 +1,5 @@
-//! Unified Linux renderer backend wrapping either `ShmGpu` (default, ultra-light)
-//! or optional `EglGpu` (hardware GLES2 when requested via `--renderer=gpu|auto`).
+//! Unified Linux renderer backend wrapping `EglGpu` (default OpenGL/EGL)
+//! or `ShmGpu` (`wl_shm` fallback / `--renderer=shm`).
 const std = @import("std");
 const c = @import("c");
 const core = @import("core");
@@ -29,7 +29,7 @@ pub const LinuxGpu = union(enum) {
             if (egl.EglGpu.init(gpa, wl_dpy, wl_surf, w, h, log_timer)) |eg| {
                 return .{ .egl = eg };
             } else |err| {
-                std.log.warn("EGL backend unavailable ({t}), falling back to wl_shm", .{err});
+                std.log.warn("OpenGL/EGL backend unavailable ({t}), falling back to wl_shm", .{err});
             }
         }
         return .{ .shm = try shm.ShmGpu.init(gpa, wl_shm, w, h, log_timer) };

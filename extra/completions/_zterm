@@ -137,7 +137,7 @@ _zterm() {
         '--opacity=[Background opacity (0.0..1.0)]:opacity:' \
         '--opacity-cells[Apply opacity to non-default cell backgrounds]' \
         '--blur[Enable Wayland background blur]' \
-        '--renderer=[Renderer backend]:renderer:(shm gpu auto)' \
+        '--renderer=[Renderer backend]:renderer:(opengl vulkan shm gpu auto)' \
         '--theme=[Initial color theme]:theme:(dark light auto)' \
         '--config=[Path to config file]:config file:_files' \
         '(-W --window-size-chars)'{-W,--window-size-chars=}'[Initial size (COLSxLINES)]:size:' \

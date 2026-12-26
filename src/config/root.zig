@@ -74,7 +74,7 @@ pub const Config = struct {
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
     blur: bool = false,
-    renderer: RendererMode = .shm,
+    renderer: RendererMode = .opengl,
     gamma_blending: bool = false,
     title: []const u8 = "zterm",
     dynamic_title: bool = true,
@@ -852,7 +852,7 @@ test "embedded default config template parses cleanly" {
     try std.testing.expectEqual(@as(usize, 24), cfg.lines);
     try std.testing.expectEqual(@as(usize, 10_000), cfg.history);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.opacity, 0.001);
-    try std.testing.expectEqual(RendererMode.shm, cfg.renderer);
+    try std.testing.expectEqual(RendererMode.opengl, cfg.renderer);
     try std.testing.expect(cfg.modules.links.enabled);
     try std.testing.expect(cfg.modules.kitty_keyboard.enabled);
     try std.testing.expect(cfg.colors_light != null);

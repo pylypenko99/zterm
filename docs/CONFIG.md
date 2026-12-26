@@ -126,7 +126,7 @@ blur = true
 | `opacity` | float | `1.0` | Непрозорість фону (`0.0..1.0`) |
 | `opacity_cells` | bool | `false` | Застосовувати `opacity` до кольорових фонів клітинок |
 | `blur` | bool | `false` | Увімкнути розмиття фону |
-| `renderer` | string | `"shm"` | Бекенд: `"shm"`, `"gpu"`, `"auto"` (Linux), `"vulkan"`, `"opengl"` (Windows) |
+| `renderer` | string | `"opengl"` | Бекенд: `"opengl"` (за замовчуванням), `"vulkan"` (Windows), `"shm"` (Linux), `"gpu"`, `"auto"` |
 | `gamma_blending` | bool | `false` | Гамма-коректне змішування шрифтів (linear light) |
 | `title` | string | `"zterm"` | Початковий заголовок вікна |
 | `dynamic_title` | bool | `true` | Дозволити програмам змінювати заголовок через OSC 0/2 |
@@ -350,7 +350,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `theme` | `enabled=true`, `mode="dark"`, `color_scheme_reporting=true` | Тема `dark`/`light`/`auto` (`org.freedesktop.portal.Settings`) та `CSI ?2031` / `CSI ?996n` |
 | `ipc` | `enabled=true`, `standalone_socket=true` | Unix-сокет для `zterm msg` |
 | `font_cache` | `enabled=true`, `max_idle_fonts=4`, `max_cached_glyphs=8192` | Спільний кеш шрифтів і гліфів між вікнами в `--server` |
-| `renderer` | `enabled=true`, `backend="shm"`, `row_cache=true`, `gamma_blending=false`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`shm`/`gpu`/`auto`/`vulkan`/`opengl`), кеш рядків, гамма-змішування і коалесинг кадрів |
+| `renderer` | `enabled=true`, `backend="opengl"`, `row_cache=true`, `gamma_blending=false`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`opengl`/`vulkan`/`shm`/`gpu`/`auto`), кеш рядків, гамма-змішування і коалесинг кадрів |
 | `kitty_keyboard` | `enabled=true` | Протокол клавіатури Kitty (`CSI >u / <u / =u / ?u`) |
 
 ---
@@ -429,7 +429,7 @@ zterm [опції] -e <команда> [аргументи...]
 | `-d`, `--working-directory=<DIR>` | Початковий робочий каталог (підтримується в `zterm` і `zterm-client`) |
 | `-W`, `--window-size-chars=<C>x<L>` | Початковий розмір вікна (напр. `100x30`) |
 | `--history=<N>` | Ліміт рядків scrollback |
-| `--renderer=shm\|gpu\|auto\|vulkan\|opengl` | Вибір рендер-бекенду (`wl_shm`/`EGL/GLES2` на Linux; `Vulkan`/`OpenGL 3.3 Core` на Windows) |
+| `--renderer=opengl\|vulkan\|shm\|gpu\|auto` | Вибір рендер-бекенду (за замовчуванням OpenGL: `EGL/GLES2` з fallback на `wl_shm` на Linux; `OpenGL 3.3 Core` з fallback на `Vulkan` на Windows) |
 | `--opacity=<0..1>` | Непрозорість фону |
 | `--opacity-cells` | Також застосовувати прозорість до кольорових фонів клітинок |
 | `--blur` | Увімкнути розмиття фону |

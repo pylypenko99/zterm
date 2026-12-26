@@ -64,7 +64,7 @@ complete -c zterm -n __zterm_using_top -s d -l working-directory -r -a '(__fish_
 complete -c zterm -n __zterm_using_top -l opacity -r -d 'Background opacity (0.0..1.0)'
 complete -c zterm -n __zterm_using_top -l opacity-cells -d 'Apply opacity to non-default cell backgrounds'
 complete -c zterm -n __zterm_using_top -l blur -d 'Enable Wayland background blur'
-complete -c zterm -n __zterm_using_top -l renderer -x -a 'shm gpu auto' -d 'Renderer backend'
+complete -c zterm -n __zterm_using_top -l renderer -x -a 'opengl vulkan shm gpu auto' -d 'Renderer backend'
 complete -c zterm -n __zterm_using_top -l theme -x -a 'dark light auto' -d 'Initial color theme'
 complete -c zterm -n 'not __zterm_using_msg; and test (__zterm_subcmd) != theme' -l config -r -F -d 'Path to config file'
 complete -c zterm -n __zterm_using_top -s W -l window-size-chars -x -d 'Initial size (COLSxLINES)'

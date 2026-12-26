@@ -117,7 +117,7 @@ _zterm() {
     esac
 
     case "$cur" in
-        --renderer=*) COMPREPLY=( $(compgen -P "--renderer=" -W "shm gpu auto" -- "${cur#--renderer=}") ); return 0 ;;
+        --renderer=*) COMPREPLY=( $(compgen -P "--renderer=" -W "opengl vulkan shm gpu auto" -- "${cur#--renderer=}") ); return 0 ;;
         --theme=*) COMPREPLY=( $(compgen -P "--theme=" -W "dark light auto" -- "${cur#--theme=}") ); return 0 ;;
         --working-directory=*) COMPREPLY=( $(compgen -P "--working-directory=" -d -- "${cur#--working-directory=}") ); return 0 ;;
         --config=*) COMPREPLY=( $(compgen -P "--config=" -f -- "${cur#--config=}") ); return 0 ;;

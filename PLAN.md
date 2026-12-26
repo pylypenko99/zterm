@@ -65,7 +65,7 @@ max_memory_mb = 32
 - [x] VT-парсер із SIMD, UTF-8, широкі та комбіновані символи
 - [x] Екран та історія в кільцевому буфері, перенесення рядків при зміні розміру
 - [x] SGR, 24-бітні кольори, стилі підкреслення, OSC 8 і 52, синхронізований вивід
-- [x] Windows: OpenConsole (із fallback на ConHost), Vulkan + OpenGL 3.3 Core, DirectWrite, запасні шрифти
+- [x] Windows: OpenConsole (`zig build openconsole`, із fallback на ConHost), OpenGL 3.3 Core (за замовчуванням) + Vulkan, DirectWrite, запасні шрифти
 - [x] `zterm.toml` / `alacritty.toml` з імпортом, автовизначення оболонки (`$SHELL` / `ZTERM_SHELL` / `pwsh.exe`), прив'язки клавіш, автоматичне перезавантаження конфігу на Linux (`inotify`) і Windows та `zterm --check-config`
 - [x] Виділення: просте, слово, рядок, блок
 - [x] Повністю модульна архітектура (`[modules]` / `preset = "full" | "minimal"` / живе `zterm msg module`)
@@ -115,7 +115,7 @@ max_memory_mb = 32
 - [x] Прискорити кирилицю та CJK у ядрі
 - [x] Таймер коалесингу кадрів (`delayed-render`) і daemon-режим (`--server` / `--client`) на Linux
 - [x] Спільний `FontCache` + кеш гліфів між вікнами в `--server`
-- [x] Опційний GPU-бекенд на Linux (EGL/GLES2 via `--renderer=gpu|auto` із fallback на `wl_shm`)
+- [x] Опційний GPU-бекенд на Linux (OpenGL/EGL за замовчуванням, fallback і `--renderer=shm` на `wl_shm`)
 - [x] Перевірити новіший ConPTY з Windows Terminal (OpenConsole loader + `scripts/fetch-openconsole.ps1`)
 
 ## 5. Linux

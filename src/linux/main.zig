@@ -18,10 +18,7 @@ fn parseSize(s: []const u8) ?struct { usize, usize } {
 }
 
 fn parseRenderer(s: []const u8) ?config.RendererMode {
-    if (std.mem.eql(u8, s, "shm")) return .shm;
-    if (std.mem.eql(u8, s, "gpu")) return .gpu;
-    if (std.mem.eql(u8, s, "auto")) return .auto;
-    return null;
+    return std.meta.stringToEnum(config.RendererMode, s);
 }
 
 const usage_text =
@@ -43,7 +40,7 @@ const usage_text =
     \\      --opacity=FLOAT          Background opacity (0.0..1.0)
     \\      --opacity-cells          Apply opacity to non-default cell backgrounds
     \\      --blur                   Enable Wayland background blur
-    \\      --renderer=MODE          Renderer backend: shm, gpu, or auto
+    \\      --renderer=MODE          Renderer backend: opengl, shm, gpu, auto, or vulkan (default: opengl)
     \\      --theme=THEME            Initial theme: dark, light, or auto
     \\  -d, --working-directory=DIR  Initial working directory
     \\  -W, --window-size-chars=CxL  Initial window size (e.g. 100x30)

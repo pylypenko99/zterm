@@ -1,4 +1,4 @@
-//! Unified Windows renderer backend wrapping Vulkan (default) or OpenGL 3.3 Core.
+//! Unified Windows renderer backend wrapping OpenGL 3.3 Core (default) or Vulkan.
 const std = @import("std");
 const c = @import("c");
 const config = @import("config");
@@ -15,13 +15,12 @@ pub const Gpu = union(enum) {
     pub fn init(gpa: std.mem.Allocator, mode: config.RendererMode, hwnd: c.HWND, width: u32, height: u32) !Gpu {
         switch (mode) {
             .vulkan => return .{ .vulkan = try vulkan.VulkanGpu.init(gpa, hwnd, width, height) },
-            .opengl => return .{ .opengl = try opengl.OpenGlGpu.init(gpa, hwnd, width, height) },
-            .auto, .gpu, .shm => {
-                if (vulkan.VulkanGpu.init(gpa, hwnd, width, height)) |vk_gpu| {
-                    return .{ .vulkan = vk_gpu };
+            .opengl, .auto, .gpu, .shm => {
+                if (opengl.OpenGlGpu.init(gpa, hwnd, width, height)) |gl_gpu| {
+                    return .{ .opengl = gl_gpu };
                 } else |err| {
-                    std.log.warn("Vulkan backend unavailable ({t}), falling back to OpenGL 3.3 Core", .{err});
-                    return .{ .opengl = try opengl.OpenGlGpu.init(gpa, hwnd, width, height) };
+                    std.log.warn("OpenGL 3.3 Core backend unavailable ({t}), falling back to Vulkan", .{err});
+                    return .{ .vulkan = try vulkan.VulkanGpu.init(gpa, hwnd, width, height) };
                 }
             },
         }
