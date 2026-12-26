@@ -4,4 +4,8 @@ aur/src/
 aur/pkg/
 aur/zterm-git/
 aur/*.pkg.tar.*
+bench-results/history.jsonl
+bench-results/latest.json
+bench-results/run-*.json
+__pycache__/
 

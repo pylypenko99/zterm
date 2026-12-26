@@ -1,0 +1,349 @@
+{
+  "env": {
+    "arch": "x86_64",
+    "compositor": "Cage version 0.3.1-b7b774a (branch 'makepkg')",
+    "cpu_cores": 8,
+    "cpu_governor": "powersave",
+    "cpu_model": "Intel(R) Core(TM) i7-8550U CPU @ 1.80GHz",
+    "git_branch": "main",
+    "git_commit": "5d02de4",
+    "git_dirty": true,
+    "gpu_renderer": "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+    "hostname": "x1c6",
+    "kernel": "Linux 7.3.9-1-cachyos",
+    "mem_total_mib": 7688.4,
+    "os_release": "CachyOS",
+    "params": {
+      "e2e_mb": 8,
+      "latency_samples": 40,
+      "runs": 3,
+      "startup_hold_ms": 40,
+      "suites": [
+        "core",
+        "e2e",
+        "latency",
+        "startup",
+        "memory"
+      ]
+    },
+    "power_source": "AC (Full)",
+    "scale": "1.0",
+    "timestamp_utc": "2026-12-26T15:37:06+00:00",
+    "zig_version": "0.17.1"
+  },
+  "metrics": {
+    "core.ascii_mib_s": {
+      "direction": "higher",
+      "max": 411.0,
+      "median": 409.0,
+      "min": 399.0,
+      "samples": [
+        399.0,
+        409.0,
+        411.0
+      ],
+      "stdev": 6.4291,
+      "unit": "MiB/s"
+    },
+    "core.cjk_mib_s": {
+      "direction": "higher",
+      "max": 233.0,
+      "median": 232.0,
+      "min": 232.0,
+      "samples": [
+        233.0,
+        232.0,
+        232.0
+      ],
+      "stdev": 0.5774,
+      "unit": "MiB/s"
+    },
+    "core.cursor_mib_s": {
+      "direction": "higher",
+      "max": 277.0,
+      "median": 276.0,
+      "min": 274.0,
+      "samples": [
+        277.0,
+        274.0,
+        276.0
+      ],
+      "stdev": 1.5275,
+      "unit": "MiB/s"
+    },
+    "core.cyrillic_mib_s": {
+      "direction": "higher",
+      "max": 227.0,
+      "median": 227.0,
+      "min": 226.0,
+      "samples": [
+        227.0,
+        226.0,
+        227.0
+      ],
+      "stdev": 0.5774,
+      "unit": "MiB/s"
+    },
+    "core.scroll_region_mib_s": {
+      "direction": "higher",
+      "max": 266.0,
+      "median": 265.0,
+      "min": 263.0,
+      "samples": [
+        266.0,
+        265.0,
+        263.0
+      ],
+      "stdev": 1.5275,
+      "unit": "MiB/s"
+    },
+    "core.sgr_mib_s": {
+      "direction": "higher",
+      "max": 263.0,
+      "median": 259.0,
+      "min": 257.0,
+      "samples": [
+        263.0,
+        257.0,
+        259.0
+      ],
+      "stdev": 3.0551,
+      "unit": "MiB/s"
+    },
+    "core.short_mib_s": {
+      "direction": "higher",
+      "max": 113.0,
+      "median": 111.0,
+      "min": 110.0,
+      "samples": [
+        111.0,
+        113.0,
+        110.0
+      ],
+      "stdev": 1.5275,
+      "unit": "MiB/s"
+    },
+    "e2e.ascii_mib_s": {
+      "direction": "higher",
+      "max": 77.76,
+      "median": 77.52,
+      "min": 75.64,
+      "samples": [
+        77.76,
+        75.64,
+        77.52
+      ],
+      "stdev": 1.1609,
+      "unit": "MiB/s"
+    },
+    "e2e.short_cpu_s": {
+      "direction": "lower",
+      "max": 0.58,
+      "median": 0.57,
+      "min": 0.55,
+      "samples": [
+        0.57,
+        0.55,
+        0.58
+      ],
+      "stdev": 0.0153,
+      "unit": "s"
+    },
+    "e2e.short_mib_s": {
+      "direction": "higher",
+      "max": 12.13,
+      "median": 11.26,
+      "min": 11.04,
+      "samples": [
+        12.13,
+        11.26,
+        11.04
+      ],
+      "stdev": 0.5764,
+      "unit": "MiB/s"
+    },
+    "latency.p50_us": {
+      "direction": "lower",
+      "max": 1112.0,
+      "median": 1081.0,
+      "min": 1063.0,
+      "samples": [
+        1112.0,
+        1081.0,
+        1063.0
+      ],
+      "stdev": 24.7857,
+      "unit": "us"
+    },
+    "latency.p95_us": {
+      "direction": "lower",
+      "max": 1314.0,
+      "median": 1298.0,
+      "min": 1285.0,
+      "samples": [
+        1298.0,
+        1285.0,
+        1314.0
+      ],
+      "stdev": 14.5258,
+      "unit": "us"
+    },
+    "memory.idle_gpu_peak_mib": {
+      "direction": "lower",
+      "max": 64.1016,
+      "median": 64.0273,
+      "min": 64.0234,
+      "samples": [
+        64.1016,
+        64.0234,
+        64.0273
+      ],
+      "stdev": 0.044,
+      "unit": "MiB"
+    },
+    "memory.idle_shm_peak_mib": {
+      "direction": "lower",
+      "max": 15.8555,
+      "median": 15.8281,
+      "min": 15.8242,
+      "samples": [
+        15.8555,
+        15.8281,
+        15.8242
+      ],
+      "stdev": 0.017,
+      "unit": "MiB"
+    },
+    "memory.scrollback_peak_mib": {
+      "direction": "lower",
+      "max": 29.6797,
+      "median": 29.5664,
+      "min": 29.5078,
+      "samples": [
+        29.6797,
+        29.5078,
+        29.5664
+      ],
+      "stdev": 0.0874,
+      "unit": "MiB"
+    },
+    "memory.server_5win_peak_mib": {
+      "direction": "lower",
+      "max": 35.8477,
+      "median": 35.7109,
+      "min": 35.6875,
+      "samples": [
+        35.8477,
+        35.7109,
+        35.6875
+      ],
+      "stdev": 0.0865,
+      "unit": "MiB"
+    },
+    "startup.server_client_child_ms": {
+      "direction": "lower",
+      "max": 3.0246,
+      "median": 2.8708,
+      "min": 2.8448,
+      "samples": [
+        3.0246,
+        2.8448,
+        2.8708
+      ],
+      "stdev": 0.0972,
+      "unit": "ms"
+    },
+    "startup.server_client_first_frame_ms": {
+      "direction": "lower",
+      "max": 4.6764,
+      "median": 4.6207,
+      "min": 4.5735,
+      "samples": [
+        4.6764,
+        4.6207,
+        4.5735
+      ],
+      "stdev": 0.0515,
+      "unit": "ms"
+    },
+    "startup.standalone_cold_child_ms": {
+      "direction": "lower",
+      "max": 3.2,
+      "median": 3.1136,
+      "min": 2.9457,
+      "samples": [
+        2.9457,
+        3.1136,
+        3.2
+      ],
+      "stdev": 0.1293,
+      "unit": "ms"
+    },
+    "startup.standalone_cold_first_frame_ms": {
+      "direction": "lower",
+      "max": 15.6893,
+      "median": 15.3819,
+      "min": 15.3601,
+      "samples": [
+        15.3601,
+        15.3819,
+        15.6893
+      ],
+      "stdev": 0.1841,
+      "unit": "ms"
+    },
+    "startup.standalone_warm_child_ms": {
+      "direction": "lower",
+      "max": 3.217,
+      "median": 3.2006,
+      "min": 3.14,
+      "samples": [
+        3.2006,
+        3.217,
+        3.14
+      ],
+      "stdev": 0.0406,
+      "unit": "ms"
+    },
+    "startup.standalone_warm_first_frame_ms": {
+      "direction": "lower",
+      "max": 5.4776,
+      "median": 5.4016,
+      "min": 5.3252,
+      "samples": [
+        5.4016,
+        5.4776,
+        5.3252
+      ],
+      "stdev": 0.0762,
+      "unit": "ms"
+    },
+    "startup.zterm_client_child_ms": {
+      "direction": "lower",
+      "max": 1.5222,
+      "median": 1.4904,
+      "min": 1.4737,
+      "samples": [
+        1.4904,
+        1.5222,
+        1.4737
+      ],
+      "stdev": 0.0246,
+      "unit": "ms"
+    },
+    "startup.zterm_client_first_frame_ms": {
+      "direction": "lower",
+      "max": 3.1389,
+      "median": 3.0847,
+      "min": 3.0841,
+      "samples": [
+        3.1389,
+        3.0847,
+        3.0841
+      ],
+      "stdev": 0.0315,
+      "unit": "ms"
+    }
+  },
+  "schema_version": 1
+}
