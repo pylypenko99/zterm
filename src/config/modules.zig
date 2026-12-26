@@ -7,7 +7,7 @@ const toml = core.toml;
 pub const Preset = enum { full, minimal };
 pub const TabBarVisibility = enum { auto, always, never };
 pub const RendererMode = enum { shm, gpu, auto };
-pub const Theme = enum { dark, light };
+pub const Theme = enum { dark, light, auto };
 pub const ToggleState = enum { on, off, toggle };
 
 pub const Links = struct {
@@ -58,6 +58,7 @@ pub const ShellIntegration = struct {
     prompt_jumps: bool = true,
     copy_last_output: bool = true,
     pipe_pager: []const u8 = "",
+    auto_inject: bool = false,
 };
 
 pub const Notifications = struct {
@@ -301,6 +302,7 @@ pub fn parseFromToml(arena: std.mem.Allocator, v: toml.Value, base: Modules) Mod
         if (sv.boolAt("prompt_jumps")) |b| m.shell_integration.prompt_jumps = b;
         if (sv.boolAt("copy_last_output")) |b| m.shell_integration.copy_last_output = b;
         if (sv.str("pipe_pager")) |s| m.shell_integration.pipe_pager = s;
+        if (sv.boolAt("auto_inject")) |b| m.shell_integration.auto_inject = b;
     }
     if (v.get("modules.notifications")) |sv| {
         if (sv.boolAt("osc9")) |b| m.notifications.osc9 = b;

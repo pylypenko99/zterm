@@ -18,6 +18,8 @@ const wl_util = @import("wl_util.zig");
 const wl_window = @import("wl_window.zig");
 const wl_input = @import("wl_input.zig");
 const wl_clipboard = @import("wl_clipboard.zig");
+const portal_theme = @import("portal_theme.zig");
+const PortalTheme = portal_theme.PortalTheme;
 const Pty = @import("pty.zig").Pty;
 
 const mux = appmod.mux;
@@ -45,6 +47,13 @@ pub const Options = struct {
 
 pub const PointerShape = enum { text, hand, resize_ew, resize_ns, grab };
 
+pub const OfferCaps = struct {
+    offer: *c.wl_data_offer,
+    has_uri_list: bool = false,
+    has_utf8: bool = false,
+    has_plain: bool = false,
+};
+
 pub const WaylandApp = struct {
     pub const Pane = wl_window.Pane;
     pub const Window = wl_window.Window;
@@ -70,6 +79,11 @@ pub const WaylandApp = struct {
     data_dev: ?*c.wl_data_device = null,
     data_src: ?*c.wl_data_source = null,
     current_offer: ?*c.wl_data_offer = null,
+    offer_caps: [16]?OfferCaps = @splat(null),
+    dnd_offer: ?*c.wl_data_offer = null,
+    dnd_win: ?*Window = null,
+    dnd_serial: u32 = 0,
+    dnd_pos: [2]c.wl_fixed_t = .{ 0, 0 },
     clipboard_text: std.ArrayList(u8) = .empty,
 
     // Primary selection
@@ -86,6 +100,17 @@ pub const WaylandApp = struct {
     // Background blur effect
     bg_effect_mgr: ?*c.ext_background_effect_manager_v1 = null,
     blur_supported: bool = false,
+
+    // Cursor shape, activation, toplevel icon
+    cursor_shape_mgr: ?*c.wp_cursor_shape_manager_v1 = null,
+    cursor_shape_dev: ?*c.wp_cursor_shape_device_v1 = null,
+    activation: ?*c.xdg_activation_v1 = null,
+    icon_mgr: ?*c.xdg_toplevel_icon_manager_v1 = null,
+    toplevel_icon: ?*c.xdg_toplevel_icon_v1 = null,
+
+    // Portal system color-scheme monitor (`modules.theme.mode = "auto"`)
+    portal_theme: PortalTheme = .{},
+    system_is_dark: ?bool = null,
 
     // IME text-input-v3
     text_input_mgr: ?*c.zwp_text_input_manager_v3 = null,
@@ -190,6 +215,11 @@ pub const WaylandApp = struct {
             wl_util.epollAdd(epfd, app.config_watch.fd);
             app.refreshConfigWatch(initial_imports);
         }
+        if (cfg.modules.theme.enabled and cfg.modules.theme.mode == .auto) {
+            if (app.portal_theme.start(gpa, env)) {
+                wl_util.epollAdd(epfd, app.portal_theme.fd);
+            }
+        }
 
         // Listen on an IPC socket when enabled (always in --server mode; standalone gated by standalone_socket).
         if (opts.pre_server_fd >= 0) {
@@ -240,6 +270,7 @@ pub const WaylandApp = struct {
         }
         if (app.repeat_fd >= 0) _ = linux.close(app.repeat_fd);
         if (app.reload_timer_fd >= 0) _ = linux.close(app.reload_timer_fd);
+        app.portal_theme.stop();
         app.config_watch.deinit();
         _ = linux.close(app.epfd);
         app.clipboard_text.deinit(app.gpa);
@@ -248,6 +279,10 @@ pub const WaylandApp = struct {
         app.ime_pending_preedit.deinit(app.gpa);
         app.ime_pending_commit.deinit(app.gpa);
         if (app.data_src) |ds| c.wl_data_source_destroy(ds);
+        if (app.dnd_offer) |doff| {
+            if (doff != app.current_offer) c.wl_data_offer_destroy(doff);
+            app.dnd_offer = null;
+        }
         if (app.current_offer) |o| c.wl_data_offer_destroy(o);
         if (app.data_dev) |dd| c.wl_data_device_destroy(dd);
         if (app.data_mgr) |dm| c.wl_data_device_manager_destroy(dm);
@@ -258,8 +293,13 @@ pub const WaylandApp = struct {
         if (app.text_input) |ti| c.zwp_text_input_v3_destroy(ti);
         if (app.text_input_mgr) |tm| c.zwp_text_input_manager_v3_destroy(tm);
         if (app.bg_effect_mgr) |bm| c.ext_background_effect_manager_v1_destroy(bm);
+        if (app.toplevel_icon) |ti| c.xdg_toplevel_icon_v1_destroy(ti);
+        if (app.icon_mgr) |im| c.xdg_toplevel_icon_manager_v1_destroy(im);
+        if (app.activation) |act| c.xdg_activation_v1_destroy(act);
         if (app.frac_mgr) |fm| c.wp_fractional_scale_manager_v1_destroy(fm);
         if (app.viewporter) |vp| c.wp_viewporter_destroy(vp);
+        if (app.cursor_shape_dev) |csd| c.wp_cursor_shape_device_v1_destroy(csd);
+        if (app.cursor_shape_mgr) |csm| c.wp_cursor_shape_manager_v1_destroy(csm);
         if (app.cursor_surface) |cs| c.wl_surface_destroy(cs);
         if (app.cursor_theme) |ct| c.wl_cursor_theme_destroy(ct);
         if (app.pointer) |p| c.wl_pointer_destroy(p);
@@ -308,6 +348,17 @@ pub const WaylandApp = struct {
                 else
                     c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
                 c.zxdg_toplevel_decoration_v1_set_mode(d, mode);
+            }
+        }
+        if (app.icon_mgr) |im| {
+            if (app.toplevel_icon == null) {
+                if (c.xdg_toplevel_icon_manager_v1_create_icon(im)) |icon| {
+                    c.xdg_toplevel_icon_v1_set_name(icon, "zterm");
+                    app.toplevel_icon = icon;
+                }
+            }
+            if (app.toplevel_icon) |icon| {
+                c.xdg_toplevel_icon_manager_v1_set_icon(im, w.toplevel, icon);
             }
         }
         if (w.cfg.start_maximized) c.xdg_toplevel_set_maximized(w.toplevel);
@@ -435,6 +486,13 @@ pub const WaylandApp = struct {
         w.workspace.tabs.items[0].root.leaf = p.id;
         w.workspace.tabs.items[0].active_pane = p.id;
         if (prof) |pr| w.applyProfileToPane(p, pr, 0);
+        if (cfg.modules.theme.mode == .auto) if (app.system_is_dark) |sd| {
+            var tfx: appmod.Effects = .{};
+            p.lock();
+            p.state.setTheme(sd, &tfx);
+            p.unlock();
+            if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+        };
         p.rect = .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
 
         try app.windows.append(app.gpa, w);
@@ -452,6 +510,7 @@ pub const WaylandApp = struct {
         }
         if (app.focused_win == w) app.focused_win = if (app.windows.items.len > 0) app.windows.items[0] else null;
         if (app.pointer_win == w) app.pointer_win = null;
+        if (app.dnd_win == w) app.dnd_win = null;
         var ds = w.detachIntoSession();
         app.detached_sessions.append(app.gpa, ds) catch {
             ds.destroy(app.gpa);
@@ -580,6 +639,44 @@ pub const WaylandApp = struct {
                 c.zwp_text_input_v3_commit(ti);
             }
         }
+
+        const want_portal = cfg.modules.theme.enabled and cfg.modules.theme.mode == .auto;
+        if (want_portal) {
+            if (!app.portal_theme.active()) {
+                if (app.portal_theme.start(app.gpa, app.env)) {
+                    wl_util.epollAdd(app.epfd, app.portal_theme.fd);
+                }
+            }
+        } else if (app.portal_theme.active()) {
+            wl_util.epollDel(app.epfd, app.portal_theme.fd);
+            app.portal_theme.stop();
+        }
+    }
+
+    fn applySystemTheme(app: *WaylandApp, is_dark: bool) void {
+        app.system_is_dark = is_dark;
+        for (app.windows.items) |w| {
+            if (w.cfg.modules.theme.mode != .auto) continue;
+            for (w.panes.items) |p| {
+                var tfx: appmod.Effects = .{};
+                p.lock();
+                p.state.setTheme(is_dark, &tfx);
+                p.unlock();
+                if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+            }
+            w.renderer.cache_valid = false;
+            w.scheduleRender();
+        }
+        for (app.detached_sessions.items) |*ds| {
+            if (ds.cfg.modules.theme.mode != .auto) continue;
+            for (ds.panes.items) |p| {
+                var tfx: appmod.Effects = .{};
+                p.lock();
+                p.state.setTheme(is_dark, &tfx);
+                p.unlock();
+                if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+            }
+        }
     }
 
     pub fn reloadConfig(app: *WaylandApp) bool {
@@ -642,7 +739,9 @@ pub const WaylandApp = struct {
                 p.state.dark_palette = cfg.colors;
                 p.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
                 p.state.syncModules();
-                const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+                const want_dark = if (cfg.modules.theme.mode == .auto)
+                    (app.system_is_dark orelse p.state.term.is_dark)
+                else if (cfg.modules.theme.mode != old_theme_mode)
                     cfg.modules.theme.mode == .dark
                 else
                     p.state.term.is_dark;
@@ -681,7 +780,9 @@ pub const WaylandApp = struct {
                 p.state.dark_palette = cfg.colors;
                 p.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
                 p.state.syncModules();
-                const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+                const want_dark = if (cfg.modules.theme.mode == .auto)
+                    (app.system_is_dark orelse p.state.term.is_dark)
+                else if (cfg.modules.theme.mode != old_theme_mode)
                     cfg.modules.theme.mode == .dark
                 else
                     p.state.term.is_dark;
@@ -721,6 +822,24 @@ pub const WaylandApp = struct {
     pub fn setPointerShape(app: *WaylandApp, shape: PointerShape, force: bool) void {
         if (!force and !app.pointer_hidden and app.pointer_shape == shape) return;
         const ptr = app.pointer orelse return;
+        if (app.cursor_shape_mgr) |mgr| {
+            if (app.cursor_shape_dev == null) {
+                app.cursor_shape_dev = c.wp_cursor_shape_manager_v1_get_pointer(mgr, ptr);
+            }
+            if (app.cursor_shape_dev) |dev| {
+                const shape_id: u32 = switch (shape) {
+                    .text => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+                    .hand => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+                    .resize_ew => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+                    .resize_ns => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+                    .grab => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
+                };
+                c.wp_cursor_shape_device_v1_set_shape(dev, app.pointer_serial, shape_id);
+                app.pointer_shape = shape;
+                app.pointer_hidden = false;
+                return;
+            }
+        }
         app.ensureCursorTheme();
         const cur = (switch (shape) {
             .text => app.cursor_text,
@@ -739,8 +858,60 @@ pub const WaylandApp = struct {
         app.pointer_hidden = false;
     }
 
+    const ActivationCtx = struct {
+        gpa: std.mem.Allocator,
+        token: ?[]u8 = null,
+    };
+
+    fn onActivationTokenDone(data: ?*anyopaque, _: ?*c.xdg_activation_token_v1, token_c: [*c]const u8) callconv(.c) void {
+        const ctx: *ActivationCtx = @ptrCast(@alignCast(data.?));
+        if (token_c == null) return;
+        const span = std.mem.span(token_c);
+        if (span.len == 0) return;
+        ctx.token = ctx.gpa.dupe(u8, span) catch null;
+    }
+
+    const activation_token_listener = c.xdg_activation_token_v1_listener{
+        .done = onActivationTokenDone,
+    };
+
+    fn requestActivationToken(app: *WaylandApp) ?[]u8 {
+        const act = app.activation orelse return null;
+        const tok_obj = c.xdg_activation_v1_get_activation_token(act) orelse return null;
+        defer c.xdg_activation_token_v1_destroy(tok_obj);
+        var ctx: ActivationCtx = .{ .gpa = app.gpa };
+        _ = c.xdg_activation_token_v1_add_listener(tok_obj, &activation_token_listener, &ctx);
+        if (app.seat) |seat| {
+            c.xdg_activation_token_v1_set_serial(tok_obj, app.seat_serial, seat);
+        }
+        if (app.focused_win) |fw| {
+            c.xdg_activation_token_v1_set_surface(tok_obj, fw.surface);
+        }
+        c.xdg_activation_token_v1_commit(tok_obj);
+        _ = c.wl_display_roundtrip(app.display);
+        return ctx.token;
+    }
+
+    fn activateFromEnv(app: *WaylandApp, w: *Window, raw_env: []const []const u8) void {
+        const act = app.activation orelse return;
+        for (raw_env) |kv| {
+            if (std.mem.startsWith(u8, kv, "XDG_ACTIVATION_TOKEN=") and kv.len > "XDG_ACTIVATION_TOKEN=".len) {
+                const tok = kv["XDG_ACTIVATION_TOKEN=".len..];
+                const tok_z = app.gpa.dupeSentinel(u8, tok, 0) catch return;
+                defer app.gpa.free(tok_z);
+                c.xdg_activation_v1_activate(act, tok_z.ptr, w.surface);
+                return;
+            }
+        }
+    }
+
     pub fn openLink(app: *WaylandApp, uri: []const u8) void {
         if (!core.url.isAllowedScheme(uri)) return;
+        if (app.requestActivationToken()) |tok| {
+            defer app.gpa.free(tok);
+            wl_util.spawnDetachedWithEnv(app.gpa, app.env, &.{.{ "XDG_ACTIVATION_TOKEN", tok }}, "xdg-open", &.{ "xdg-open", uri });
+            return;
+        }
         wl_util.spawnDetached(app.gpa, app.env, "xdg-open", &.{ "xdg-open", uri });
     }
 
@@ -749,6 +920,11 @@ pub const WaylandApp = struct {
         var path = raw;
         if (std.mem.findScalar(u8, path, ':')) |ci| {
             if (ci + 1 < path.len and std.ascii.isDigit(path[ci + 1])) path = path[0..ci];
+        }
+        if (app.requestActivationToken()) |tok| {
+            defer app.gpa.free(tok);
+            wl_util.spawnDetachedWithEnv(app.gpa, app.env, &.{.{ "XDG_ACTIVATION_TOKEN", tok }}, "xdg-open", &.{ "xdg-open", path });
+            return;
         }
         wl_util.spawnDetached(app.gpa, app.env, "xdg-open", &.{ "xdg-open", path });
     }
@@ -919,6 +1095,7 @@ pub const WaylandApp = struct {
             return server.sendMsgReply(fd, true, out.items);
         } else if (std.mem.eql(u8, cmd, "new-window")) {
             var prof_name: ?[]const u8 = null;
+            var cwd_ov: ?[]const u8 = null;
             var rest = if (argv.len > 1) argv[1..] else &.{};
             while (rest.len > 0) {
                 if (std.mem.startsWith(u8, rest[0], "--profile=")) {
@@ -927,6 +1104,12 @@ pub const WaylandApp = struct {
                 } else if (std.mem.eql(u8, rest[0], "--profile") and rest.len >= 2) {
                     prof_name = rest[1];
                     rest = rest[2..];
+                } else if (std.mem.startsWith(u8, rest[0], "--cwd=")) {
+                    cwd_ov = rest[0]["--cwd=".len..];
+                    rest = rest[1..];
+                } else if ((std.mem.eql(u8, rest[0], "--cwd") or std.mem.eql(u8, rest[0], "-d")) and rest.len >= 2) {
+                    cwd_ov = rest[1];
+                    rest = rest[2..];
                 } else if (std.mem.eql(u8, rest[0], "--")) {
                     rest = rest[1..];
                     break;
@@ -934,11 +1117,11 @@ pub const WaylandApp = struct {
             }
             if (prof_name) |pn| {
                 const pr = app.base_cfg.findProfile(pn) orelse return server.sendMsgReply(fd, false, "unknown profile");
-                const w = app.createWindowWithProfile(pr, if (rest.len > 0) rest else null, null, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
+                const w = app.createWindowWithProfile(pr, if (rest.len > 0) rest else null, cwd_ov, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
                 w.runs_command = rest.len > 0;
             } else {
                 const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
-                const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
+                const w = app.createWindow(wargv, cwd_ov orelse app.base_cfg.cwd, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
                 w.runs_command = rest.len > 0;
             }
             return server.sendMsgReply(fd, true, "ok");
@@ -957,6 +1140,7 @@ pub const WaylandApp = struct {
 
         if (std.mem.eql(u8, cmd, "new-tab")) {
             var prof_name: ?[]const u8 = null;
+            var cwd_ov: ?[]const u8 = null;
             var rest = if (argv.len > 1) argv[1..] else &.{};
             while (rest.len > 0) {
                 if (std.mem.startsWith(u8, rest[0], "--profile=")) {
@@ -965,6 +1149,12 @@ pub const WaylandApp = struct {
                 } else if (std.mem.eql(u8, rest[0], "--profile") and rest.len >= 2) {
                     prof_name = rest[1];
                     rest = rest[2..];
+                } else if (std.mem.startsWith(u8, rest[0], "--cwd=")) {
+                    cwd_ov = rest[0]["--cwd=".len..];
+                    rest = rest[1..];
+                } else if ((std.mem.eql(u8, rest[0], "--cwd") or std.mem.eql(u8, rest[0], "-d")) and rest.len >= 2) {
+                    cwd_ov = rest[1];
+                    rest = rest[2..];
                 } else if (std.mem.eql(u8, rest[0], "--")) {
                     rest = rest[1..];
                     break;
@@ -972,14 +1162,33 @@ pub const WaylandApp = struct {
             }
             if (prof_name) |pn| {
                 const pr = app.base_cfg.findProfile(pn) orelse return server.sendMsgReply(fd, false, "unknown profile");
-                w.newTabWithProfile(pr, if (rest.len > 0) rest else null);
+                w.newTabWithProfileAndCwd(pr, if (rest.len > 0) rest else null, cwd_ov);
             } else {
-                w.newTab(if (rest.len > 0) rest else null);
+                w.newTabWithCwd(if (rest.len > 0) rest else null, cwd_ov);
             }
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "split")) {
-            const dir: mux.SplitDir = if (argv.len > 1 and std.mem.eql(u8, argv[1], "vertical")) .vertical else .horizontal;
-            w.splitPane(dir);
+            var dir: mux.SplitDir = .horizontal;
+            var cwd_ov: ?[]const u8 = null;
+            var rest = if (argv.len > 1) argv[1..] else &.{};
+            while (rest.len > 0) {
+                if (std.mem.startsWith(u8, rest[0], "--cwd=")) {
+                    cwd_ov = rest[0]["--cwd=".len..];
+                    rest = rest[1..];
+                } else if ((std.mem.eql(u8, rest[0], "--cwd") or std.mem.eql(u8, rest[0], "-d")) and rest.len >= 2) {
+                    cwd_ov = rest[1];
+                    rest = rest[2..];
+                } else if (std.mem.eql(u8, rest[0], "vertical")) {
+                    dir = .vertical;
+                    rest = rest[1..];
+                } else if (std.mem.eql(u8, rest[0], "horizontal")) {
+                    dir = .horizontal;
+                    rest = rest[1..];
+                } else {
+                    rest = rest[1..];
+                }
+            }
+            w.splitPaneWithCwd(dir, cwd_ov);
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "resize-pane")) {
             if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: resize-pane <left|right|up|down> [step]");
@@ -1047,6 +1256,13 @@ pub const WaylandApp = struct {
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "set-theme")) {
             const name = if (argv.len > 1) argv[1] else "dark";
+            if (std.mem.eql(u8, name, "auto")) {
+                w.cfg.modules.theme.mode = .auto;
+                app.base_cfg.modules.theme.mode = .auto;
+                app.syncGlobalModules(&app.base_cfg);
+                if (app.system_is_dark) |sd| app.applySystemTheme(sd);
+                return server.sendMsgReply(fd, true, "ok");
+            }
             if (std.mem.eql(u8, name, "dark") or std.mem.eql(u8, name, "light")) {
                 const want_dark = std.mem.eql(u8, name, "dark");
                 for (w.panes.items) |pane| {
@@ -1308,11 +1524,13 @@ pub const WaylandApp = struct {
                             continue;
                         };
                         const argv_ov: ?[]const []const u8 = if (sp.argv.len > 0) sp.argv else null;
-                        if (app.createWindowWithProfile(pr, argv_ov, null, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
+                        if (app.createWindowWithProfile(pr, argv_ov, if (pr.cwd != null) null else sp.cwd, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
                             w.runs_command = sp.argv.len > 0;
+                            app.activateFromEnv(w, sp.env);
                         } else |_| server.sendExit(cfd, 1);
                     } else if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
                         w.runs_command = sp.argv.len > 0;
+                        app.activateFromEnv(w, sp.env);
                     } else |_| server.sendExit(cfd, 1);
                 },
                 .attach => |at| {
@@ -1340,6 +1558,7 @@ pub const WaylandApp = struct {
                     } else app.base_cfg.shell;
                     if (app.attachOrCreateSession(at.name, argv, at.cwd, if (at.env.len > 0) at.env else null, cfd)) |w| {
                         w.runs_command = at.argv.len > 0;
+                        app.activateFromEnv(w, at.env);
                     } else |_| server.sendExit(cfd, 1);
                 },
                 .msg => |m| app.handleMsg(cfd, m.argv),
@@ -1396,6 +1615,7 @@ pub const WaylandApp = struct {
                     }
                     if (app.focused_win == w) app.focused_win = null;
                     if (app.pointer_win == w) app.pointer_win = null;
+                    if (app.dnd_win == w) app.dnd_win = null;
                     _ = app.windows.swapRemove(wi);
                     w.destroy();
                     continue;
@@ -1444,6 +1664,15 @@ pub const WaylandApp = struct {
                 if (fd == app.reload_timer_fd) {
                     wl_util.drainFd(fd);
                     if (app.base_cfg.live_reload) _ = app.reloadConfig();
+                    continue;
+                }
+                if (fd == app.portal_theme.fd and app.portal_theme.active()) {
+                    const pr = app.portal_theme.pollRead();
+                    if (pr.is_dark) |sd| app.applySystemTheme(sd);
+                    if (pr.eof) {
+                        wl_util.epollDel(app.epfd, app.portal_theme.fd);
+                        app.portal_theme.stop();
+                    }
                     continue;
                 }
                 if (fd == app.repeat_fd) {
@@ -1543,6 +1772,12 @@ fn onRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface_c:
     } else if (std.mem.eql(u8, iface, "ext_background_effect_manager_v1")) {
         app.bg_effect_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.ext_background_effect_manager_v1_interface, 1));
         if (app.bg_effect_mgr) |bm| _ = c.ext_background_effect_manager_v1_add_listener(bm, &wl_window.bg_effect_mgr_listener, app);
+    } else if (std.mem.eql(u8, iface, "wp_cursor_shape_manager_v1")) {
+        app.cursor_shape_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_cursor_shape_manager_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "xdg_activation_v1")) {
+        app.activation = @ptrCast(c.wl_registry_bind(reg, name, &c.xdg_activation_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "xdg_toplevel_icon_manager_v1")) {
+        app.icon_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.xdg_toplevel_icon_manager_v1_interface, 1));
     }
 }
 

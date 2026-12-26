@@ -109,6 +109,10 @@ pub fn kittyFileLoader(ctx: ?*anyopaque, path: []const u8, is_temp: bool, gpa: s
 }
 
 pub fn spawnDetached(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, prog: []const u8, argv_slice: []const []const u8) void {
+    spawnDetachedWithEnv(gpa, env, &.{}, prog, argv_slice);
+}
+
+pub fn spawnDetachedWithEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, extra_env: []const [2][]const u8, prog: []const u8, argv_slice: []const []const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -118,11 +122,25 @@ pub fn spawnDetached(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
         const az = arena.dupeSentinel(u8, a, 0) catch return;
         args[i] = az.ptr;
     }
-    const vars = arena.allocSentinel(?[*:0]const u8, env.count(), null) catch return;
-    for (vars, env.keys(), env.values()) |*v, k, x| {
+    var var_list: std.ArrayList(?[*:0]const u8) = .empty;
+    for (env.keys(), env.values()) |k, x| {
+        var overridden = false;
+        for (extra_env) |ex| {
+            if (std.mem.eql(u8, k, ex[0])) {
+                overridden = true;
+                break;
+            }
+        }
+        if (overridden) continue;
         const s = std.mem.concat(arena, u8, &.{ k, "=", x, "\x00" }) catch return;
-        v.* = s[0 .. s.len - 1 :0].ptr;
+        var_list.append(arena, s[0 .. s.len - 1 :0].ptr) catch return;
     }
+    for (extra_env) |ex| {
+        const s = std.mem.concat(arena, u8, &.{ ex[0], "=", ex[1], "\x00" }) catch return;
+        var_list.append(arena, s[0 .. s.len - 1 :0].ptr) catch return;
+    }
+    const vars = arena.allocSentinel(?[*:0]const u8, var_list.items.len, null) catch return;
+    @memcpy(vars[0..var_list.items.len], var_list.items);
     var paths: std.ArrayList([*:0]const u8) = .empty;
     if (std.fs.path.isAbsolute(prog)) {
         const pz = arena.dupeSentinel(u8, prog, 0) catch return;

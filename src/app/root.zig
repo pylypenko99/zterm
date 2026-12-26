@@ -293,7 +293,7 @@ pub const State = struct {
     pub fn init(gpa: std.mem.Allocator, cfg: Config) !State {
         var term = try Terminal.init(gpa, cfg.cols, cfg.lines, cfg.history);
         const light = cfg.colors_light orelse core.palette.lightDefault();
-        const is_dark = cfg.modules.theme.mode == .dark;
+        const is_dark = cfg.modules.theme.mode != .light;
         term.is_dark = is_dark;
         term.base_colors = if (is_dark) cfg.colors else light;
         term.colors = term.base_colors;
@@ -1917,6 +1917,97 @@ test "theme picker live preview/apply/revert and profile picker Enter/Shift+Ente
     s.keyEvent(.enter, null, .{ .shift = true }, .press, &fx);
     try std.testing.expectEqualStrings("ssh", fx.profileLaunch().?);
     try std.testing.expect(fx.profile_launch_window);
+}
+
+fn hexVal(b: u8) ?u8 {
+    return switch (b) {
+        '0'...'9' => b - '0',
+        'a'...'f' => b - 'a' + 10,
+        'A'...'F' => b - 'A' + 10,
+        else => null,
+    };
+}
+
+fn needsShellQuote(s: []const u8) bool {
+    if (s.len == 0) return true;
+    for (s) |b| {
+        if (b <= ' ' or b == 0x7f) return true;
+        switch (b) {
+            '\'', '"', '\\', '`', '$', '&', '|', ';', '(', ')', '<', '>', '*', '?', '[', ']', '{', '}', '~', '#', '!' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Parses a `text/uri-list` drag-and-drop payload into space-separated POSIX shell-safe paths/URIs.
+pub fn formatDroppedUriList(gpa: std.mem.Allocator, raw: []const u8, out: *std.ArrayList(u8)) !void {
+    var item: std.ArrayList(u8) = .empty;
+    defer item.deinit(gpa);
+    var count: usize = 0;
+
+    var it = std.mem.splitAny(u8, raw, "\r\n");
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t");
+        if (line.len == 0 or line[0] == '#') continue;
+
+        item.clearRetainingCapacity();
+        if (std.mem.startsWith(u8, line, "file://")) {
+            const after = line["file://".len..];
+            const path_enc = if (std.mem.findScalar(u8, after, '/')) |slash| after[slash..] else after;
+            var i: usize = 0;
+            while (i < path_enc.len) : (i += 1) {
+                if (path_enc[i] == '%' and i + 2 < path_enc.len) {
+                    if (hexVal(path_enc[i + 1])) |hi| {
+                        if (hexVal(path_enc[i + 2])) |lo| {
+                            try item.append(gpa, (hi << 4) | lo);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                try item.append(gpa, path_enc[i]);
+            }
+        } else {
+            try item.appendSlice(gpa, line);
+        }
+
+        if (count > 0) try out.append(gpa, ' ');
+        count += 1;
+        if (needsShellQuote(item.items)) {
+            try out.append(gpa, '\'');
+            for (item.items) |b| {
+                if (b == '\'') {
+                    try out.appendSlice(gpa, "'\\''");
+                } else {
+                    try out.append(gpa, b);
+                }
+            }
+            try out.append(gpa, '\'');
+        } else {
+            try out.appendSlice(gpa, item.items);
+        }
+    }
+}
+
+test "formatDroppedUriList parses file URIs, comments, quotes, and URLs" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try formatDroppedUriList(gpa, "file:///tmp/hello%20world.txt\r\n", &out);
+    try std.testing.expectEqualStrings("'/tmp/hello world.txt'", out.items);
+
+    out.clearRetainingCapacity();
+    try formatDroppedUriList(
+        gpa,
+        "# comment\r\nfile://localhost/home/user/it's%20ok.zig\r\n\r\nfile:///tmp/plain.txt\nhttps://example.com/a?b=1\r\n",
+        &out,
+    );
+    try std.testing.expectEqualStrings(
+        "'/home/user/it'\\''s ok.zig' /tmp/plain.txt 'https://example.com/a?b=1'",
+        out.items,
+    );
 }
 
 test {

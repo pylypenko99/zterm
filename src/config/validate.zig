@@ -242,7 +242,7 @@ const Ctx = struct {
             ctx.checkUnknown(tbl, prefix, &.{ "primary", "cursor", "vi_mode_cursor", "selection", "normal", "bright", "dim", "indexed_colors", "search", "tabs", "pane", "palette" });
         } else {
             ctx.checkUnknown(tbl, prefix, &.{ "theme", "scheme", "light_scheme", "light", "draw_bold_text_with_bright_colors", "primary", "cursor", "vi_mode_cursor", "selection", "normal", "bright", "dim", "indexed_colors", "search", "tabs", "pane", "palette" });
-            ctx.checkEnum(tbl, "theme", "colors.theme", &.{ "dark", "light" });
+            ctx.checkEnum(tbl, "theme", "colors.theme", &.{ "dark", "light", "auto" });
             ctx.checkString(tbl, "scheme", "colors.scheme", true);
             ctx.checkString(tbl, "light_scheme", "colors.light_scheme", true);
             ctx.checkBool(tbl, "draw_bold_text_with_bright_colors", "colors.draw_bold_text_with_bright_colors");
@@ -414,8 +414,8 @@ const Ctx = struct {
             ctx.checkIntRange(t, "split_gap", "modules.mux.split_gap", 0, 24);
         }
         if (ctx.expectTable(mt, "shell_integration", "modules.shell_integration")) |t| {
-            ctx.checkUnknown(t, "modules.shell_integration", &.{ "enabled", "prompt_jumps", "copy_last_output", "pipe_pager" });
-            for ([_][]const u8{ "enabled", "prompt_jumps", "copy_last_output" }) |k| ctx.checkBool(t, k, k);
+            ctx.checkUnknown(t, "modules.shell_integration", &.{ "enabled", "prompt_jumps", "copy_last_output", "pipe_pager", "auto_inject" });
+            for ([_][]const u8{ "enabled", "prompt_jumps", "copy_last_output", "auto_inject" }) |k| ctx.checkBool(t, k, k);
             ctx.checkString(t, "pipe_pager", "modules.shell_integration.pipe_pager", false);
         }
         if (ctx.expectTable(mt, "notifications", "modules.notifications")) |t| {
@@ -456,7 +456,7 @@ const Ctx = struct {
         if (ctx.expectTable(mt, "theme", "modules.theme")) |t| {
             ctx.checkUnknown(t, "modules.theme", &.{ "enabled", "mode", "color_scheme_reporting" });
             ctx.checkBool(t, "enabled", "modules.theme.enabled");
-            ctx.checkEnum(t, "mode", "modules.theme.mode", &.{ "dark", "light" });
+            ctx.checkEnum(t, "mode", "modules.theme.mode", &.{ "dark", "light", "auto" });
             ctx.checkBool(t, "color_scheme_reporting", "modules.theme.color_scheme_reporting");
         }
         if (ctx.expectTable(mt, "ipc", "modules.ipc")) |t| {
@@ -599,10 +599,11 @@ const Ctx = struct {
             ctx.checkString(t, "session_file", "general.session_file", false);
         }
         if (ctx.expectTable(root_tbl, "terminal", "terminal")) |t| {
-            ctx.checkUnknown(t, "terminal", &.{ "shell", "confirm_multiline_paste", "osc52" });
+            ctx.checkUnknown(t, "terminal", &.{ "shell", "confirm_multiline_paste", "osc52", "term" });
             ctx.checkCommand(t, "shell", "terminal.shell");
             ctx.checkBool(t, "confirm_multiline_paste", "terminal.confirm_multiline_paste");
             ctx.checkEnum(t, "osc52", "terminal.osc52", &.{ "Disabled", "OnlyCopy", "OnlyPaste", "CopyPaste" });
+            ctx.checkString(t, "term", "terminal.term", true);
         }
         if (ctx.expectTable(root_tbl, "paste", "paste")) |t| {
             ctx.checkUnknown(t, "paste", &.{"confirm_multiline"});

@@ -44,7 +44,8 @@ const usage_text =
     \\      --opacity-cells          Apply opacity to non-default cell backgrounds
     \\      --blur                   Enable Wayland background blur
     \\      --renderer=MODE          Renderer backend: shm, gpu, or auto
-    \\      --theme=THEME            Initial theme: dark or light
+    \\      --theme=THEME            Initial theme: dark, light, or auto
+    \\  -d, --working-directory=DIR  Initial working directory
     \\  -W, --window-size-chars=CxL  Initial window size (e.g. 100x30)
     \\      --history=N              Scrollback history line count
     \\      --latency-log            Log key-to-screen latency samples to stderr
@@ -248,6 +249,7 @@ pub fn main(init: std.process.Init) !void {
     var force_flag = false;
     var cfg_override: ?[]const u8 = null;
     var shell_override: ?[]const u8 = null;
+    var wd_override: ?[]const u8 = null;
     var opacity_cells_override: ?bool = null;
     var cmd: std.ArrayList([]const u8) = .empty;
 
@@ -348,7 +350,12 @@ pub fn main(init: std.process.Init) !void {
             opts.blur = true;
         } else if (std.mem.startsWith(u8, a, "--theme=")) {
             const th = a["--theme=".len..];
-            if (std.mem.eql(u8, th, "light")) opts.theme = .light else if (std.mem.eql(u8, th, "dark")) opts.theme = .dark;
+            if (std.mem.eql(u8, th, "light")) opts.theme = .light else if (std.mem.eql(u8, th, "dark")) opts.theme = .dark else if (std.mem.eql(u8, th, "auto")) opts.theme = .auto;
+        } else if (std.mem.startsWith(u8, a, "--working-directory=")) {
+            wd_override = a["--working-directory=".len..];
+        } else if ((std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--working-directory")) and i + 1 < args.len) {
+            i += 1;
+            wd_override = args[i];
         } else if (std.mem.startsWith(u8, a, "--config=")) {
             cfg_override = a["--config=".len..];
         } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
@@ -412,10 +419,10 @@ pub fn main(init: std.process.Init) !void {
                 server.writeAll(2, msg) catch {};
                 std.process.exit(1);
             }
-            const code = try server.runAttachClient(gpa, sp, sname, cmd.items, init.environ_map);
+            const code = try server.runAttachClientWithCwd(gpa, sp, sname, wd_override, cmd.items, init.environ_map);
             std.process.exit(code);
         }
-        const code = try server.runClientWithProfile(gpa, sp, profile_name, cmd.items, init.environ_map);
+        const code = try server.runClientWithOptions(gpa, sp, profile_name, wd_override, cmd.items, init.environ_map);
         std.process.exit(code);
     }
 
@@ -459,6 +466,9 @@ pub fn main(init: std.process.Init) !void {
         cfg.theme = t;
         cfg.modules.theme.mode = t;
     }
+    if (wd_override) |wd| {
+        cfg.cwd = wd;
+    }
 
     const has_command = cmd.items.len > 0;
     const selected_prof: ?*const config.Profile = if (!opts.server_mode) blk: {
@@ -495,7 +505,7 @@ pub fn main(init: std.process.Init) !void {
         const has_wl = init.environ_map.get("WAYLAND_DISPLAY") != null or init.environ_map.get("WAYLAND_SOCKET") != null;
         if (has_wl and !should_restore) {
             const argv = if (has_command) cmd.items else if (selected_prof) |pr| (pr.shell orelse cfg.shell) else cfg.shell;
-            const cwd = if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
+            const cwd = wd_override orelse if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
             const prof_env: []const [2][]const u8 = if (selected_prof) |pr| pr.env else &.{};
             early_spawn_ns = wl_util.nowNs();
             pre_pty = wl_window.Window.spawnStandalonePty(
@@ -504,6 +514,8 @@ pub fn main(init: std.process.Init) !void {
                 pre_socket_path,
                 cfg.env,
                 prof_env,
+                cfg.term,
+                cfg.modules.shell_integration.enabled and cfg.modules.shell_integration.auto_inject,
                 argv,
                 cwd,
                 opts.cols orelse cfg.cols,
@@ -532,7 +544,7 @@ pub fn main(init: std.process.Init) !void {
         const pty_to_take = pre_pty;
         pre_pty = null;
         const win = if (selected_prof) |pr|
-            try app.createWindowWithProfileAndPrePty(pr, if (has_command) cmd.items else null, null, pty_to_take, early_spawn_ns)
+            try app.createWindowWithProfileAndPrePty(pr, if (has_command) cmd.items else null, wd_override, pty_to_take, early_spawn_ns)
         else
             try app.createWindowWithPrePty(if (has_command) cmd.items else cfg.shell, cfg.cwd, pty_to_take, early_spawn_ns);
         win.runs_command = has_command;

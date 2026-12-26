@@ -364,6 +364,16 @@ pub const Window = struct {
         return w.findPane(w.workspace.activePane()) orelse w.panes.items[0];
     }
 
+    pub fn paneAt(w: *Window, px: i32, py: i32) ?*Pane {
+        for (w.pane_rects.items) |pr| {
+            const r = pr.rect;
+            if (px >= r.x and py >= r.y and px < r.x + r.w and py < r.y + r.h) {
+                return w.findPane(pr.id);
+            }
+        }
+        return null;
+    }
+
     pub fn tabBarH(w: *const Window) i32 {
         return switch (w.cfg.modules.mux.show_tab_bar) {
             .never => 0,
@@ -400,12 +410,69 @@ pub const Window = struct {
         return .{ pw, ph };
     }
 
+    fn fileExists(gpa: std.mem.Allocator, path: []const u8) bool {
+        const pz = gpa.dupeSentinel(u8, path, 0) catch return false;
+        defer gpa.free(pz);
+        const rc = linux.faccessat(linux.AT.FDCWD, pz.ptr, linux.R_OK, 0);
+        return linux.errno(rc) == .SUCCESS;
+    }
+
+    fn findShellIntegrationDir(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]u8 {
+        if (env.get("ZTERM_RESOURCES_DIR")) |rd| if (rd.len > 0) {
+            const p = std.fmt.allocPrint(gpa, "{s}/shell-integration", .{rd}) catch return null;
+            const probe = std.fmt.allocPrint(gpa, "{s}/zterm.bash", .{p}) catch {
+                gpa.free(p);
+                return null;
+            };
+            defer gpa.free(probe);
+            if (fileExists(gpa, probe)) return p;
+            gpa.free(p);
+        };
+        const fixed = [_][]const u8{
+            "/usr/share/zterm/shell-integration",
+            "/usr/local/share/zterm/shell-integration",
+        };
+        for (fixed) |dir| {
+            const probe = std.fmt.allocPrint(gpa, "{s}/zterm.bash", .{dir}) catch continue;
+            defer gpa.free(probe);
+            if (fileExists(gpa, probe)) return gpa.dupe(u8, dir) catch null;
+        }
+        if (env.get("HOME")) |home| if (home.len > 0) {
+            const p = std.fmt.allocPrint(gpa, "{s}/.local/share/zterm/shell-integration", .{home}) catch return null;
+            const probe = std.fmt.allocPrint(gpa, "{s}/zterm.bash", .{p}) catch {
+                gpa.free(p);
+                return null;
+            };
+            defer gpa.free(probe);
+            if (fileExists(gpa, probe)) return p;
+            gpa.free(p);
+        };
+        var exe_buf: [4096]u8 = undefined;
+        const rc = linux.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
+        if (linux.errno(rc) == .SUCCESS and rc > 0) {
+            const exe = exe_buf[0..rc];
+            if (std.fs.path.dirname(exe)) |bin_dir| {
+                const cand = std.fmt.allocPrint(gpa, "{s}/../../extra/shell-integration", .{bin_dir}) catch return null;
+                const probe = std.fmt.allocPrint(gpa, "{s}/zterm.bash", .{cand}) catch {
+                    gpa.free(cand);
+                    return null;
+                };
+                defer gpa.free(probe);
+                if (fileExists(gpa, probe)) return cand;
+                gpa.free(cand);
+            }
+        }
+        return null;
+    }
+
     pub fn spawnStandalonePty(
         gpa: std.mem.Allocator,
         env: *const std.process.Environ.Map,
         socket_path: ?[]const u8,
         cfg_env: []const [2][]const u8,
         prof_env: []const [2][]const u8,
+        term_name: []const u8,
+        auto_inject_shell: bool,
         argv: []const []const u8,
         cwd: ?[]const u8,
         cols: usize,
@@ -413,13 +480,55 @@ pub const Window = struct {
     ) !Pty {
         var extra: std.ArrayList([2][]const u8) = .empty;
         defer extra.deinit(gpa);
-        try extra.append(gpa, .{ "TERM", "xterm-256color" });
+        var owned_strs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_strs.items) |s| gpa.free(s);
+            owned_strs.deinit(gpa);
+        }
+        var mod_argv: std.ArrayList([]const u8) = .empty;
+        defer mod_argv.deinit(gpa);
+
+        try extra.append(gpa, .{ "TERM", if (term_name.len > 0) term_name else "xterm-256color" });
         try extra.append(gpa, .{ "COLORTERM", "truecolor" });
         try extra.append(gpa, .{ "TERM_PROGRAM", "zterm" });
         if (socket_path) |sp| try extra.append(gpa, .{ "ZTERM_LISTEN_SOCKET", sp });
+
+        var effective_argv = argv;
+        if (auto_inject_shell and argv.len == 1) {
+            if (findShellIntegrationDir(gpa, env)) |si_dir| {
+                defer gpa.free(si_dir);
+                const base = std.fs.path.basename(argv[0]);
+                if (std.mem.eql(u8, base, "bash")) {
+                    const script = try std.fmt.allocPrint(gpa, "{s}/zterm.bash", .{si_dir});
+                    try owned_strs.append(gpa, script);
+                    try extra.append(gpa, .{ "ZTERM_SHELL_INTEGRATION", "1" });
+                    try extra.append(gpa, .{ "ZTERM_BASH_INJECT", "1" });
+                    try mod_argv.appendSlice(gpa, &.{ argv[0], "--init-file", script });
+                    effective_argv = mod_argv.items;
+                } else if (std.mem.eql(u8, base, "zsh")) {
+                    const zdot = try std.fmt.allocPrint(gpa, "{s}/zsh", .{si_dir});
+                    const script = try std.fmt.allocPrint(gpa, "{s}/zterm.zsh", .{si_dir});
+                    try owned_strs.append(gpa, zdot);
+                    try owned_strs.append(gpa, script);
+                    try extra.append(gpa, .{ "ZTERM_SHELL_INTEGRATION", "1" });
+                    try extra.append(gpa, .{ "ZTERM_SHELL_INTEGRATION_SCRIPT", script });
+                    if (env.get("ZDOTDIR")) |orig_zd| {
+                        try extra.append(gpa, .{ "ZTERM_ORIG_ZDOTDIR", orig_zd });
+                    }
+                    try extra.append(gpa, .{ "ZDOTDIR", zdot });
+                } else if (std.mem.eql(u8, base, "fish")) {
+                    const init_cmd = try std.fmt.allocPrint(gpa, "source '{s}/zterm.fish'", .{si_dir});
+                    try owned_strs.append(gpa, init_cmd);
+                    try extra.append(gpa, .{ "ZTERM_SHELL_INTEGRATION", "1" });
+                    try mod_argv.appendSlice(gpa, &.{ argv[0], "--init-command", init_cmd });
+                    effective_argv = mod_argv.items;
+                }
+            }
+        }
+
         for (cfg_env) |e| try extra.append(gpa, e);
         for (prof_env) |e| try extra.append(gpa, e);
-        return Pty.spawnWithEnv(gpa, env, extra.items, argv, cwd, cols, lines);
+        return Pty.spawnWithEnv(gpa, env, extra.items, effective_argv, cwd, cols, lines);
     }
 
     pub fn spawnPane(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, cols: usize, lines: usize) !*Pane {
@@ -465,7 +574,19 @@ pub const Window = struct {
                 try merged.append(w.gpa, kv);
             }
             break :blk try Pty.spawnRawEnv(w.gpa, merged.items, argv, cwd, cols, lines);
-        } else try Window.spawnStandalonePty(w.gpa, w.app.env, w.app.socket_path, pcfg.env, prof_env, argv, cwd, cols, lines);
+        } else try Window.spawnStandalonePty(
+            w.gpa,
+            w.app.env,
+            w.app.socket_path,
+            pcfg.env,
+            prof_env,
+            pcfg.term,
+            pcfg.modules.shell_integration.enabled and pcfg.modules.shell_integration.auto_inject,
+            argv,
+            cwd,
+            cols,
+            lines,
+        );
         errdefer _ = pty.close();
 
         var state = try appmod.State.init(w.gpa, pcfg);
@@ -965,10 +1086,14 @@ pub const Window = struct {
     }
 
     pub fn newTab(w: *Window, argv: ?[]const []const u8) void {
+        w.newTabWithCwd(argv, null);
+    }
+
+    pub fn newTabWithCwd(w: *Window, argv: ?[]const []const u8, cwd_override: ?[]const u8) void {
         w.clearDrags();
         const cmd = argv orelse w.cfg.shell;
         const ap = w.activePane();
-        const p = w.spawnPane(cmd, w.cfg.cwd, null, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
+        const p = w.spawnPane(cmd, cwd_override orelse w.cfg.cwd, null, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
         w.workspace.newTab(p.id) catch {
             w.discardSpawnedPane(p);
             return;
@@ -978,9 +1103,13 @@ pub const Window = struct {
     }
 
     pub fn newTabWithProfile(w: *Window, prof: *const config.Profile, argv_override: ?[]const []const u8) void {
+        w.newTabWithProfileAndCwd(prof, argv_override, null);
+    }
+
+    pub fn newTabWithProfileAndCwd(w: *Window, prof: *const config.Profile, argv_override: ?[]const []const u8, cwd_override: ?[]const u8) void {
         w.clearDrags();
         const cmd = argv_override orelse prof.shell orelse w.cfg.shell;
-        const cwd = prof.cwd orelse w.cfg.cwd;
+        const cwd = cwd_override orelse prof.cwd orelse w.cfg.cwd;
         const ap = w.activePane();
         const p = w.spawnPaneWithProfileEnv(cmd, cwd, null, prof.env, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
         w.workspace.newTab(p.id) catch {
@@ -993,11 +1122,15 @@ pub const Window = struct {
     }
 
     pub fn splitPane(w: *Window, dir: mux.SplitDir) void {
+        w.splitPaneWithCwd(dir, null);
+    }
+
+    pub fn splitPaneWithCwd(w: *Window, dir: mux.SplitDir, cwd_override: ?[]const u8) void {
         w.clearDrags();
         const ap = w.activePane();
         const cols = if (dir == .horizontal) @max(2, ap.state.term.main.cols / 2) else ap.state.term.main.cols;
         const lines = if (dir == .vertical) @max(1, ap.state.term.main.lines / 2) else ap.state.term.main.lines;
-        const p = w.spawnPane(w.cfg.shell, w.cfg.cwd, null, cols, lines) catch return;
+        const p = w.spawnPane(w.cfg.shell, cwd_override orelse w.cfg.cwd, null, cols, lines) catch return;
         w.workspace.split(dir, p.id) catch {
             w.discardSpawnedPane(p);
             return;

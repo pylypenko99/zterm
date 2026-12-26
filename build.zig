@@ -104,6 +104,10 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .{ .xml = "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml", .name = "viewporter" },
         .{ .xml = "/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml", .name = "text-input-unstable-v3" },
         .{ .xml = "/usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml", .name = "ext-background-effect-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml", .name = "cursor-shape-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/unstable/tablet/tablet-unstable-v2.xml", .name = "tablet-unstable-v2" },
+        .{ .xml = "/usr/share/wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml", .name = "xdg-activation-v1" },
+        .{ .xml = "/usr/share/wayland-protocols/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml", .name = "xdg-toplevel-icon-v1" },
     };
 
     const bindings = b.addTranslateC(.{
@@ -218,6 +222,14 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const server_tests = b.addTest(.{ .name = "test-linux-server", .root_module = server_test_mod });
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
+
+    const portal_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/portal_theme.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    const portal_tests = b.addTest(.{ .name = "test-linux-portal-theme", .root_module = portal_test_mod });
+    test_step.dependOn(&b.addRunArtifact(portal_tests).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

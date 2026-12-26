@@ -342,6 +342,10 @@ pub fn runClient(gpa: std.mem.Allocator, path: []const u8, argv: []const []const
 }
 
 pub fn runClientWithProfile(gpa: std.mem.Allocator, path: []const u8, profile: ?[]const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
+    return runClientWithOptions(gpa, path, profile, null, argv, env);
+}
+
+pub fn runClientWithOptions(gpa: std.mem.Allocator, path: []const u8, profile: ?[]const u8, cwd_override: ?[]const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
     const fd_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.Socket;
     const fd: linux.fd_t = @intCast(fd_rc);
@@ -360,8 +364,12 @@ pub fn runClientWithProfile(gpa: std.mem.Allocator, path: []const u8, profile: ?
     }
 
     var cwd_buf: [4096]u8 = undefined;
-    const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
-    const cwd: ?[]const u8 = if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
+    const cwd: ?[]const u8 = if (cwd_override) |co|
+        co
+    else blk: {
+        const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
+        break :blk if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
+    };
 
     try appendU32(&out, gpa, if (cwd != null) 1 else 0);
     try appendU32(&out, gpa, @intCast(argv.len));
@@ -378,6 +386,10 @@ pub fn runClientWithProfile(gpa: std.mem.Allocator, path: []const u8, profile: ?
 }
 
 pub fn runAttachClient(gpa: std.mem.Allocator, path: []const u8, name: []const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
+    return runAttachClientWithCwd(gpa, path, name, null, argv, env);
+}
+
+pub fn runAttachClientWithCwd(gpa: std.mem.Allocator, path: []const u8, name: []const u8, cwd_override: ?[]const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
     if (!isValidSessionName(name)) return error.InvalidSessionName;
     const fd_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.Socket;
@@ -395,8 +407,12 @@ pub fn runAttachClient(gpa: std.mem.Allocator, path: []const u8, name: []const u
     try appendStr(&out, gpa, name);
 
     var cwd_buf: [4096]u8 = undefined;
-    const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
-    const cwd: ?[]const u8 = if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
+    const cwd: ?[]const u8 = if (cwd_override) |co|
+        co
+    else blk: {
+        const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
+        break :blk if (linux.errno(cwd_rc) == .SUCCESS) std.mem.sliceTo(&cwd_buf, 0) else null;
+    };
 
     try appendU32(&out, gpa, if (cwd != null) 1 else 0);
     try appendU32(&out, gpa, @intCast(argv.len));

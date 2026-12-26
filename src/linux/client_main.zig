@@ -16,6 +16,7 @@ const usage_text =
     \\      --profile=NAME         Launch using named [profiles.NAME]
     \\      --attach=NAME          Attach to (or create) named persistent session
     \\      --session-name=NAME    Alias for --attach=NAME
+    \\  -d, --working-directory=D  Initial working directory
     \\  -e, --                     Execute remaining arguments as command
     \\
 ;
@@ -57,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
     var sock: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
     var attach_name: ?[]const u8 = null;
+    var wd_override: ?[]const u8 = null;
     var cmd: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
@@ -94,6 +96,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--session-name") and i + 1 < args.len) {
             i += 1;
             attach_name = args[i];
+        } else if (std.mem.startsWith(u8, a, "--working-directory=")) {
+            wd_override = a["--working-directory=".len..];
+        } else if ((std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--working-directory")) and i + 1 < args.len) {
+            i += 1;
+            wd_override = args[i];
         } else {
             try cmd.append(arena, a);
             while (i + 1 < args.len) {
@@ -112,9 +119,9 @@ pub fn main(init: std.process.Init) !void {
             server.writeAll(2, msg) catch {};
             std.process.exit(1);
         }
-        const code = try server.runAttachClient(gpa, sp, sname, cmd.items, init.environ_map);
+        const code = try server.runAttachClientWithCwd(gpa, sp, sname, wd_override, cmd.items, init.environ_map);
         std.process.exit(code);
     }
-    const code = try server.runClientWithProfile(gpa, sp, profile_name, cmd.items, init.environ_map);
+    const code = try server.runClientWithOptions(gpa, sp, profile_name, wd_override, cmd.items, init.environ_map);
     std.process.exit(code);
 }

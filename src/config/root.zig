@@ -94,6 +94,7 @@ pub const Config = struct {
     draw_bold_with_bright: bool = false,
     hide_mouse_when_typing: bool = false,
     osc52: core.terminal.Osc52Policy = .only_copy,
+    term: []const u8 = "xterm-256color",
     copy_on_select: bool = false,
     confirm_multiline_paste: bool = true,
     notify_threshold_sec: u32 = 10,
@@ -475,6 +476,9 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
     if (v.boolAt("selection.save_to_clipboard")) |b| cfg.copy_on_select = b;
     if (v.str("selection.semantic_escape_chars")) |s| cfg.separators = s;
     if (v.boolAt("terminal.confirm_multiline_paste")) |b| cfg.confirm_multiline_paste = b;
+    if (v.str("terminal.term")) |s| if (s.len > 0) {
+        cfg.term = s;
+    };
     if (v.str("terminal.osc52")) |s| {
         if (std.mem.eql(u8, s, "Disabled")) {
             cfg.osc52 = .disabled;
@@ -498,7 +502,7 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
     if (int(u32, v, "notifications.threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
     const explicit_theme = v.str("colors.theme");
     if (explicit_theme) |s| {
-        if (std.mem.eql(u8, s, "light")) cfg.theme = .light else if (std.mem.eql(u8, s, "dark")) cfg.theme = .dark;
+        if (std.mem.eql(u8, s, "light")) cfg.theme = .light else if (std.mem.eql(u8, s, "dark")) cfg.theme = .dark else if (std.mem.eql(u8, s, "auto")) cfg.theme = .auto;
     }
     if (v.boolAt("general.live_config_reload")) |b| cfg.live_reload = b;
     if (v.boolAt("general.save_session")) |b| cfg.save_session = b;
@@ -1146,6 +1150,25 @@ test "remaining alacritty.toml compatibility options parse cleanly" {
     try std.testing.expectEqual(palette.hex(0x111111), cfg.colors.vi_cursor_text.?);
     try std.testing.expectEqual(palette.hex(0x550000), cfg.colors.dim[1].?);
     try std.testing.expectEqual(palette.hex(0x000055), cfg.colors.dim[4].?);
+}
+
+test "auto theme, terminal.term, and shell_integration.auto_inject" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[terminal]
+        \\term = "zterm-direct"
+        \\[colors]
+        \\theme = "auto"
+        \\[modules.shell_integration]
+        \\auto_inject = true
+    };
+    const cfg = try fromTomlTest(arena, try p.parse());
+    try std.testing.expectEqualStrings("zterm-direct", cfg.term);
+    try std.testing.expectEqual(Theme.auto, cfg.theme);
+    try std.testing.expectEqual(Theme.auto, cfg.modules.theme.mode);
+    try std.testing.expect(cfg.modules.shell_integration.auto_inject);
 }
 
 test {

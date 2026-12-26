@@ -21,3 +21,6 @@
 #include "viewporter-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
