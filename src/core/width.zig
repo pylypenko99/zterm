@@ -38,6 +38,33 @@ const wide = [_]Range{
     .{ 0x30000, 0x3FFFD },
 };
 
+/// 2-bit packed width table for all BMP codepoints (0x0000..0xFFFF).
+/// Default width is 1 (0b01010101 = 0x55).
+const bmp: [16384]u8 = blk: {
+    @setEvalBranchQuota(200_000);
+    var t: [16384]u8 = @splat(0x55);
+    // Apply `wide` first, then `zero` so overlapping zero-width marks win.
+    for (wide) |r| {
+        if (r[0] >= 0x10000) break;
+        const end = @min(r[1], 0xFFFF);
+        var cp: u32 = r[0];
+        while (cp <= end) : (cp += 1) {
+            const shift: u3 = @intCast((cp & 3) * 2);
+            t[cp >> 2] = (t[cp >> 2] & ~(@as(u8, 3) << shift)) | (@as(u8, 2) << shift);
+        }
+    }
+    for (zero) |r| {
+        if (r[0] >= 0x10000) break;
+        const end = @min(r[1], 0xFFFF);
+        var cp: u32 = r[0];
+        while (cp <= end) : (cp += 1) {
+            const shift: u3 = @intCast((cp & 3) * 2);
+            t[cp >> 2] &= ~(@as(u8, 3) << shift);
+        }
+    }
+    break :blk t;
+};
+
 fn contains(table: []const Range, cp: u21) bool {
     var lo: usize = 0;
     var hi: usize = table.len;
@@ -52,7 +79,14 @@ fn contains(table: []const Range, cp: u21) bool {
     return false;
 }
 
-pub fn of(cp: u21) u2 {
+pub inline fn of(cp: u21) u2 {
+    if (cp < 0x10000) return @truncate(bmp[cp >> 2] >> @intCast((cp & 3) * 2));
+    if (contains(&zero, cp)) return 0;
+    return if (contains(&wide, cp)) 2 else 1;
+}
+
+/// Reference binary-search implementation used by tests.
+pub fn ofRef(cp: u21) u2 {
     if (cp < 0x300) return 1;
     if (contains(&zero, cp)) return 0;
     if (cp < 0x1100) return 1;

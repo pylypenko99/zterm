@@ -70,7 +70,7 @@ pub const Selection = struct {
     fn wordEdge(g: *const Grid, from: Point, separators: []const u8, forward: bool) Point {
         var p = from;
         if (p.row < g.evicted or p.row >= g.evicted + g.len) return p;
-        if (isSeparator(g.abs(@intCast(p.row - g.evicted)).cells[p.x], separators)) return p;
+        if (isSeparator(g.abs(@intCast(p.row - g.evicted)).cellAt(p.x), separators)) return p;
         while (true) {
             var n = p;
             if (forward) {
@@ -83,7 +83,7 @@ pub const Selection = struct {
                 if (p.row == g.evicted or !wrapped(g, p.row - 1)) return p;
                 n = .{ .row = p.row - 1, .x = g.cols - 1 };
             } else n.x -= 1;
-            if (isSeparator(g.abs(@intCast(n.row - g.evicted)).cells[n.x], separators)) return p;
+            if (isSeparator(g.abs(@intCast(n.row - g.evicted)).cellAt(n.x), separators)) return p;
             p = n;
         }
     }

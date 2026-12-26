@@ -63,13 +63,14 @@ pub fn build(b: *std.Build) void {
     for (tests(b, linux)) |t| linux_step.dependOn(&b.addInstallArtifact(t, .{}).step);
 }
 
-fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [3]*std.Build.Step.Compile {
+fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [4]*std.Build.Step.Compile {
     const s = Shared.init(b, target, .safe);
     const core_tests = b.createModule(.{ .root_source_file = b.path("src/core/tests.zig"), .target = target, .optimize = .safe });
     return .{
         b.addTest(.{ .name = "test-core", .root_module = core_tests }),
         b.addTest(.{ .name = "test-input", .root_module = s.input }),
         b.addTest(.{ .name = "test-config", .root_module = s.config }),
+        b.addTest(.{ .name = "test-render", .root_module = s.render }),
     };
 }
 

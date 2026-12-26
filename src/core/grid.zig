@@ -1,4 +1,5 @@
-//! Screen plus scrollback, stored as one ring of rows. Scrolling never copies cells.
+//! Active screen (L2-hot contiguous cells) plus compact FIFO scrollback chunks.
+//! Scrolling rotates the small screen ring instead of copying cells.
 const std = @import("std");
 const Cell = @import("cell.zig").Cell;
 
@@ -14,6 +15,10 @@ pub const Row = struct {
     /// Shell integration (OSC 133).
     mark: Mark = .none,
 
+    pub inline fn cellAt(r: *const Row, x: usize) Cell {
+        return if (x < r.cells.len) r.cells[x] else .{};
+    }
+
     pub fn touch(r: *Row, end: usize) void {
         r.used = @max(r.used, end);
     }
@@ -21,7 +26,7 @@ pub const Row = struct {
     /// Resets the row to `blank` cells and clears its attributes.
     fn clear(r: *Row, blank: Cell) void {
         if (blank.isDefault()) {
-            // Measured: clearing a mostly used row whole is about twice as fast as clearing a part of it.
+            // Measured: clearing a mostly used row whole is faster than clearing a part of it.
             @memset(if (r.used * 2 > r.cells.len) r.cells else r.cells[0..r.used], blank);
             r.* = .{ .cells = r.cells };
         } else {
@@ -33,149 +38,330 @@ pub const Row = struct {
 
 pub const Pos = struct { x: usize = 0, y: usize = 0 };
 
+const Chunk = struct {
+    data: []Cell,
+    used: usize = 0,
+    rows: usize = 0,
+};
+
 pub const Grid = struct {
     gpa: std.mem.Allocator,
     cols: usize,
     lines: usize,
     max_history: usize,
-    /// Power-of-two sized.
-    ring: []Row,
-    head: usize = 0,
+    /// Power-of-two ring holding the active screen rows.
+    screen_ring: []Row,
+    screen_head: usize = 0,
+    /// Single contiguous allocation backing all active screen rows.
+    screen_cells: []Cell,
+    /// Power-of-two ring holding scrollback row descriptors (lazy).
+    hist_ring: []Row = &.{},
+    hist_head: usize = 0,
+    hist_len: usize = 0,
+    /// Power-of-two ring holding compact scrollback cell chunks (lazy).
+    chunks: []Chunk = &.{},
+    chunk_head: usize = 0,
+    chunk_len: usize = 0,
+    /// Recycled chunk to avoid alloc/free churn in steady-state scrolling.
+    spare_chunk: ?[]Cell = null,
+    /// Total rows currently in history + active screen (`hist_len + lines`).
     len: usize = 0,
     /// Rows dropped from the top so far: `evicted + index` identifies a row for its lifetime.
     evicted: u64 = 0,
-    slabs: std.ArrayList([]Cell) = .empty,
-    slab_used: usize = 0,
-    spare: std.ArrayList([]Cell) = .empty,
 
-    const slab_rows = 64;
+    const chunk_cells: usize = 4096;
 
-    pub fn init(gpa: std.mem.Allocator, cols: usize, lines: usize, max_history: usize) !Grid {
-        var g = try initEmpty(gpa, cols, lines, max_history);
-        errdefer g.deinit();
-        for (0..g.lines) |_| try g.push(.{});
-        return g;
-    }
-
-    fn initEmpty(gpa: std.mem.Allocator, cols: usize, lines: usize, max_history: usize) !Grid {
-        const l = @max(lines, 1);
+    pub fn init(gpa: std.mem.Allocator, cols_in: usize, lines_in: usize, max_history: usize) !Grid {
+        const cols = @max(cols_in, 2);
+        const lines = @max(lines_in, 1);
+        const ring = try gpa.alloc(Row, try std.math.ceilPowerOfTwo(usize, lines + 1));
+        errdefer gpa.free(ring);
+        const cells = try gpa.alloc(Cell, lines * cols);
+        errdefer gpa.free(cells);
+        @memset(cells, .{});
+        for (0..lines) |i| {
+            ring[i] = .{ .cells = cells[i * cols ..][0..cols] };
+        }
         return .{
             .gpa = gpa,
-            .cols = @max(cols, 2),
-            .lines = l,
+            .cols = cols,
+            .lines = lines,
             .max_history = max_history,
-            .ring = try gpa.alloc(Row, try std.math.ceilPowerOfTwo(usize, l + 1)),
+            .screen_ring = ring,
+            .screen_cells = cells,
+            .len = lines,
         };
     }
 
     pub fn deinit(g: *Grid) void {
-        for (g.slabs.items) |s| g.gpa.free(s);
-        g.slabs.deinit(g.gpa);
-        g.spare.deinit(g.gpa);
-        g.gpa.free(g.ring);
+        if (g.chunks.len > 0) {
+            const mask = g.chunks.len - 1;
+            for (0..g.chunk_len) |i| {
+                g.gpa.free(g.chunks[(g.chunk_head + i) & mask].data);
+            }
+            g.gpa.free(g.chunks);
+        }
+        if (g.spare_chunk) |s| g.gpa.free(s);
+        if (g.hist_ring.len > 0) g.gpa.free(g.hist_ring);
+        g.gpa.free(g.screen_cells);
+        g.gpa.free(g.screen_ring);
     }
 
-    pub fn history(g: *const Grid) usize {
-        return g.len - g.lines;
-    }
-
-    /// Row by index from the oldest scrollback line.
-    pub inline fn abs(g: *const Grid, i: usize) *Row {
-        return &g.ring[(g.head + i) & (g.ring.len - 1)];
+    pub inline fn history(g: *const Grid) usize {
+        return g.hist_len;
     }
 
     /// Row by index inside the active screen.
     pub inline fn row(g: *const Grid, y: usize) *Row {
-        return g.abs(g.len - g.lines + y);
+        return &g.screen_ring[(g.screen_head + y) & (g.screen_ring.len - 1)];
     }
 
-    fn allocCells(g: *Grid) ![]Cell {
-        if (g.spare.pop()) |c| return c;
-        if (g.slabs.items.len == 0 or g.slab_used == slab_rows) {
-            const s = try g.gpa.alloc(Cell, g.cols * slab_rows);
-            errdefer g.gpa.free(s);
-            try g.slabs.append(g.gpa, s);
-            g.slab_used = 0;
-        }
-        const s = g.slabs.items[g.slabs.items.len - 1];
-        defer g.slab_used += 1;
-        return s[g.slab_used * g.cols ..][0..g.cols];
+    /// Row by index from the oldest scrollback line.
+    pub inline fn abs(g: *const Grid, i: usize) *Row {
+        if (i < g.hist_len) return &g.hist_ring[(g.hist_head + i) & (g.hist_ring.len - 1)];
+        return g.row(i - g.hist_len);
     }
 
-    /// Appends a blank row at the bottom, recycling the oldest one when history is full.
-    fn push(g: *Grid, blank: Cell) !void {
-        if (g.len >= g.lines + g.max_history) {
-            var old = g.abs(0).*;
-            g.head = (g.head + 1) & (g.ring.len - 1);
-            g.evicted += 1;
-            old.clear(blank);
-            g.abs(g.len - 1).* = old;
-            return;
+    fn allocChunk(g: *Grid, min_len: usize) ![]Cell {
+        if (g.spare_chunk) |s| {
+            g.spare_chunk = null;
+            if (s.len >= min_len) return s;
+            g.gpa.free(s);
         }
-        if (g.len == g.ring.len) {
-            const bigger = try g.gpa.alloc(Row, g.ring.len * 2);
-            for (0..g.len) |i| bigger[i] = g.abs(i).*;
-            g.gpa.free(g.ring);
-            g.ring = bigger;
-            g.head = 0;
+        return g.gpa.alloc(Cell, min_len);
+    }
+
+    fn releaseChunk(g: *Grid, data: []Cell) void {
+        if (g.spare_chunk == null) {
+            g.spare_chunk = data;
+        } else {
+            g.gpa.free(data);
         }
-        const cells = try g.allocCells();
-        @memset(cells, blank);
-        g.len += 1;
-        g.abs(g.len - 1).* = .{ .cells = cells, .used = if (blank.isDefault()) 0 else cells.len };
+    }
+
+    fn ensureHistRing(g: *Grid) !void {
+        if (g.hist_len < g.hist_ring.len) return;
+        const new_cap = if (g.hist_ring.len == 0)
+            try std.math.ceilPowerOfTwo(usize, @min(@max(g.max_history, 1), 64))
+        else
+            g.hist_ring.len * 2;
+        const bigger = try g.gpa.alloc(Row, new_cap);
+        if (g.hist_len > 0) {
+            const mask = g.hist_ring.len - 1;
+            for (0..g.hist_len) |i| bigger[i] = g.hist_ring[(g.hist_head + i) & mask];
+        }
+        if (g.hist_ring.len > 0) g.gpa.free(g.hist_ring);
+        g.hist_ring = bigger;
+        g.hist_head = 0;
+    }
+
+    fn ensureChunkRing(g: *Grid) !void {
+        if (g.chunk_len < g.chunks.len) return;
+        const new_cap = if (g.chunks.len == 0) 8 else g.chunks.len * 2;
+        const bigger = try g.gpa.alloc(Chunk, new_cap);
+        if (g.chunk_len > 0) {
+            const mask = g.chunks.len - 1;
+            for (0..g.chunk_len) |i| bigger[i] = g.chunks[(g.chunk_head + i) & mask];
+        }
+        if (g.chunks.len > 0) g.gpa.free(g.chunks);
+        g.chunks = bigger;
+        g.chunk_head = 0;
+    }
+
+    fn evictOldest(g: *Grid) void {
+        const hmask = g.hist_ring.len - 1;
+        const old = g.hist_ring[g.hist_head];
+        g.hist_head = (g.hist_head + 1) & hmask;
+        g.hist_len -= 1;
+        g.evicted += 1;
+        g.len = g.hist_len + g.lines;
+        if (old.cells.len > 0) {
+            const cmask = g.chunks.len - 1;
+            const head_chunk = &g.chunks[g.chunk_head];
+            std.debug.assert(@intFromPtr(old.cells.ptr) >= @intFromPtr(head_chunk.data.ptr));
+            std.debug.assert(@intFromPtr(old.cells.ptr) + old.cells.len * @sizeOf(Cell) <= @intFromPtr(head_chunk.data.ptr) + head_chunk.data.len * @sizeOf(Cell));
+            head_chunk.rows -= 1;
+            if (head_chunk.rows == 0) {
+                const data = head_chunk.data;
+                g.chunk_head = (g.chunk_head + 1) & cmask;
+                g.chunk_len -= 1;
+                g.releaseChunk(data);
+            }
+        }
+    }
+
+    fn pushHistory(g: *Grid, r: Row) !void {
+        if (g.hist_len == g.max_history) g.evictOldest();
+        try g.ensureHistRing();
+        const n = @min(r.used, r.cells.len);
+        var stored: []Cell = &.{};
+        if (n > 0) {
+            if (g.chunk_len == 0 or g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)].data.len - g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)].used < n) {
+                try g.ensureChunkRing();
+                const data = try g.allocChunk(@max(g.cols, chunk_cells));
+                const idx = (g.chunk_head + g.chunk_len) & (g.chunks.len - 1);
+                g.chunks[idx] = .{ .data = data };
+                g.chunk_len += 1;
+            }
+            const tail = &g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)];
+            stored = tail.data[tail.used..][0..n];
+            @memcpy(stored, r.cells[0..n]);
+            tail.used += n;
+            tail.rows += 1;
+        }
+        const hidx = (g.hist_head + g.hist_len) & (g.hist_ring.len - 1);
+        g.hist_ring[hidx] = .{
+            .cells = stored,
+            .wrapped = r.wrapped,
+            .dirty = false,
+            .used = n,
+            .mark = r.mark,
+        };
+        g.hist_len += 1;
+        g.len = g.hist_len + g.lines;
     }
 
     pub fn clearRow(g: *Grid, y: usize, blank: Cell) void {
         g.row(y).clear(blank);
     }
 
-    fn swap(g: *Grid, a: usize, b: usize) void {
-        std.mem.swap(Row, g.row(a), g.row(b));
-        g.row(a).dirty = true;
-        g.row(b).dirty = true;
+    /// Rotates rows top..=bot up by `count` without touching history.
+    /// Chooses the smaller side (outside vs inside the region).
+    fn rotateRegionUp(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
+        const ring = g.screen_ring;
+        const mask = ring.len - 1;
+        const outside = top + (g.lines - 1 - bot);
+        const inside = bot - top;
+        if (outside < inside) {
+            for (0..count) |_| {
+                const head = g.screen_head;
+                var recycled = ring[(head + top) & mask];
+                var y = g.lines - 1;
+                while (y > bot) : (y -= 1) {
+                    ring[(head + y + 1) & mask] = ring[(head + y) & mask];
+                }
+                y = top;
+                while (y > 0) : (y -= 1) {
+                    ring[(head + y) & mask] = ring[(head + y - 1) & mask];
+                }
+                g.screen_head = (head + 1) & mask;
+                recycled.clear(blank);
+                ring[(g.screen_head + bot) & mask] = recycled;
+            }
+        } else {
+            for (0..count) |_| {
+                const head = g.screen_head;
+                const start = (head + top) & mask;
+                var recycled = ring[start];
+                if (start + inside < ring.len) {
+                    std.mem.copyForwards(Row, ring[start .. start + inside], ring[start + 1 .. start + 1 + inside]);
+                } else {
+                    for (top..bot) |y| {
+                        ring[(head + y) & mask] = ring[(head + y + 1) & mask];
+                    }
+                }
+                recycled.clear(blank);
+                ring[(head + bot) & mask] = recycled;
+            }
+        }
+    }
+
+    /// Rotates rows top..=bot down by `count` without touching history.
+    /// Chooses the smaller side (outside vs inside the region).
+    fn rotateRegionDown(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
+        const ring = g.screen_ring;
+        const mask = ring.len - 1;
+        const outside = top + (g.lines - 1 - bot);
+        const inside = bot - top;
+        if (outside < inside) {
+            for (0..count) |_| {
+                const head = g.screen_head;
+                var recycled = ring[(head + bot) & mask];
+                for (0..top) |y| {
+                    ring[(head +% y -% 1) & mask] = ring[(head + y) & mask];
+                }
+                for (bot + 1..g.lines) |y| {
+                    ring[(head + y - 1) & mask] = ring[(head + y) & mask];
+                }
+                g.screen_head = (head -% 1) & mask;
+                recycled.clear(blank);
+                ring[(g.screen_head + top) & mask] = recycled;
+            }
+        } else {
+            for (0..count) |_| {
+                const head = g.screen_head;
+                const start = (head + top) & mask;
+                var recycled = ring[(head + bot) & mask];
+                if (start + inside < ring.len) {
+                    std.mem.copyBackwards(Row, ring[start + 1 .. start + 1 + inside], ring[start .. start + inside]);
+                } else {
+                    var y = bot;
+                    while (y > top) : (y -= 1) {
+                        ring[(head + y) & mask] = ring[(head + y - 1) & mask];
+                    }
+                }
+                recycled.clear(blank);
+                ring[start] = recycled;
+            }
+        }
     }
 
     /// Scrolls rows top..=bot up. Lines leaving the top of the screen enter history.
     pub fn scrollUp(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
         const n = @min(count, bot - top + 1);
-        for (0..n) |_| {
-            if (top == 0) {
-                if (g.push(blank)) |_| {
-                    // Rows below the region must stay where they were.
+        if (top == 0) {
+            const ring = g.screen_ring;
+            const mask = ring.len - 1;
+            for (0..n) |_| {
+                const head = g.screen_head;
+                var recycled = ring[head];
+                if (g.max_history > 0) {
+                    g.pushHistory(recycled) catch {
+                        g.evicted += 1;
+                    };
+                } else {
+                    g.evicted += 1;
+                }
+                if (bot < g.lines - 1) {
                     var y = g.lines - 1;
-                    while (y > bot) : (y -= 1) g.swap(y, y - 1);
-                    continue;
-                } else |_| {}
+                    while (y > bot) : (y -= 1) {
+                        ring[(head + y + 1) & mask] = ring[(head + y) & mask];
+                    }
+                }
+                g.screen_head = (head + 1) & mask;
+                recycled.clear(blank);
+                ring[(g.screen_head + bot) & mask] = recycled;
             }
-            for (top..bot) |y| g.swap(y, y + 1);
-            g.clearRow(bot, blank);
+        } else {
+            g.rotateRegionUp(top, bot, n, blank);
         }
     }
 
     /// Removes rows at `top`, pulling the rest of the region up. Never touches history.
     pub fn deleteLines(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
-        for (0..@min(count, bot - top + 1)) |_| {
-            for (top..bot) |y| g.swap(y, y + 1);
-            g.clearRow(bot, blank);
-        }
+        const n = @min(count, bot - top + 1);
+        g.rotateRegionUp(top, bot, n, blank);
     }
 
     pub fn scrollDown(g: *Grid, top: usize, bot: usize, count: usize, blank: Cell) void {
         const n = @min(count, bot - top + 1);
-        for (0..n) |_| {
-            var y = bot;
-            while (y > top) : (y -= 1) g.swap(y, y - 1);
-            g.clearRow(top, blank);
-        }
+        g.rotateRegionDown(top, bot, n, blank);
     }
 
     pub fn clearHistory(g: *Grid) void {
-        const n = g.history();
-        // On allocation failure the cells simply stay owned by their slab.
-        for (0..n) |i| g.spare.append(g.gpa, g.abs(i).cells) catch break;
-        g.head = (g.head + n) & (g.ring.len - 1);
-        g.len -= n;
-        g.evicted += n;
+        const old = g.hist_len;
+        if (g.chunks.len > 0) {
+            const cmask = g.chunks.len - 1;
+            for (0..g.chunk_len) |i| {
+                g.releaseChunk(g.chunks[(g.chunk_head + i) & cmask].data);
+            }
+        }
+        g.chunk_head = 0;
+        g.chunk_len = 0;
+        g.hist_head = 0;
+        g.hist_len = 0;
+        g.evicted += old;
+        g.len = g.lines;
     }
 
     pub fn contentLen(r: *const Row) usize {
@@ -190,7 +376,7 @@ pub const Grid = struct {
         const lines = @max(lines_in, 1);
         if (cols == g.cols and lines == g.lines) return;
 
-        var out = try initEmpty(g.gpa, cols, lines, g.max_history);
+        var out = try Grid.init(g.gpa, cols, lines, g.max_history);
         errdefer out.deinit();
         out.evicted = g.evicted;
 
@@ -198,39 +384,51 @@ pub const Grid = struct {
         var last = g.len - 1;
         while (last > cur_abs and contentLen(g.abs(last)) == 0) last -= 1;
 
+        var filled: usize = 1;
         var cur_id: u64 = 0;
         var cur_x: usize = 0;
         var ox: usize = 0;
-        try out.push(.{});
+
+        const advanceRow = struct {
+            fn f(o: *Grid, fl: *usize, ls: usize) void {
+                if (fl.* < ls) {
+                    fl.* += 1;
+                } else {
+                    o.scrollUp(0, ls - 1, 1, .{});
+                }
+            }
+        }.f;
+
         for (0..last + 1) |i| {
             const src = g.abs(i);
             const is_cur = i == cur_abs;
             const joined = reflow and src.wrapped;
             var n = if (joined) g.cols else contentLen(src);
             if (is_cur) n = @max(n, @min(cur.x + 1, g.cols));
-            if (ox == 0) out.abs(out.len - 1).mark = src.mark;
+            if (ox == 0) out.row(filled - 1).mark = src.mark;
 
-            for (src.cells[0..n], 0..) |c, x| {
+            for (0..n) |x| {
+                const c = src.cellAt(x);
                 if (is_cur and x == cur.x) {
-                    cur_id = out.evicted + out.len - 1;
+                    cur_id = out.evicted + out.hist_len + filled - 1;
                     cur_x = @min(ox, cols - 1);
                 }
                 if (c.flags.tail or c.flags.filler) continue;
                 const w: usize = if (c.flags.wide) 2 else 1;
                 if (ox + w > cols) {
                     if (!reflow) break;
-                    const r = out.abs(out.len - 1);
+                    const r = out.row(filled - 1);
                     r.wrapped = true;
                     if (ox < cols) r.cells[ox].flags.filler = true;
                     r.used = cols;
-                    try out.push(.{});
+                    advanceRow(&out, &filled, lines);
                     ox = 0;
                     if (is_cur and x == cur.x) {
-                        cur_id = out.evicted + out.len - 1;
+                        cur_id = out.evicted + out.hist_len + filled - 1;
                         cur_x = 0;
                     }
                 }
-                const dst = out.abs(out.len - 1).cells;
+                const dst = out.row(filled - 1).cells;
                 dst[ox] = c;
                 if (w == 2) {
                     dst[ox + 1] = c;
@@ -239,18 +437,17 @@ pub const Grid = struct {
                     dst[ox + 1].flags.tail = true;
                 }
                 ox += w;
-                out.abs(out.len - 1).touch(ox);
+                out.row(filled - 1).touch(ox);
             }
             if (is_cur and cur.x >= n) {
-                cur_id = out.evicted + out.len - 1;
+                cur_id = out.evicted + out.hist_len + filled - 1;
                 cur_x = @min(cur.x, cols - 1);
             }
             if (!joined and i != last) {
-                try out.push(.{});
+                advanceRow(&out, &filled, lines);
                 ox = 0;
             }
         }
-        while (out.len < lines) try out.push(.{});
 
         const screen_top = out.evicted + out.history();
         cur.* = .{ .x = cur_x, .y = @intCast(@min(cur_id -| screen_top, lines - 1)) };

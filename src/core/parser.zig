@@ -83,13 +83,61 @@ pub const Parser = struct {
                         }
                         continue;
                     }
-                    const n = asciiRun(bytes[i..]);
-                    if (n > 0) {
+                    const b = bytes[i];
+                    if (b >= 0x20 and b < 0x7f) {
+                        const n = asciiRun(bytes[i..]);
                         h.printAscii(bytes[i..][0..n]);
                         i += n;
                         continue;
                     }
-                    const b = bytes[i];
+                    if (b >= 0xc2 and b <= 0xf4) {
+                        var cps: [128]u21 = undefined;
+                        var n: usize = 0;
+                        while (n < cps.len and i < bytes.len) {
+                            const c = bytes[i];
+                            if (c >= 0x20 and c < 0x7f) {
+                                cps[n] = c;
+                                n += 1;
+                                i += 1;
+                            } else if (c >= 0xc2 and c <= 0xdf) {
+                                if (i + 1 >= bytes.len) break;
+                                const c1 = bytes[i + 1];
+                                if (c1 & 0xc0 != 0x80) break;
+                                cps[n] = (@as(u21, c & 0x1f) << 6) | (c1 & 0x3f);
+                                n += 1;
+                                i += 2;
+                            } else if (c >= 0xe0 and c <= 0xef) {
+                                if (i + 2 >= bytes.len) break;
+                                const c1 = bytes[i + 1];
+                                const c2 = bytes[i + 2];
+                                if ((c1 & 0xc0 != 0x80) or (c2 & 0xc0 != 0x80)) break;
+                                const cp: u21 = (@as(u21, c & 0x0f) << 12) | (@as(u21, c1 & 0x3f) << 6) | (c2 & 0x3f);
+                                if (cp < 0x800 or (cp >= 0xd800 and cp < 0xe000)) break;
+                                cps[n] = cp;
+                                n += 1;
+                                i += 3;
+                            } else if (c >= 0xf0 and c <= 0xf4) {
+                                if (i + 3 >= bytes.len) break;
+                                const c1 = bytes[i + 1];
+                                const c2 = bytes[i + 2];
+                                const c3 = bytes[i + 3];
+                                if ((c1 & 0xc0 != 0x80) or (c2 & 0xc0 != 0x80) or (c3 & 0xc0 != 0x80)) break;
+                                const cp: u32 = (@as(u32, c & 0x07) << 18) | (@as(u32, c1 & 0x3f) << 12) | (@as(u32, c2 & 0x3f) << 6) | (c3 & 0x3f);
+                                if (cp < 0x10000 or cp > 0x10ffff) break;
+                                cps[n] = @intCast(cp);
+                                n += 1;
+                                i += 4;
+                            } else break;
+                        }
+                        if (n > 0) {
+                            if (@hasDecl(@TypeOf(h.*), "printRun")) {
+                                h.printRun(cps[0..n]);
+                            } else {
+                                for (cps[0..n]) |cp| h.print(cp);
+                            }
+                            continue;
+                        }
+                    }
                     i += 1;
                     switch (b) {
                         0x1b => p.enterEscape(),
@@ -126,7 +174,14 @@ pub const Parser = struct {
                         },
                     }
                 },
-                .csi, .csi_ignore => {
+                .csi => {
+                    while (i < bytes.len and p.state == .csi) {
+                        const b = bytes[i];
+                        i += 1;
+                        p.csiByte(h, b);
+                    }
+                },
+                .csi_ignore => {
                     const b = bytes[i];
                     i += 1;
                     p.csiByte(h, b);

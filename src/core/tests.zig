@@ -250,6 +250,118 @@ test "random input and resizes keep the state consistent" {
     }
 }
 
+test "width lookup table matches reference for all Unicode scalar values" {
+    const width = @import("width.zig");
+    var cp: u32 = 0;
+    while (cp <= 0x10ffff) : (cp += 1) {
+        try expectEqual(width.ofRef(@intCast(cp)), width.of(@intCast(cp)));
+    }
+    // Spot-check overlapping zero-over-wide ranges and Cyrillic/CJK/emoji.
+    try expectEqual(@as(u2, 0), width.of(0x302a));
+    try expectEqual(@as(u2, 0), width.of(0x3099));
+    try expectEqual(@as(u2, 1), width.of('Ж'));
+    try expectEqual(@as(u2, 2), width.of('世'));
+    try expectEqual(@as(u2, 2), width.of('😀'));
+}
+
+test "printRun batches Cyrillic, CJK, combining marks, and edge modes" {
+    var f = try Fixture.init(5, 3, 10);
+    defer f.deinit();
+    // Mixed Cyrillic + ASCII wraps cleanly.
+    f.feed("Привіт світ");
+    try f.expectRow(0, "Приві");
+    try f.expectRow(1, "т сві");
+    try f.expectRow(2, "т");
+
+    // CJK wrapping at odd column leaves filler on previous row.
+    f = .{ .t = blk: {
+        f.deinit();
+        break :blk try Terminal.init(std.testing.allocator, 5, 3, 10);
+    }, .p = .{ .gpa = std.testing.allocator } };
+    f.feed("abcd世e\u{301}f");
+    try f.expectRow(0, "abcd");
+    try f.expectRow(1, "世ef");
+    try expectEqual(true, f.t.main.row(0).cells[4].flags.filler);
+    try expectEqual(0x301, f.t.extras.get(f.t.main.row(1).cells[2].extra).combining[0]);
+
+    // Combining mark right after the last column (pending wrap).
+    f.feed("\x1b[2;1Hабвгд\u{301}е");
+    try expectEqual(0x301, f.t.extras.get(f.t.main.row(1).cells[4].extra).combining[0]);
+    try f.expectRow(2, "е");
+
+    // Combining mark on a wide character inside a batch.
+    f.feed("\x1b[3;1H世\u{301}я");
+    try expectEqual(0x301, f.t.extras.get(f.t.main.row(2).cells[0].extra).combining[0]);
+    try expectEqual(@as(u32, 'я'), f.t.main.row(2).cells[2].cp);
+
+    // Invalid UTF-8 inside a Cyrillic run becomes replacement characters.
+    f.feed("\x1b[1;1H\x1b[2J\x1b[HЇ\xffЄ\xc3(");
+    try f.expectRow(0, "Ї\u{fffd}Є\u{fffd}(");
+
+    // DECAWM off, insert mode, and DEC graphics charset.
+    f.feed("\x1b[1;1H\x1b[2J\x1b[H\x1b[?7lабвгде");
+    try f.expectRow(0, "абвге");
+    f.feed("\x1b[?7h\x1b[1;2H\x1b[4hж\x1b[4l");
+    try f.expectRow(0, "ажбвг");
+}
+
+test "compact history eviction across chunks, clearHistory, and scroll regions" {
+    const gpa = std.testing.allocator;
+    const selection = @import("selection.zig");
+    var t = try Terminal.init(gpa, 12, 6, 200);
+    defer t.deinit();
+    var p: parser.Parser = .{ .gpa = gpa };
+    defer p.deinit();
+
+    // Push 10,000 lines with max_history = 200 to span many FIFO chunks.
+    var b: [32]u8 = undefined;
+    for (0..10_000) |i| {
+        const s = try std.fmt.bufPrint(&b, "\r\nL{d}", .{i});
+        p.feed(&t, s);
+    }
+    try expectEqual(@as(usize, 200), t.main.history());
+    try expectEqual(@as(usize, 206), t.main.len);
+    const first_id = t.main.evicted;
+    var s = selection.Selection.init(&t.main, .word, .{ .row = first_id, .x = 0 }, selection.default_separators);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try s.text(gpa, &t.main, &t.extras, &out);
+    try expectStr("L9794", out.items);
+
+    // clearHistory frees chunks and keeps subsequent scrolling working.
+    t.main.clearHistory();
+    try expectEqual(@as(usize, 0), t.main.history());
+    p.feed(&t, "\r\nafter1\r\nafter2");
+    try expectEqual(@as(usize, 2), t.main.history());
+
+    // Large scrollUp/scrollDown/deleteLines with history == 0 and history > 0.
+    for ([_]usize{ 0, 20 }) |hist| {
+        var f = try Fixture.init(6, 8, hist);
+        defer f.deinit();
+        f.feed("0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        f.feed("\x1b[2;7r\x1b[7;1H\x1b[2S");
+        try f.expectRow(0, "0");
+        try f.expectRow(1, "3");
+        try f.expectRow(4, "6");
+        try f.expectRow(5, "");
+        try f.expectRow(6, "");
+        try f.expectRow(7, "7");
+        f.feed("\x1b[2T");
+        try f.expectRow(0, "0");
+        try f.expectRow(1, "");
+        try f.expectRow(2, "");
+        try f.expectRow(3, "3");
+        try f.expectRow(6, "6");
+        try f.expectRow(7, "7");
+        f.feed("\x1b[2;1H\x1b[3M");
+        try f.expectRow(0, "0");
+        try f.expectRow(1, "4");
+        try f.expectRow(3, "6");
+        try f.expectRow(4, "");
+        try f.expectRow(7, "7");
+    }
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("selection.zig");

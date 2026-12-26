@@ -481,7 +481,7 @@ const App = struct {
         const p = a.pointAt(at);
         if (down(c.VK_CONTROL) and a.clicks == 1) {
             const g = a.term.screen();
-            const cell = g.abs(@intCast(p.row - g.evicted)).cells[p.x];
+            const cell = g.abs(@intCast(p.row - g.evicted)).cellAt(p.x);
             if (a.term.linkUri(a.term.extras.get(cell.extra).link)) |uri| a.openLink(uri);
         }
         if (down(c.VK_SHIFT) and a.selection != null) {

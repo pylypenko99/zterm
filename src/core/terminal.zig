@@ -216,6 +216,108 @@ pub const Terminal = struct {
         t.last_cp = text[text.len - 1];
     }
 
+    pub fn printRun(t: *Terminal, cps: []const u21) void {
+        if (cps.len == 0) return;
+        if (t.modes.insert or !t.modes.autowrap or t.cur.charsets[t.cur.gl] != .ascii) {
+            for (cps) |cp| t.print(cp);
+            return;
+        }
+        const cols = t.main.cols;
+        var row = t.screen().row(t.cur.pos.y);
+        // `x == cols` represents pos.x = cols - 1 with pending wrap set.
+        var x: usize = if (t.cur.pending) cols else t.cur.pos.x;
+        var row_started = false;
+        var narrow = t.cur.pen;
+        var wide_head = t.cur.pen;
+        wide_head.flags.wide = true;
+        var wide_tail = t.cur.pen;
+        wide_tail.cp = 0;
+        wide_tail.flags.tail = true;
+        var last_cp: u21 = 0;
+
+        for (cps) |cp| {
+            const w = width.of(cp);
+            if (w == 1) {
+                if (x == cols) {
+                    if (row_started) {
+                        row.touch(cols);
+                        row.dirty = true;
+                    }
+                    t.wrap();
+                    row = t.screen().row(t.cur.pos.y);
+                    x = 0;
+                    row_started = false;
+                }
+                if (!row_started) {
+                    splitWide(row, x);
+                    row_started = true;
+                }
+                narrow.cp = cp;
+                row.cells[x] = narrow;
+                x += 1;
+                last_cp = cp;
+            } else if (w == 2) {
+                if (x + 2 > cols) {
+                    if (x < cols) {
+                        if (!row_started) splitWide(row, x);
+                        row.cells[x].flags.filler = true;
+                        row.used = cols;
+                        row.dirty = true;
+                    } else if (row_started) {
+                        row.touch(cols);
+                        row.dirty = true;
+                    }
+                    t.wrap();
+                    row = t.screen().row(t.cur.pos.y);
+                    x = 0;
+                    row_started = false;
+                }
+                if (!row_started) {
+                    splitWide(row, x);
+                    row_started = true;
+                }
+                wide_head.cp = cp;
+                row.cells[x] = wide_head;
+                row.cells[x + 1] = wide_tail;
+                x += 2;
+                last_cp = cp;
+            } else {
+                if (row_started) {
+                    if (x == cols) {
+                        row.touch(cols);
+                    } else {
+                        splitWide(row, x);
+                        row.touch(x);
+                    }
+                    row.dirty = true;
+                    row_started = false;
+                }
+                if (x == cols) {
+                    t.cur.pos.x = cols - 1;
+                    t.cur.pending = true;
+                } else {
+                    t.cur.pos.x = x;
+                    t.cur.pending = false;
+                }
+                t.combine(cp);
+            }
+        }
+        if (row_started) {
+            if (x == cols) {
+                t.cur.pos.x = cols - 1;
+                t.cur.pending = true;
+                row.touch(cols);
+            } else {
+                t.cur.pos.x = x;
+                t.cur.pending = false;
+                splitWide(row, x);
+                row.touch(x);
+            }
+            row.dirty = true;
+        }
+        if (last_cp != 0) t.last_cp = last_cp;
+    }
+
     pub fn print(t: *Terminal, raw: u21) void {
         const cp = translate(t.cur.charsets[t.cur.gl], raw);
         const w: usize = width.of(cp);
