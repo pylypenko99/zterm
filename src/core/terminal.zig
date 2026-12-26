@@ -90,6 +90,10 @@ pub const Terminal = struct {
     extras: cell.Extras = .{},
     links: std.ArrayList([]u8) = .empty,
     link_ids: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Total length of `links`.
+    link_bytes: usize = 0,
+    /// Requests to skip before `reclaim` scans again, after a scan that freed little.
+    reclaim_wait: usize = 0,
     colors: palette.Palette = .{},
     base_colors: palette.Palette = .{},
     /// null: use the configured style.
@@ -129,6 +133,89 @@ pub const Terminal = struct {
         t.cwd.deinit(gpa);
         t.clipboard.deinit(gpa);
         t.reply.deinit(gpa);
+    }
+
+    const max_links = cell.Extras.max;
+    const max_link_bytes = 16 << 20;
+
+    /// Frees extras and links that no cell or cursor uses. Returns false if nothing was done.
+    /// Extra and link ids change, so callers must read them again.
+    fn reclaim(t: *Terminal) bool {
+        if (t.reclaim_wait > 0) {
+            t.reclaim_wait -= 1;
+            return false;
+        }
+        // Scanning the whole history is slow, so it must not repeat while nearly everything is in use.
+        t.reclaim_wait = cell.Extras.max;
+        t.sweep() catch return false;
+        const roomy = t.extras.list.items.len <= cell.Extras.max / 8 * 7 and
+            t.links.items.len <= max_links / 8 * 7 and t.link_bytes <= max_link_bytes / 8 * 7;
+        if (roomy) t.reclaim_wait = 0;
+        return true;
+    }
+
+    fn sweep(t: *Terminal) !void {
+        const gpa = t.gpa;
+        // Indexed by old id: first a mark for ids in use, then the new id.
+        const ids = try gpa.alloc(u16, t.extras.list.items.len + 1);
+        defer gpa.free(ids);
+        @memset(ids, 0);
+        const link_ids = try gpa.alloc(u32, t.links.items.len + 1);
+        defer gpa.free(link_ids);
+        @memset(link_ids, 0);
+
+        const cursors = [_]*Cursor{ &t.cur, &t.saved[0], &t.saved[1] };
+        for (cursors) |c| {
+            ids[c.pen.extra] = 1;
+            link_ids[c.extra.link] = 1;
+        }
+        for ([_]*grid.Grid{ &t.main, &t.alt }) |g| for (0..g.len) |i| {
+            const row = g.abs(i);
+            for (row.cells[0..row.used]) |c| ids[c.extra] = 1;
+        };
+        ids[0] = 0;
+        var live: u32 = 0;
+        for (ids[1..], t.extras.list.items) |used, e| if (used != 0) {
+            live += 1;
+            link_ids[e.link] = 1;
+        };
+        link_ids[0] = 0;
+
+        var fresh: cell.Extras = .{};
+        errdefer fresh.deinit(gpa);
+        try fresh.list.ensureTotalCapacity(gpa, live);
+        try fresh.map.ensureTotalCapacity(gpa, live);
+
+        // Nothing below can fail.
+        t.link_ids.clearRetainingCapacity();
+        var kept: u32 = 0;
+        for (t.links.items, link_ids[1..]) |uri, *id| {
+            if (id.* == 0) {
+                t.link_bytes -= uri.len;
+                gpa.free(uri);
+                continue;
+            }
+            t.links.items[kept] = uri;
+            kept += 1;
+            id.* = kept;
+            t.link_ids.put(gpa, uri, kept) catch {};
+        }
+        t.links.items.len = kept;
+        for (ids[1..], t.extras.list.items) |*id, old| if (id.* != 0) {
+            var e = old;
+            e.link = link_ids[e.link];
+            id.* = fresh.intern(gpa, e);
+        };
+        for (cursors) |c| {
+            c.pen.extra = ids[c.pen.extra];
+            c.extra.link = link_ids[c.extra.link];
+        }
+        for ([_]*grid.Grid{ &t.main, &t.alt }) |g| for (0..g.len) |i| {
+            const row = g.abs(i);
+            for (row.cells[0..row.used]) |*c| c.extra = ids[c.extra];
+        };
+        t.extras.deinit(gpa);
+        t.extras = fresh;
     }
 
     pub inline fn screen(t: *Terminal) *grid.Grid {
@@ -264,14 +351,21 @@ pub const Terminal = struct {
         if (row.cells[x].flags.tail and x > 0) x -= 1;
         const c = &row.cells[x];
         if (c.cp == 0) return;
-        var e = t.extras.get(c.extra);
-        for (&e.combining) |*slot| if (slot.* == 0) {
-            slot.* = cp;
+        while (true) {
+            var e = t.extras.get(c.extra);
+            for (&e.combining) |*slot| {
+                if (slot.* != 0) continue;
+                slot.* = cp;
+                break;
+            } else return;
             const id = t.extras.intern(t.gpa, e);
-            if (id != 0) c.extra = id;
-            row.dirty = true;
-            return;
-        };
+            if (id != 0) {
+                c.extra = id;
+                row.dirty = true;
+                return;
+            }
+            if (!t.reclaim()) return;
+        }
     }
 
     fn translate(set: Charset, cp: u21) u21 {
@@ -453,10 +547,17 @@ pub const Terminal = struct {
         t.cursor_style = null;
         t.keyboard = @splat(.{});
         t.events.colors = true;
+        // The screen is blank now, so this frees every extra and link.
+        t.reclaim_wait = 0;
+        _ = t.reclaim();
     }
 
     fn updateExtra(t: *Terminal) void {
-        t.cur.pen.extra = t.extras.intern(t.gpa, t.cur.extra);
+        while (true) {
+            t.cur.pen.extra = t.extras.intern(t.gpa, t.cur.extra);
+            if (t.cur.pen.extra != 0 or std.meta.eql(t.cur.extra, cell.Extra{})) return;
+            if (!t.reclaim()) return;
+        }
     }
 
     fn send(t: *Terminal, comptime fmt: []const u8, args: anytype) void {
@@ -963,11 +1064,15 @@ pub const Terminal = struct {
     fn internLink(t: *Terminal, uri: []const u8) u32 {
         if (uri.len == 0 or uri.len > 8192) return 0;
         if (t.link_ids.get(uri)) |id| return id;
+        while (t.links.items.len >= max_links or t.link_bytes + uri.len > max_link_bytes) {
+            if (!t.reclaim()) return 0;
+        }
         const own = t.gpa.dupe(u8, uri) catch return 0;
         t.links.append(t.gpa, own) catch {
             t.gpa.free(own);
             return 0;
         };
+        t.link_bytes += uri.len;
         const id: u32 = @intCast(t.links.items.len);
         // On failure the link still works, it is just not deduplicated.
         t.link_ids.put(t.gpa, own, id) catch {};

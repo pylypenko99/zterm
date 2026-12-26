@@ -79,6 +79,8 @@ pub const Extras = struct {
     list: std.ArrayList(Extra) = .empty,
     map: std.AutoHashMapUnmanaged(Extra, u16) = .empty,
 
+    pub const max = std.math.maxInt(u16);
+
     pub fn deinit(self: *Extras, gpa: std.mem.Allocator) void {
         self.list.deinit(gpa);
         self.map.deinit(gpa);
@@ -92,7 +94,7 @@ pub const Extras = struct {
     pub fn intern(self: *Extras, gpa: std.mem.Allocator, e: Extra) u16 {
         if (std.meta.eql(e, Extra{})) return 0;
         if (self.map.get(e)) |id| return id;
-        if (self.list.items.len >= std.math.maxInt(u16)) return 0;
+        if (self.list.items.len >= max) return 0;
         self.list.append(gpa, e) catch return 0;
         const id: u16 = @intCast(self.list.items.len);
         self.map.put(gpa, e, id) catch {

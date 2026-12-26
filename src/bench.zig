@@ -3,19 +3,8 @@ const std = @import("std");
 const Terminal = @import("core/terminal.zig").Terminal;
 const Parser = @import("core/parser.zig").Parser;
 
-extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) c_int;
-extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) c_int;
-
-fn now() i64 {
-    var v: i64 = 0;
-    _ = QueryPerformanceCounter(&v);
-    return v;
-}
-
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    var freq: i64 = 1;
-    _ = QueryPerformanceFrequency(&freq);
 
     const cases = [_]struct { name: []const u8, unit: []const u8 }{
         .{ .name = "ascii lines", .unit = "The quick brown fox jumps over the lazy dog, then runs back again 0123456789\r\n" },
@@ -41,14 +30,14 @@ pub fn main(init: std.process.Init) !void {
 
         var best: f64 = 0;
         for (0..passes) |_| {
-            const start = now();
+            const start = std.Io.Clock.awake.now(init.io);
             var done: usize = 0;
             while (done < total) {
                 var i: usize = 0;
                 while (i < data.items.len) : (i += chunk) p.feed(&t, data.items[i..@min(i + chunk, data.items.len)]);
                 done += data.items.len;
             }
-            const secs = @as(f64, @floatFromInt(now() - start)) / @as(f64, @floatFromInt(freq));
+            const secs = @as(f64, @floatFromInt(start.untilNow(init.io, .awake).nanoseconds)) / std.time.ns_per_s;
             best = @max(best, @as(f64, @floatFromInt(done)) / (1 << 20) / secs);
         }
         std.debug.print("{s:<14} {d:>8.0} MiB/s\n", .{ c.name, best });

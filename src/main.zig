@@ -402,7 +402,7 @@ const App = struct {
     /// Reports a mouse event to the program. Returns false if it does not track the mouse.
     fn report(a: *App, button: u8, at: [2]usize, kind: input.MouseKind) bool {
         const mods = heldMods();
-        if (mods.shift) return false;
+        if (!input.mouseForProgram(kind, mods)) return false;
         a.acquire();
         const m = a.term.modes;
         a.unlock();
@@ -476,20 +476,30 @@ const App = struct {
         a.click_at = .{ .x = x, .y = y };
         a.selecting = true;
         a.redraw();
+        // Opening a link may dispatch window messages, whose handlers take the lock.
+        const uri = a.selectAt(at) orelse return;
+        defer a.gpa.free(uri);
+        a.openLink(uri);
+    }
+
+    /// Starts or extends the selection. Returns a copy of the link to open, if one was clicked.
+    fn selectAt(a: *App, at: [2]usize) ?[]u8 {
         a.acquire();
         defer a.unlock();
         const p = a.pointAt(at);
+        var link: ?[]u8 = null;
         if (down(c.VK_CONTROL) and a.clicks == 1) {
             const g = a.term.screen();
             const cell = g.abs(@intCast(p.row - g.evicted)).cells[p.x];
-            if (a.term.linkUri(a.term.extras.get(cell.extra).link)) |uri| a.openLink(uri);
+            if (a.term.linkUri(a.term.extras.get(cell.extra).link)) |uri| link = a.gpa.dupe(u8, uri) catch null;
         }
         if (down(c.VK_SHIFT) and a.selection != null) {
             a.selection.?.update(a.term.screen(), p, a.cfg.separators);
-            return;
+            return link;
         }
         // A single click selects nothing until the mouse moves.
         a.selection = if (a.clicks == 1) null else .init(a.term.screen(), if (a.clicks == 2) .word else .line, p, a.cfg.separators);
+        return link;
     }
 
     /// Opens web links only: a program must not be able to start local files through a link.

@@ -221,6 +221,12 @@ pub fn encodeKey(buf: *[32]u8, key: Key, mods: Mods, app_cursor: bool) ?[]const 
 
 pub const MouseKind = enum { press, release, motion };
 
+/// Shift keeps the mouse for the terminal itself, except that a program which saw a button
+/// go down must also see it released.
+pub fn mouseForProgram(kind: MouseKind, mods: Mods) bool {
+    return !mods.shift or kind == .release;
+}
+
 /// Mouse report for a cell; null if the old format cannot express the position.
 /// Buttons: 0 left, 1 middle, 2 right, 3 none, 64 and 65 wheel up and down.
 pub fn encodeMouse(buf: *[32]u8, button: u8, x: usize, y: usize, kind: MouseKind, mods: Mods, sgr: bool) ?[]const u8 {
@@ -261,6 +267,14 @@ test "mouse encoding" {
     try eq("\x1b[<50;1;1M", encodeMouse(&b, 2, 0, 0, .motion, .{ .ctrl = true }, true).?);
     try eq("\x1b[M #%", encodeMouse(&b, 0, 2, 4, .press, .{}, false).?);
     try std.testing.expectEqual(null, encodeMouse(&b, 0, 300, 4, .press, .{}, false));
+}
+
+test "shift takes the mouse from the program, but not a release" {
+    const shift_held: Mods = .{ .shift = true };
+    try std.testing.expect(!mouseForProgram(.press, shift_held));
+    try std.testing.expect(!mouseForProgram(.motion, shift_held));
+    try std.testing.expect(mouseForProgram(.release, shift_held));
+    try std.testing.expect(mouseForProgram(.press, .{ .ctrl = true }));
 }
 
 test "key names" {

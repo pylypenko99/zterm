@@ -47,8 +47,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(bench);
     b.step("bench", "Run the VT core throughput benchmark").dependOn(&b.addRunArtifact(bench).step);
 
-    const test_step = b.step("test", "Run the tests of all shared modules");
+    const test_step = b.step("test", "Run the tests of all shared modules, and of the PTY on Linux");
     for (tests(b, target)) |t| test_step.dependOn(&b.addRunArtifact(t).step);
+    if (target.result.os.tag == .linux) test_step.dependOn(&b.addRunArtifact(ptyTests(b, target)).step);
 
     // Cross-compiled from any system: proves that the shared modules are portable.
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
@@ -61,6 +62,7 @@ pub fn build(b: *std.Build) void {
     Shared.init(b, linux, optimize).addTo(ptybench.root_module);
     linux_step.dependOn(&b.addInstallArtifact(ptybench, .{}).step);
     for (tests(b, linux)) |t| linux_step.dependOn(&b.addInstallArtifact(t, .{}).step);
+    linux_step.dependOn(&b.addInstallArtifact(ptyTests(b, linux), .{}).step);
 }
 
 fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [3]*std.Build.Step.Compile {
@@ -71,6 +73,14 @@ fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [3]*std.Build.Step.Com
         b.addTest(.{ .name = "test-input", .root_module = s.input }),
         b.addTest(.{ .name = "test-config", .root_module = s.config }),
     };
+}
+
+fn ptyTests(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    return b.addTest(.{ .name = "test-pty", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/linux/pty.zig"),
+        .target = target,
+        .optimize = .safe,
+    }) });
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

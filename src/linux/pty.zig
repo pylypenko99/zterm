@@ -95,9 +95,61 @@ pub const Pty = struct {
         }
     }
 
+    /// Hangs up and collects the child. A program that ignores the hangup is left running,
+    /// so that it cannot block the caller.
     pub fn close(p: *Pty) void {
         _ = linux.close(p.fd);
-        var status: i32 = 0;
-        _ = linux.wait4(p.pid, &status, 0, null);
+        const step_ms = 5;
+        var waited: usize = 0;
+        while (true) {
+            var status: i32 = 0;
+            const rc = linux.wait4(p.pid, &status, linux.W.NOHANG, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc != 0) return,
+                .INTR => {},
+                else => return,
+            }
+            if (waited >= close_timeout_ms) return;
+            const pause: linux.timespec = .{ .sec = 0, .nsec = step_ms * std.time.ns_per_ms };
+            _ = linux.nanosleep(&pause, null);
+            waited += step_ms;
+        }
     }
+
+    const close_timeout_ms = 200;
 };
+
+fn testSpawn(env: *const std.process.Environ.Map, script: []const u8) !Pty {
+    return Pty.spawn(std.testing.allocator, env, &.{ "/bin/sh", "-c", script }, null, 80, 24);
+}
+
+test "output, size and exit of a program" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GREETING", "hello");
+    var p = try testSpawn(&env, "echo $GREETING; stty size");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    var buf: [256]u8 = undefined;
+    while (p.read(&buf)) |s| try out.appendSlice(std.testing.allocator, s);
+    p.close();
+    try std.testing.expectEqualStrings("hello\r\n24 80\r\n", out.items);
+    // The child was collected, so there is nothing left to wait for.
+    var status: i32 = 0;
+    try std.testing.expectEqual(.CHILD, linux.errno(linux.wait4(p.pid, &status, linux.W.NOHANG, null)));
+}
+
+test "close does not wait for a program that ignores the hangup" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var p = try testSpawn(&env, "trap '' HUP; echo ready; while :; do :; done");
+    var buf: [64]u8 = undefined;
+    try std.testing.expect(p.read(&buf) != null);
+    p.close();
+    // Still running: the wait gave up instead of seeing it exit.
+    var status: i32 = 0;
+    try std.testing.expectEqual(0, linux.wait4(p.pid, &status, linux.W.NOHANG, null));
+    _ = linux.kill(p.pid, .KILL);
+    _ = linux.wait4(p.pid, &status, 0, null);
+}

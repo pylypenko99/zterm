@@ -250,6 +250,67 @@ test "random input and resizes keep the state consistent" {
     }
 }
 
+test "extras and links are reclaimed once nothing uses them" {
+    var f = try Fixture.init(20, 3, 2);
+    defer f.deinit();
+    const t = &f.t;
+    // Used by history, the saved cursor and the inactive screen for the whole test.
+    f.feed("\x1b]8;;http://history\x07h\x1b]8;;\x07\r\n\r\n\r\n");
+    f.feed("e\u{301}\x1b]8;;http://saved\x07\x1b7\x1b]8;;\x07\x1b[?1047h\r");
+    try expectEqual(1, t.main.history());
+    var buf: [64]u8 = undefined;
+    for (0..150_000) |i| {
+        f.feed(try std.fmt.bufPrint(&buf, "\r\x1b]8;;http://x/{d}\x07n\u{301}", .{i}));
+        const c = t.screen().row(t.cur.pos.y).cells[0];
+        const e = t.extras.get(c.extra);
+        try expectEqual(0x301, e.combining[0]);
+        try expectStr(buf[6..][0..std.mem.findScalar(u8, buf[6..], 7).?], t.linkUri(e.link).?);
+    }
+    try std.testing.expect(t.links.items.len <= 65535);
+    try expectEqual(0x301, t.extras.get(t.main.row(2).cells[0].extra).combining[0]);
+    try expectStr("http://history", t.linkUri(t.extras.get(t.main.abs(0).cells[0].extra).link).?);
+    f.feed("\x1b[?1047l\x1b8s");
+    try expectStr("http://saved", t.linkUri(t.extras.get(t.main.row(2).cells[1].extra).link).?);
+}
+
+test "extras in use survive a full table" {
+    var f = try Fixture.init(100, 10, 1000);
+    defer f.deinit();
+    var buf: [64]u8 = undefined;
+    // More distinct colours than the table can hold, all still visible or in history.
+    for (0..80_000) |i| {
+        f.feed(try std.fmt.bufPrint(&buf, "\x1b[58:2::{d}:{d}:{d}mx", .{ i >> 16, i >> 8 & 255, i & 255 }));
+    }
+    const g = &f.t.main;
+    for (0..65_535) |i| {
+        const u = f.t.extras.get(g.abs(i / 100).cells[i % 100].extra).underline_color;
+        try expectEqual([3]u8{ @intCast(i >> 16), @intCast(i >> 8 & 255), @intCast(i & 255) }, [3]u8{ u.a, u.g, u.b });
+    }
+    try expectEqual(0, g.abs(700).cells[0].extra);
+}
+
+test "link memory is bounded" {
+    var f = try Fixture.init(10, 2, 0);
+    defer f.deinit();
+    const pad: [8000]u8 = @splat('p');
+    var buf: [8100]u8 = undefined;
+    for (0..5000) |i| {
+        const uri = try std.fmt.bufPrint(&buf, "\x1b]8;;{d}{s}\x07", .{ i, pad });
+        f.feed(uri);
+        try std.testing.expect(f.t.cur.pen.extra != 0);
+        try std.testing.expect(f.t.link_bytes <= 16 << 20);
+    }
+}
+
+test "reset frees extras and links" {
+    var f = try Fixture.init(10, 2, 5);
+    defer f.deinit();
+    f.feed("\x1b]8;;http://a\x07xe\u{301}\x1b7\r\n\n\n\x1bc");
+    try expectEqual(0, f.t.extras.list.items.len);
+    try expectEqual(0, f.t.links.items.len);
+    try expectEqual(0, f.t.link_bytes);
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("selection.zig");
