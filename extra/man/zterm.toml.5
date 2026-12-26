@@ -1,17 +1,18 @@
-.TH ZTERM.TOML 5 "December 2026" "zterm 0.1.0" "File Formats"
+.TH ZTERM.TOML 5 "December 2026" "zterm 0.1.1" "File Formats"
 .SH NAME
 zterm.toml \- configuration file for zterm(1)
 .SH DESCRIPTION
-\fBzterm\fR reads TOML configuration compatible with \fBalacritty.toml\fR plus modular
-feature tables under \fB[modules]\fR. Files are searched in this order:
+\fBzterm\fR reads its own TOML configuration (Alacritty-style keys are understood, but
+other terminals' files are never read) plus modular feature tables under \fB[modules]\fR.
+Files are searched in this order:
 .IP 1. 3
 Path passed via \fB\-\-config=\fIPATH\fR
 .IP 2. 3
 \fI$XDG_CONFIG_HOME/zterm/zterm.toml\fR (or \fI~/.config/zterm/zterm.toml\fR)
 .IP 3. 3
-\fI$XDG_CONFIG_HOME/alacritty/alacritty.toml\fR
-.IP 4. 3
 \fI/etc/xdg/zterm/zterm.toml\fR
+.PP
+If no file exists, \fI~/.config/zterm/zterm.toml\fR is created from the built-in template on first run.
 .PP
 Use \fBzterm init-config\fR to generate a fully commented template and
 \fBzterm \-\-check-config\fR to strictly validate syntax, imports, keys, and value ranges.

@@ -99,13 +99,13 @@ pub const Gpu = union(enum) {
     }
 
     pub fn present(g: *Gpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
-        return g.presentWithImages(bg, back, front, &.{});
+        return g.presentWithImages(bg, back, front, &.{}, &.{});
     }
 
-    pub fn presentWithImages(g: *Gpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
+    pub fn presentWithImages(g: *Gpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const DrawImage) !void {
         switch (g.*) {
-            .vulkan => |*v| try v.presentWithImages(bg, back, front, images),
-            .opengl => |*o| try o.presentWithImages(bg, back, front, images),
+            .vulkan => |*v| try v.presentWithImages(bg, back, front, overlay, images),
+            .opengl => |*o| try o.presentWithImages(bg, back, front, overlay, images),
         }
     }
 };

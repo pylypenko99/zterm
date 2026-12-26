@@ -7,17 +7,17 @@
 #    zterm init-config --force          # перезаписує наявний файл
 #    zterm init-config --config=PATH    # записує у довільний шлях
 #
-#  Порядок пошуку конфігурації:
+#  Порядок пошуку конфігурації (zterm читає лише власний конфіг):
 #    1. Прапор командного рядка: --config=/шлях/до/файлу.toml
 #    2. Linux:
 #         - $XDG_CONFIG_HOME/zterm/zterm.toml  (або ~/.config/zterm/zterm.toml)
-#         - $XDG_CONFIG_HOME/alacritty/alacritty.toml
 #         - /etc/xdg/zterm/zterm.toml          (системний конфіг із пакета AUR)
 #    3. Windows:
 #         - %APPDATA%\zterm\zterm.toml
-#         - %APPDATA%\alacritty\alacritty.toml
+#  Якщо файлу немає, під час першого запуску zterm сам створює
+#  ~/.config/zterm/zterm.toml (%APPDATA%\zterm\zterm.toml) з цього шаблону.
 #
-#  Формат: TOML (сумісний з alacritty.toml). Усі значення нижче відповідають
+#  Формат: TOML (ключі в стилі alacritty.toml розпізнаються). Усі значення нижче відповідають
 #  вбудованим значенням за замовчуванням — можна сміливо змінювати потрібні.
 #  Докладна документація: docs/CONFIG.md (або /usr/share/doc/zterm-git/CONFIG.md)
 # ==============================================================================

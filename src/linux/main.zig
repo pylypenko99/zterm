@@ -200,7 +200,7 @@ pub fn main(init: std.process.Init) !void {
         s_opts.log_render_timer = if (init.environ_map.get("ZTERM_RENDER_TIMER")) |v| std.mem.eql(u8, v, "1") else false;
         var s_arena = std.heap.ArenaAllocator.init(gpa);
         defer s_arena.deinit();
-        const s_path = cfg_override_s orelse try config.defaultPath(gpa, sys);
+        const s_path = cfg_override_s orelse try config.ensureDefaultPath(gpa, sys);
         defer if (cfg_override_s == null) gpa.free(s_path);
         const s_loaded = config.loadOrDefaultWithImports(s_arena.allocator(), sys, s_path);
         const s_app = try WaylandApp.init(gpa, s_loaded.cfg, s_path, s_loaded.imports, init.io, init.environ_map, s_opts);
@@ -431,7 +431,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg_arena = std.heap.ArenaAllocator.init(gpa);
     defer cfg_arena.deinit();
-    const cfg_path = cfg_override orelse try config.defaultPath(gpa, sys);
+    const cfg_path = cfg_override orelse try config.ensureDefaultPath(gpa, sys);
     defer if (cfg_override == null) gpa.free(cfg_path);
     const loaded = config.loadOrDefaultWithImports(cfg_arena.allocator(), sys, cfg_path);
     var cfg = loaded.cfg;

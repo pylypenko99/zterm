@@ -136,9 +136,16 @@ pub const Store = struct {
     }
 
     fn storeImage(s: *Store, gpa: std.mem.Allocator, req_id: u32, w: u32, h: u32, rgba: []u8) !u32 {
+        // Auto-assigned ids (Sixel, Kitty without `i=`) must never collide with an id
+        // the client chose explicitly, otherwise the new image would evict it.
         const id = if (req_id != 0) req_id else blk: {
-            const v = s.next_id;
-            s.next_id +%= 1;
+            var v = s.next_id;
+            var tries: usize = 0;
+            while (s.images.contains(v) and tries < s.images.count() + 1) : (tries += 1) {
+                v +%= 1;
+                if (v == 0) v = 1;
+            }
+            s.next_id = v +% 1;
             if (s.next_id == 0) s.next_id = 1;
             break :blk v;
         };
@@ -1005,6 +1012,24 @@ test "fuzz decodePng on malformed, mutated, and random inputs" {
             gpa.free(img.rgba);
         } else |_| {}
     }
+}
+
+test "auto-assigned Sixel id does not evict an explicit Kitty i=1 image" {
+    const gpa = std.testing.allocator;
+    var store: Store = .{};
+    defer store.deinit(gpa);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(gpa);
+    _ = store.handleKitty(gpa, "Ga=T,i=1,f=32,s=1,v=1,q=2;/////w==", 0, 0, &reply);
+    _ = store.handleSixel(gpa, "0;0;0q#0;2;100;0;0#0!4~", 0, 10);
+    try std.testing.expectEqual(@as(usize, 2), store.images.count());
+    try std.testing.expectEqual(@as(usize, 2), store.placements.items.len);
+    try std.testing.expect(store.images.contains(1));
+    var kitty_placed = false;
+    for (store.placements.items) |p| {
+        if (p.image_id == 1) kitty_placed = true;
+    }
+    try std.testing.expect(kitty_placed);
 }
 
 test "fuzz decodeSixel and Store.handleSixel on malformed and extreme RLE inputs" {

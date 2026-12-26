@@ -1078,7 +1078,7 @@ pub const VulkanGpu = struct {
         r.has_frame_hash = false;
     }
 
-    pub fn frameHash(r: *const VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) u64 {
+    pub fn frameHash(r: *const VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const DrawImage) u64 {
         var h = std.hash.Wyhash.init(0x517cc1b727220a95);
         h.update(&.{ bg.r, bg.g, bg.b, @intFromBool(r.opacity_cells), @intFromBool(r.gamma_blending) });
         h.update(std.mem.asBytes(&r.opacity));
@@ -1087,6 +1087,7 @@ pub const VulkanGpu = struct {
         h.update(std.mem.asBytes(&r.height));
         h.update(std.mem.sliceAsBytes(back));
         h.update(std.mem.sliceAsBytes(front));
+        h.update(std.mem.sliceAsBytes(overlay));
         for (images) |im| {
             h.update(std.mem.asBytes(&im.id));
             h.update(std.mem.asBytes(&im.gen));
@@ -1104,11 +1105,11 @@ pub const VulkanGpu = struct {
     }
 
     pub fn present(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
-        return r.presentWithImages(bg, back, front, &.{});
+        return r.presentWithImages(bg, back, front, &.{}, &.{});
     }
 
-    pub fn presentWithImages(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
-        r.last_frame_hash = r.frameHash(bg, back, front, images);
+    pub fn presentWithImages(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const DrawImage) !void {
+        r.last_frame_hash = r.frameHash(bg, back, front, overlay, images);
         r.has_frame_hash = true;
         const l = &r.vk_loader;
         r.frame_seq +%= 1;
@@ -1208,7 +1209,7 @@ pub const VulkanGpu = struct {
             }
         }
 
-        const n = eff_back.len + front.len;
+        const n = eff_back.len + front.len + overlay.len;
         if (n > f.inst_cap) {
             if (f.inst_mapped != null and f.inst_mem != .null_handle) l.unmapMemory(r.device, f.inst_mem);
             if (f.inst_buf != .null_handle) l.destroyBuffer(r.device, f.inst_buf, null);
@@ -1232,8 +1233,10 @@ pub const VulkanGpu = struct {
             const dst = f.inst_mapped.?;
             const a = std.mem.sliceAsBytes(eff_back);
             const b = std.mem.sliceAsBytes(front);
+            const ov = std.mem.sliceAsBytes(overlay);
             if (a.len > 0) @memcpy(dst[0..a.len], a);
             if (b.len > 0) @memcpy(dst[a.len..][0..b.len], b);
+            if (ov.len > 0) @memcpy(dst[a.len + b.len ..][0..ov.len], ov);
         }
 
         try check(l.resetCommandBuffer(f.cmd, 0));
@@ -1412,6 +1415,13 @@ pub const VulkanGpu = struct {
             if (has_above) {
                 l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.img_pipeline);
                 for (images) |im| if (im.z_index >= 0) r.drawImageCmd(f.cmd, im);
+            }
+            if (overlay.len > 0) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+                l.cmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipe_layout, 0, 1, @ptrCast(&r.desc_set), 0, null);
+                l.cmdPushConstants(f.cmd, r.pipe_layout, pc_stages, 0, 16, &inv);
+                l.cmdBindVertexBuffers(f.cmd, 0, 1, @ptrCast(&f.inst_buf), @ptrCast(&off));
+                l.cmdDraw(f.cmd, 4, @intCast(overlay.len), 0, @intCast(eff_back.len + front.len));
             }
         }
 

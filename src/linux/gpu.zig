@@ -60,10 +60,10 @@ pub const LinuxGpu = union(enum) {
         return g.* == .egl or g.* == .vulkan;
     }
 
-    pub fn frameHash(g: *const LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad, images: []const DrawImage) u64 {
+    pub fn frameHash(g: *const LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad, overlay: []const render.Quad, images: []const DrawImage) u64 {
         return switch (g.*) {
-            .egl => |*e| e.frameHash(bg, back, front, images),
-            .vulkan => |*v| v.frameHash(bg, back, front, images),
+            .egl => |*e| e.frameHash(bg, back, front, overlay, images),
+            .vulkan => |*v| v.frameHash(bg, back, front, overlay, images),
             .shm => 0,
         };
     }
@@ -140,11 +140,11 @@ pub const LinuxGpu = union(enum) {
         }
     }
 
-    pub fn presentWithImages(g: *LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad, images: []const DrawImage) !void {
+    pub fn presentWithImages(g: *LinuxGpu, bg: core.palette.Rgb, back: []const render.Quad, front: []const render.Quad, overlay: []const render.Quad, images: []const DrawImage) !void {
         switch (g.*) {
-            .shm => |*s| try s.presentWithImages(bg, back, front, images),
-            .egl => |*e| try e.presentWithImages(bg, back, front, images),
-            .vulkan => |*v| try v.presentWithImages(bg, back, front, images),
+            .shm => |*s| try s.presentWithImages(bg, back, front, overlay, images),
+            .egl => |*e| try e.presentWithImages(bg, back, front, overlay, images),
+            .vulkan => |*v| try v.presentWithImages(bg, back, front, overlay, images),
         }
     }
 };

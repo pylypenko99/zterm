@@ -315,6 +315,7 @@ pub const EglGpu = struct {
         height: u32,
         back: []const Quad,
         front: []const Quad,
+        overlay: []const Quad,
         images: []const shm.DrawImage,
     ) u64 {
         var h: u64 = 0xcbf29ce484222325;
@@ -326,13 +327,18 @@ pub const EglGpu = struct {
         h = mix64(h, (@as(u64, op_bits) << 32) | ct_bits);
         h = mix64(h, flags);
         h = mix64(h, (@as(u64, back.len) << 32) | front.len);
-        h = mix64(h, images.len);
+        h = mix64(h, (@as(u64, overlay.len) << 32) | images.len);
         for (back) |q| {
             const words: *align(1) const [2]u64 = @ptrCast(&q);
             const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
             h = mix64(mix64(mix64(h, words[0]), words[1]), tail.*);
         }
         for (front) |q| {
+            const words: *align(1) const [2]u64 = @ptrCast(&q);
+            const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
+            h = mix64(mix64(mix64(h, words[0]), words[1]), tail.*);
+        }
+        for (overlay) |q| {
             const words: *align(1) const [2]u64 = @ptrCast(&q);
             const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
             h = mix64(mix64(mix64(h, words[0]), words[1]), tail.*);
@@ -348,8 +354,8 @@ pub const EglGpu = struct {
         return h;
     }
 
-    pub fn frameHash(g: *const EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const shm.DrawImage) u64 {
-        return computeFrameHash(bg, g.opacity, g.opacity_cells, g.gamma_blending, g.text_contrast, g.width, g.height, back, front, images);
+    pub fn frameHash(g: *const EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const shm.DrawImage) u64 {
+        return computeFrameHash(bg, g.opacity, g.opacity_cells, g.gamma_blending, g.text_contrast, g.width, g.height, back, front, overlay, images);
     }
 
     pub fn isUnchanged(g: *const EglGpu, hash: u64) bool {
@@ -496,12 +502,12 @@ pub const EglGpu = struct {
     }
 
     pub fn present(g: *EglGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
-        return g.presentWithImages(bg, back, front, &.{});
+        return g.presentWithImages(bg, back, front, &.{}, &.{});
     }
 
-    pub fn presentWithImages(g: *EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const shm.DrawImage) !void {
+    pub fn presentWithImages(g: *EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const shm.DrawImage) !void {
         const t0 = if (g.log_timer) nowNs() else 0;
-        const fhash = g.frameHash(bg, back, front, images);
+        const fhash = g.frameHash(bg, back, front, overlay, images);
         g.frame_seq +%= 1;
         g.makeCurrentIfNeeded();
         c.glViewport(0, 0, @intCast(g.width), @intCast(g.height));
@@ -523,6 +529,10 @@ pub const EglGpu = struct {
         try g.appendQuads(front, bg, false);
         g.flushQuads();
         for (images) |im| if (im.z_index >= 0) g.drawImage(im);
+        if (overlay.len > 0) {
+            try g.appendQuads(overlay, bg, false);
+            g.flushQuads();
+        }
 
         _ = c.eglSwapBuffers(g.egl_dpy, g.egl_surf);
         g.last_frame_hash = fhash;
@@ -573,21 +583,23 @@ test "EglGpu computeFrameHash detects bg, opacity, quad, and image changes" {
         .z_index = 0,
     };
 
-    const h0 = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
-    const h_same = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h0 = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
+    const h_same = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
     try std.testing.expectEqual(h0, h_same);
 
-    const h_bg = EglGpu.computeFrameHash(.{ .r = 0x20, .g = 0x18, .b = 0x18 }, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
-    const h_op = EglGpu.computeFrameHash(bg, 0.85, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
-    const h_gamma = EglGpu.computeFrameHash(bg, 1.0, false, true, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
-    const h_ct = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.3, 800, 600, &.{}, &.{q1}, &.{im1});
-    const h_q = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q2}, &.{im1});
-    const h_im = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im2});
+    const h_bg = EglGpu.computeFrameHash(.{ .r = 0x20, .g = 0x18, .b = 0x18 }, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
+    const h_op = EglGpu.computeFrameHash(bg, 0.85, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
+    const h_gamma = EglGpu.computeFrameHash(bg, 1.0, false, true, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
+    const h_ct = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.3, 800, 600, &.{}, &.{q1}, &.{}, &.{im1});
+    const h_q = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q2}, &.{}, &.{im1});
+    const h_ov = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{q2}, &.{im1});
+    const h_im = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{}, &.{im2});
 
     try std.testing.expect(h0 != h_bg);
     try std.testing.expect(h0 != h_op);
     try std.testing.expect(h0 != h_gamma);
     try std.testing.expect(h0 != h_ct);
     try std.testing.expect(h0 != h_q);
+    try std.testing.expect(h0 != h_ov);
     try std.testing.expect(h0 != h_im);
 }

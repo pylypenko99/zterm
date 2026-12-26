@@ -304,7 +304,7 @@ def clear():
 
 def banner():
     w("\x1b[38;2;137;180;250m╭──────────────────────────────────────────────────────────────────────────────────╮\x1b[0m\r\n")
-    w("\x1b[38;2;137;180;250m│\x1b[0m  \x1b[1;38;2;166;227;161m⚡ zterm 0.1.0\x1b[0m  \x1b[38;2;108;112;134m│\x1b[0m  \x1b[38;2;205;214;244mZig · OpenGL 3.3 / Vulkan 1.0 · OpenConsole 1.25 · Wayland\x1b[0m     \x1b[38;2;137;180;250m│\x1b[0m\r\n")
+    w("\x1b[38;2;137;180;250m│\x1b[0m  \x1b[1;38;2;166;227;161m⚡ zterm 0.1.1\x1b[0m  \x1b[38;2;108;112;134m│\x1b[0m  \x1b[38;2;205;214;244mZig · OpenGL 3.3 / Vulkan 1.0 · OpenConsole 1.25 · Wayland\x1b[0m   \x1b[38;2;137;180;250m│\x1b[0m\r\n")
     w("\x1b[38;2;137;180;250m╰──────────────────────────────────────────────────────────────────────────────────╯\x1b[0m\r\n")
 
 def scene_hero():
@@ -396,7 +396,7 @@ def scene_logs():
         "\x1b[90m22:41:05\x1b[0m \x1b[32mINFO \x1b[0m session id 550e8400-e29b-41d4-a716-446655440000 ready",
         "\x1b[90m22:41:06\x1b[0m \x1b[33mWARN \x1b[0m cache miss at \x1b[36msrc/win/font.zig:485:5\x1b[0m (commit b722dcf)",
         "\x1b[90m22:41:07\x1b[0m \x1b[31mERROR\x1b[0m vulkan device lost fallback -> OpenGL 3.3 Core",
-        "\x1b[90m22:41:08\x1b[0m \x1b[32mINFO \x1b[0m release archive \x1b[34mhttps://example.com/zterm-0.1.0.zip\x1b[0m",
+        "\x1b[90m22:41:08\x1b[0m \x1b[32mINFO \x1b[0m release archive \x1b[34mhttps://example.com/zterm-0.1.1.zip\x1b[0m",
         "\x1b[90m22:41:09\x1b[0m \x1b[32mINFO \x1b[0m benchmark 262.3 MiB/s DSR barrier OK (5/5 runs)",
         "\x1b[90m22:41:10\x1b[0m \x1b[32mINFO \x1b[0m peer 10.0.0.15 connected via Named Pipe (ZTM1)",
     ]

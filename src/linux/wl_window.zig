@@ -690,7 +690,7 @@ pub const Window = struct {
             if (pl.row_id + pl.rows <= first_id or pl.row_id >= last_id) continue;
             const img = p.state.term.graphics.images.getPtr(pl.image_id) orelse continue;
             const row_off: i32 = @intCast(@as(i64, @intCast(pl.row_id)) - @as(i64, @intCast(first_id)));
-            w.draw_images.append(w.gpa, .{
+            const raw_im: DrawImage = .{
                 .id = img.id ^ (@as(u32, p.id) << 24),
                 .gen = img.gen,
                 .dst_x = rect.x + p.pad_x_eff + @as(i32, @intCast(pl.col)) * cw,
@@ -705,7 +705,10 @@ pub const Window = struct {
                 .img_h = img.height,
                 .rgba = img.rgba,
                 .z_index = pl.z_index,
-            }) catch return;
+            };
+            if (render.clipDrawImage(raw_im, rect.x, rect.y, rect.w, rect.h)) |clipped| {
+                w.draw_images.append(w.gpa, clipped) catch return;
+            }
         }
     }
 
@@ -838,7 +841,7 @@ pub const Window = struct {
                 const rem = w.bell_until_ms - now_m;
                 const a: u8 = @intCast(@min(96, (rem * 96) / w.cfg.bell_duration_ms));
                 if (a > 0) {
-                    w.renderer.front.append(w.gpa, .{
+                    w.renderer.overlay.append(w.gpa, .{
                         .x = 0,
                         .y = 0,
                         .w = @intCast(@max(0, gw)),
@@ -854,7 +857,7 @@ pub const Window = struct {
         }
 
         if (w.renderer.gpu.isDirectPresent()) {
-            const fhash = w.renderer.gpu.frameHash(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items);
+            const fhash = w.renderer.gpu.frameHash(bg, w.renderer.back.items, w.renderer.front.items, w.renderer.overlay.items, w.draw_images.items);
             if (w.first_commit_done and w.renderer.gpu.isUnchanged(fhash)) {
                 if (w.pty_dirty_seen) {
                     w.pty_dirty_seen = false;
@@ -871,7 +874,7 @@ pub const Window = struct {
                 _ = c.wl_callback_add_listener(cb, &frame_listener, w);
                 w.frame_cb = cb;
             }
-            w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch {
+            w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.renderer.overlay.items, w.draw_images.items) catch {
                 if (w.frame_cb) |fcb| {
                     c.wl_callback_destroy(fcb);
                     w.frame_cb = null;
@@ -887,7 +890,7 @@ pub const Window = struct {
             return;
         }
 
-        w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch return;
+        w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.renderer.overlay.items, w.draw_images.items) catch return;
 
         const shm_gpu = &w.renderer.gpu.shm;
         if (w.first_commit_done and shm_gpu.pending_damage.items.len == 0) return;

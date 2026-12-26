@@ -594,10 +594,10 @@ pub const OpenGlGpu = struct {
     }
 
     pub fn present(r: *OpenGlGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
-        return r.presentWithImages(bg, back, front, &.{});
+        return r.presentWithImages(bg, back, front, &.{}, &.{});
     }
 
-    pub fn presentWithImages(r: *OpenGlGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
+    pub fn presentWithImages(r: *OpenGlGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const DrawImage) !void {
         if (c.wglGetCurrentContext() != r.rc) _ = c.wglMakeCurrent(r.hdc, r.rc);
         r.frame_seq +%= 1;
         c.glViewport(0, 0, @intCast(r.width), @intCast(r.height));
@@ -626,11 +626,13 @@ pub const OpenGlGpu = struct {
 
         if (images.len == 0) {
             try r.drawQuadsPair(eff_back, front);
+            if (overlay.len > 0) try r.drawQuads(overlay);
         } else {
             try r.drawQuads(eff_back);
             for (images) |im| if (im.z_index < 0) r.drawImage(im);
             try r.drawQuads(front);
             for (images) |im| if (im.z_index >= 0) r.drawImage(im);
+            if (overlay.len > 0) try r.drawQuads(overlay);
             r.evictStaleImages();
         }
         _ = c.SwapBuffers(r.hdc);

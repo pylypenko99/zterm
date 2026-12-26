@@ -1,6 +1,6 @@
 # zterm
 
-Швидкий, модульний термінал на Zig для **Linux (Wayland)** і **Windows (OpenGL 3.3 Core / Vulkan 1.0 / OpenConsole)**. Сумісний з `alacritty.toml` і додає власну систему модулів (`~/.config/zterm/zterm.toml`).
+Швидкий, модульний термінал на Zig для **Linux (Wayland)** і **Windows (OpenGL 3.3 Core / Vulkan 1.0 / OpenConsole)**. Має власний конфіг `~/.config/zterm/zterm.toml` (`%APPDATA%\zterm\zterm.toml` на Windows), який створюється автоматично під час першого запуску, і систему модулів; конфіги інших терміналів не читаються (ключі в стилі `alacritty.toml` при цьому розпізнаються).
 
 <p align="center">
   <img src="docs/media/hero.gif" alt="Демонстрація zterm: лігатури, ZWJ-емодзі, Kitty/Sixel графіка, спліти, теми та ConfigEditor" width="840" />

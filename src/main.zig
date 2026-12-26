@@ -775,7 +775,7 @@ const App = struct {
             if (pl.row_id + pl.rows <= first_id or pl.row_id >= last_id) continue;
             const img = p.state.term.graphics.images.getPtr(pl.image_id) orelse continue;
             const row_off: i32 = @intCast(@as(i64, @intCast(pl.row_id)) - @as(i64, @intCast(first_id)));
-            a.draw_images.append(a.gpa, .{
+            const raw_im: DrawImage = .{
                 .id = img.id ^ (@as(u32, p.id) << 24),
                 .gen = img.gen,
                 .dst_x = rect.x + p.pad_x_eff + @as(i32, @intCast(pl.col)) * cw,
@@ -790,7 +790,10 @@ const App = struct {
                 .img_h = img.height,
                 .rgba = img.rgba,
                 .z_index = pl.z_index,
-            }) catch return;
+            };
+            if (rendermod.clipDrawImage(raw_im, rect.x, rect.y, rect.w, rect.h)) |clipped| {
+                a.draw_images.append(a.gpa, clipped) catch return;
+            }
         }
     }
 
@@ -1000,7 +1003,7 @@ const App = struct {
                 const rem = a.bell_until_ms - now_m;
                 const alpha: u8 = @intCast(@min(96, (rem * 96) / a.cfg.bell_duration_ms));
                 if (alpha > 0) {
-                    a.renderer.front.append(a.gpa, .{
+                    a.renderer.overlay.append(a.gpa, .{
                         .x = 0,
                         .y = 0,
                         .w = @intCast(@max(0, gw)),
@@ -1014,7 +1017,7 @@ const App = struct {
                 a.bell_until_ms = 0;
             }
         }
-        a.renderer.gpu.presentWithImages(bg, a.renderer.back.items, a.renderer.front.items, a.draw_images.items) catch |e| std.log.err("present: {t}", .{e});
+        a.renderer.gpu.presentWithImages(bg, a.renderer.back.items, a.renderer.front.items, a.renderer.overlay.items, a.draw_images.items) catch |e| std.log.err("present: {t}", .{e});
         if (a.pty_dirty_seen) {
             a.pty_dirty_seen = false;
             a.recordLatency();
@@ -3385,7 +3388,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const path = cfg_override orelse try config.defaultPath(gpa, sys);
+    const path = cfg_override orelse if (check_config_mode or init_config_mode)
+        try config.defaultPath(gpa, sys)
+    else
+        try config.ensureDefaultPath(gpa, sys);
     if (check_config_mode) {
         const target = check_config_target orelse path;
         var rep = try config.checkConfig(gpa, sys, target);

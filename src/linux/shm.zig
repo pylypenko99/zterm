@@ -89,6 +89,7 @@ pub const ShmGpu = struct {
     pending_damage: std.ArrayList(DamageRect) = .empty,
     stripe_lists_back: std.ArrayList(std.ArrayList(u32)) = .empty,
     stripe_lists_front: std.ArrayList(std.ArrayList(u32)) = .empty,
+    stripe_lists_overlay: std.ArrayList(std.ArrayList(u32)) = .empty,
     stripe_lists_img: std.ArrayList(std.ArrayList(u32)) = .empty,
     stripe_hashes: std.ArrayList(u64) = .empty,
     log_timer: bool = false,
@@ -115,6 +116,8 @@ pub const ShmGpu = struct {
         g.stripe_lists_back.deinit(g.gpa);
         for (g.stripe_lists_front.items) |*l| l.deinit(g.gpa);
         g.stripe_lists_front.deinit(g.gpa);
+        for (g.stripe_lists_overlay.items) |*l| l.deinit(g.gpa);
+        g.stripe_lists_overlay.deinit(g.gpa);
         for (g.stripe_lists_img.items) |*l| l.deinit(g.gpa);
         g.stripe_lists_img.deinit(g.gpa);
         g.stripe_hashes.deinit(g.gpa);
@@ -230,10 +233,12 @@ pub const ShmGpu = struct {
         while (g.stripe_lists_back.items.len < n) {
             try g.stripe_lists_back.append(g.gpa, .empty);
             try g.stripe_lists_front.append(g.gpa, .empty);
+            try g.stripe_lists_overlay.append(g.gpa, .empty);
             try g.stripe_lists_img.append(g.gpa, .empty);
         }
         for (g.stripe_lists_back.items[0..n]) |*l| l.clearRetainingCapacity();
         for (g.stripe_lists_front.items[0..n]) |*l| l.clearRetainingCapacity();
+        for (g.stripe_lists_overlay.items[0..n]) |*l| l.clearRetainingCapacity();
         for (g.stripe_lists_img.items[0..n]) |*l| l.clearRetainingCapacity();
         try g.stripe_hashes.resize(g.gpa, n);
     }
@@ -249,10 +254,10 @@ pub const ShmGpu = struct {
     }
 
     pub fn present(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
-        return g.presentWithImages(bg, back, front, &.{});
+        return g.presentWithImages(bg, back, front, &.{}, &.{});
     }
 
-    pub fn presentWithImages(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
+    pub fn presentWithImages(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad, overlay: []const Quad, images: []const DrawImage) !void {
         const t0 = if (g.log_timer) nowNs() else 0;
         const slot = try g.acquireBuffer();
         const stripes: usize = (g.height + stripe_h - 1) / stripe_h;
@@ -277,6 +282,15 @@ pub const ShmGpu = struct {
             const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
             const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
             for (s0..s1 + 1) |si| try g.stripe_lists_front.items[si].append(g.gpa, @intCast(qi));
+        }
+        for (overlay, 0..) |q, qi| {
+            if (q.w == 0 or q.h == 0) continue;
+            const y0 = @max(0, @as(i32, q.y));
+            const y1 = @min(@as(i32, @intCast(g.height)), @as(i32, q.y) + @as(i32, q.h));
+            if (y0 >= y1) continue;
+            const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
+            const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
+            for (s0..s1 + 1) |si| try g.stripe_lists_overlay.items[si].append(g.gpa, @intCast(qi));
         }
         if (has_imgs) {
             for (images, 0..) |im, ii| {
@@ -307,6 +321,8 @@ pub const ShmGpu = struct {
             for (g.stripe_lists_back.items[si].items) |qi| hashQuad(&sh, back[qi]);
             sh = mix64(sh, 0xaa);
             for (g.stripe_lists_front.items[si].items) |qi| hashQuad(&sh, front[qi]);
+            sh = mix64(sh, 0xcc);
+            for (g.stripe_lists_overlay.items[si].items) |qi| hashQuad(&sh, overlay[qi]);
             if (has_imgs) {
                 sh = mix64(sh, 0x55);
                 for (g.stripe_lists_img.items[si].items) |ii| {
@@ -345,6 +361,7 @@ pub const ShmGpu = struct {
                     if (images[ii].z_index >= 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
                 }
             }
+            for (g.stripe_lists_overlay.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, overlay[qi], bg, bg_a, false);
         }
         if (run_start) |rs| {
             try g.pending_damage.append(g.gpa, .{ .x = 0, .y = @intCast(rs), .w = @intCast(w), .h = @intCast(h - rs) });

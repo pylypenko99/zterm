@@ -1,4 +1,4 @@
-.TH ZTERM 1 "December 2026" "zterm 0.1.0" "User Commands"
+.TH ZTERM 1 "December 2026" "zterm 0.1.1" "User Commands"
 .SH NAME
 zterm, zterm-client \- fast, modular Wayland terminal emulator written in Zig
 .SH SYNOPSIS
@@ -147,7 +147,7 @@ Override location of shell integration scripts.
 .SH FILES
 .TP
 .I ~/.config/zterm/zterm.toml
-User configuration file (falls back to \fI~/.config/alacritty/alacritty.toml\fR and \fI/etc/xdg/zterm/zterm.toml\fR).
+User configuration file (falls back to \fI/etc/xdg/zterm/zterm.toml\fR). Created from the built-in template on first run if missing. Configuration files of other terminals are never read.
 .TP
 .I /usr/share/zterm/shell-integration/
 Shell integration scripts for \fBbash\fR, \fBzsh\fR, and \fBfish\fR.

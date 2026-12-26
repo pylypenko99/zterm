@@ -1,4 +1,4 @@
-//! Loads alacritty.toml into the settings zterm understands.
+//! Loads zterm.toml (its own config; Alacritty-style keys are understood) into the settings zterm uses.
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core");
@@ -144,21 +144,28 @@ pub const System = struct {
     env: *const std.process.Environ.Map,
 };
 
-/// Path of the configuration file: prefers `zterm/zterm.toml`, then `alacritty/alacritty.toml`,
-/// then `/etc/xdg/zterm/zterm.toml` on Linux, falling back to `userConfigPath`.
+/// Path of zterm's own configuration file. Other terminals' configs (e.g. Alacritty) are never read:
+/// `zterm/zterm.toml` in the user config dir, then `/etc/xdg/zterm/zterm.toml` on Linux,
+/// falling back to `userConfigPath`. The result is always allocated with `arena`.
 pub fn defaultPath(arena: Allocator, sys: System) ![]const u8 {
     const zp = try userConfigPath(arena, sys);
     if (modified(sys, zp) != null) return zp;
-    if (windows) {
-        const base = sys.env.get("APPDATA") orelse ".";
-        return std.mem.concat(arena, u8, &.{ base, "\\alacritty\\alacritty.toml" });
+    if (!windows) {
+        const sys_cfg = "/etc/xdg/zterm/zterm.toml";
+        if (modified(sys, sys_cfg) != null) {
+            arena.free(zp);
+            return arena.dupe(u8, sys_cfg);
+        }
     }
-    const base = sys.env.get("XDG_CONFIG_HOME") orelse try std.mem.concat(arena, u8, &.{ sys.env.get("HOME") orelse ".", "/.config" });
-    const ap = try std.mem.concat(arena, u8, &.{ base, "/alacritty/alacritty.toml" });
-    if (modified(sys, ap) != null) return ap;
-    const sys_cfg = "/etc/xdg/zterm/zterm.toml";
-    if (modified(sys, sys_cfg) != null) return sys_cfg;
     return zp;
+}
+
+/// Like `defaultPath`, but on first run creates the user's `zterm.toml` from the embedded template.
+/// Failure to write is not fatal: built-in defaults are used instead.
+pub fn ensureDefaultPath(arena: Allocator, sys: System) ![]const u8 {
+    const path = try defaultPath(arena, sys);
+    if (modified(sys, path) == null) _ = writeDefaultConfig(arena, sys, path, false) catch {};
+    return path;
 }
 
 /// Writes the embedded full configuration template to `target_path` (or `userConfigPath`).
@@ -169,7 +176,13 @@ pub fn writeDefaultConfig(arena: Allocator, sys: System, target_path: ?[]const u
     if (std.fs.path.dirname(path)) |dir| {
         if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(sys.io, dir);
     }
-    try std.Io.Dir.cwd().writeFile(sys.io, .{ .sub_path = path, .data = template_toml });
+    // The template documents the Linux default font; use the Windows default there.
+    const data = if (windows)
+        try std.mem.replaceOwned(u8, arena, template_toml, "normal = { family = \"monospace\" }", "normal = { family = \"Consolas\" }")
+    else
+        template_toml;
+    defer if (windows) arena.free(data);
+    try std.Io.Dir.cwd().writeFile(sys.io, .{ .sub_path = path, .data = data });
     return path;
 }
 

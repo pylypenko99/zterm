@@ -60,6 +60,43 @@ pub const DrawImage = struct {
     z_index: i32 = 0,
 };
 
+/// Clips an inline image placement to `(clip_x, clip_y, clip_w, clip_h)`,
+/// proportionally cropping its source rectangle so images never bleed across split borders.
+pub fn clipDrawImage(im: DrawImage, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32) ?DrawImage {
+    if (im.dst_w <= 0 or im.dst_h <= 0 or im.img_w == 0 or im.img_h == 0 or clip_w <= 0 or clip_h <= 0) return null;
+    const nx0 = @max(im.dst_x, clip_x);
+    const ny0 = @max(im.dst_y, clip_y);
+    const nx1 = @min(im.dst_x + im.dst_w, clip_x + clip_w);
+    const ny1 = @min(im.dst_y + im.dst_h, clip_y + clip_h);
+    if (nx1 <= nx0 or ny1 <= ny0) return null;
+
+    const orig_sw = if (im.src_w > 0) @min(im.src_w, im.img_w -| im.src_x) else im.img_w -| im.src_x;
+    const orig_sh = if (im.src_h > 0) @min(im.src_h, im.img_h -| im.src_y) else im.img_h -| im.src_y;
+    if (orig_sw == 0 or orig_sh == 0) return null;
+
+    const dw: u64 = @intCast(im.dst_w);
+    const dh: u64 = @intCast(im.dst_h);
+    var nsx = im.src_x + @as(u32, @intCast(@divTrunc(@as(u64, @intCast(nx0 - im.dst_x)) * orig_sw, dw)));
+    var nsy = im.src_y + @as(u32, @intCast(@divTrunc(@as(u64, @intCast(ny0 - im.dst_y)) * orig_sh, dh)));
+    var nsw = @max(@as(u32, 1), @as(u32, @intCast(@divTrunc(@as(u64, @intCast(nx1 - nx0)) * orig_sw, dw))));
+    var nsh = @max(@as(u32, 1), @as(u32, @intCast(@divTrunc(@as(u64, @intCast(ny1 - ny0)) * orig_sh, dh))));
+    nsx = @min(nsx, im.img_w - 1);
+    nsy = @min(nsy, im.img_h - 1);
+    nsw = @min(nsw, im.img_w - nsx);
+    nsh = @min(nsh, im.img_h - nsy);
+
+    var out = im;
+    out.dst_x = nx0;
+    out.dst_y = ny0;
+    out.dst_w = nx1 - nx0;
+    out.dst_h = ny1 - ny0;
+    out.src_x = nsx;
+    out.src_y = nsy;
+    out.src_w = nsw;
+    out.src_h = nsh;
+    return out;
+}
+
 pub const OverlayItem = struct {
     label: []const u8,
     shortcut: []const u8 = "",
@@ -383,6 +420,8 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         box_buf: std.ArrayList(u8) = .empty,
         back: std.ArrayList(Quad) = .empty,
         front: std.ArrayList(Quad) = .empty,
+        /// UI chrome and modal overlays drawn on top of all terminal content and inline images.
+        overlay: std.ArrayList(Quad) = .empty,
         rows: std.ArrayList(RowCache) = .empty,
         cache_valid: bool = false,
         last_cols: usize = 0,
@@ -425,6 +464,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.box_buf.deinit(r.gpa);
             r.back.deinit(r.gpa);
             r.front.deinit(r.gpa);
+            r.overlay.deinit(r.gpa);
         }
 
         /// Submits the quads made by `build`. Needs no terminal lock.
@@ -590,6 +630,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         pub fn build(r: *Renderer, t: *Terminal, font: *Font, f: Frame) !void {
             r.back.clearRetainingCapacity();
             r.front.clearRetainingCapacity();
+            r.overlay.clearRetainingCapacity();
             r.rebuilt_rows = 0;
 
             const g = t.screen();
@@ -725,29 +766,29 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 try r.front.appendSlice(r.gpa, c.front.items);
             }
 
-            // Overlays appended on top of cached rows so they do not invalidate row caches.
+            // Overlays appended on top of cached rows AND inline images.
             if (f.scrollbar) {
                 const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
                 const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
-                try r.drawScrollbar(&r.front, 0, 0, area_w, area_h, t, f);
+                try r.drawScrollbar(&r.overlay, 0, 0, area_w, area_h, t, f);
             }
             if (f.progress.state != .hidden) {
-                try r.drawProgressBar(&r.front, f.progress, f.pad_x, f.pad_y, @as(i32, @intCast(g.cols)) * cw, t.colors);
+                try r.drawProgressBar(&r.overlay, f.progress, f.pad_x, f.pad_y, @as(i32, @intCast(g.cols)) * cw, t.colors);
             }
             if (f.preedit) |pe| if (pe.len > 0 and f.offset == 0) {
                 const px = f.pad_x + @as(i32, @intCast(t.cur.pos.x)) * cw;
                 const py = f.pad_y + @as(i32, @intCast(t.cur.pos.y)) * ch;
-                try r.drawPreedit(&r.front, font, pe, px, py, @as(i32, @intCast(g.cols)) * cw + f.pad_x, t.colors);
+                try r.drawPreedit(&r.overlay, font, pe, px, py, @as(i32, @intCast(g.cols)) * cw + f.pad_x, t.colors);
             };
             if (f.overlay) |ov| {
                 const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
                 const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
-                try r.drawOverlay(&r.front, font, ov, 0, 0, area_w, area_h, t.colors);
+                try r.drawOverlay(&r.overlay, font, ov, 0, 0, area_w, area_h, t.colors);
             }
             if (f.config_editor) |ce| {
                 const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
                 const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
-                try r.drawConfigEditor(&r.front, font, ce, 0, 0, area_w, area_h, t.colors);
+                try r.drawConfigEditor(&r.overlay, font, ce, 0, 0, area_w, area_h, t.colors);
             }
             _ = overlay_changed;
 
@@ -782,6 +823,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         pub fn beginMulti(r: *Renderer) void {
             r.back.clearRetainingCapacity();
             r.front.clearRetainingCapacity();
+            r.overlay.clearRetainingCapacity();
             r.rebuilt_rows = 0;
         }
 
@@ -830,20 +872,20 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 r.rebuilt_rows += 1;
             }
             if (f.progress.state != .hidden) {
-                try r.drawProgressBar(&r.front, f.progress, rect_x, rect_y, rect_w, t.colors);
+                try r.drawProgressBar(&r.overlay, f.progress, rect_x, rect_y, rect_w, t.colors);
             }
             if (f.preedit) |pe| if (pe.len > 0 and f.offset == 0) {
                 const px = f.pad_x + @as(i32, @intCast(t.cur.pos.x)) * cw;
                 const py = f.pad_y + @as(i32, @intCast(t.cur.pos.y)) * ch;
-                try r.drawPreedit(&r.front, font, pe, px, py, rect_x + rect_w, t.colors);
+                try r.drawPreedit(&r.overlay, font, pe, px, py, rect_x + rect_w, t.colors);
             };
             if (f.scrollbar) {
-                try r.drawScrollbar(&r.front, rect_x, rect_y, rect_w, rect_h, t, f);
+                try r.drawScrollbar(&r.overlay, rect_x, rect_y, rect_w, rect_h, t, f);
             }
             if (draw_border and !f.focused and f.dim_opacity < 0.999) {
                 const alpha: u8 = @intFromFloat(std.math.clamp((1.0 - f.dim_opacity) * 255.0, 0.0, 220.0));
                 if (alpha > 0) {
-                    try r.front.append(r.gpa, .{
+                    try r.overlay.append(r.gpa, .{
                         .x = @intCast(std.math.clamp(rect_x, -32768, 32767)),
                         .y = @intCast(std.math.clamp(rect_y, -32768, 32767)),
                         .w = @intCast(@min(@max(0, rect_w), 65535)),
@@ -855,13 +897,13 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
             if (draw_border) {
                 const bcol = if (f.focused) t.colors.pane.active_border else t.colors.pane.inactive_border;
-                try r.outline(&r.front, rect_x, rect_y, rect_w, rect_h, bcol);
+                try r.outline(&r.overlay, rect_x, rect_y, rect_w, rect_h, bcol);
             }
             if (f.overlay) |ov| {
-                try r.drawOverlay(&r.front, font, ov, rect_x, rect_y, rect_w, rect_h, t.colors);
+                try r.drawOverlay(&r.overlay, font, ov, rect_x, rect_y, rect_w, rect_h, t.colors);
             }
             if (f.config_editor) |ce| {
-                try r.drawConfigEditor(&r.front, font, ce, rect_x, rect_y, rect_w, rect_h, t.colors);
+                try r.drawConfigEditor(&r.overlay, font, ce, rect_x, rect_y, rect_w, rect_h, t.colors);
             }
         }
 
@@ -875,19 +917,19 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             const fg_act = colors.tabs.active_fg orelse colors.fg;
             const accent = colors.tabs.accent;
             const sep = colors.tabs.separator;
-            try r.front.append(r.gpa, solid(0, 0, width, bar_h, bg_bar));
+            try r.overlay.append(r.gpa, solid(0, 0, width, bar_h, bg_bar));
             const tw = @max(1, @divTrunc(width, @as(i32, @intCast(tabs.len))));
             for (tabs, 0..) |tab, i| {
                 const tx: i32 = @as(i32, @intCast(i)) * tw;
                 const w = if (i + 1 == tabs.len) width - tx else tw;
                 if (tab.active) {
-                    try r.front.append(r.gpa, solid(tx, 0, w, bar_h, bg_act));
-                    try r.front.append(r.gpa, solid(tx, bar_h - 2, w, 2, accent));
+                    try r.overlay.append(r.gpa, solid(tx, 0, w, bar_h, bg_act));
+                    try r.overlay.append(r.gpa, solid(tx, bar_h - 2, w, 2, accent));
                 }
                 if (tab.pinned) {
-                    try r.front.append(r.gpa, solid(tx, 0, w, 2, accent));
+                    try r.overlay.append(r.gpa, solid(tx, 0, w, 2, accent));
                 }
-                if (i > 0) try r.front.append(r.gpa, solid(tx, 2, 1, bar_h - 4, sep));
+                if (i > 0) try r.overlay.append(r.gpa, solid(tx, 2, 1, bar_h - 4, sep));
                 const ty = @divTrunc(bar_h - ch, 2);
                 const max_chars: usize = @intCast(@max(0, @divTrunc(w - cw, cw)));
                 var buf: [128]u8 = undefined;
@@ -898,7 +940,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     if (tab.zoomed) " [Z]" else "",
                     if (tab.broadcast) " [BCAST]" else "",
                 }) catch tab.title;
-                try r.drawText(&r.front, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) fg_act else colors.tabs.inactive_fg);
+                try r.drawText(&r.overlay, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) fg_act else colors.tabs.inactive_fg);
             }
         }
 
@@ -1782,7 +1824,7 @@ test "selection colors and dark/light theme UI colors" {
     r.beginMulti();
     try r.addPane(&t, &font, frame, 0, 20, 160, 100, true);
     var saw_inactive_border = false;
-    for (r.front.items) |q| {
+    for (r.overlay.items) |q| {
         if (q.kind == .solid and std.meta.eql(q.color, [4]u8{ light.pane.inactive_border.r, light.pane.inactive_border.g, light.pane.inactive_border.b, 255 })) {
             saw_inactive_border = true;
         }
@@ -1793,9 +1835,9 @@ test "selection colors and dark/light theme UI colors" {
     try r.addTabBar(&font, &.{
         .{ .title = "a", .active = true, .pinned = true },
     }, 320, 20, light);
-    try std.testing.expectEqual([4]u8{ light.tabs.bg.r, light.tabs.bg.g, light.tabs.bg.b, 255 }, r.front.items[0].color);
+    try std.testing.expectEqual([4]u8{ light.tabs.bg.r, light.tabs.bg.g, light.tabs.bg.b, 255 }, r.overlay.items[0].color);
     var saw_pin_bar = false;
-    for (r.front.items) |q| {
+    for (r.overlay.items) |q| {
         if (q.kind == .solid and q.y == 0 and q.h == 2 and std.meta.eql(q.color, [4]u8{ light.tabs.accent.r, light.tabs.accent.g, light.tabs.accent.b, 255 })) {
             saw_pin_bar = true;
         }
@@ -1809,7 +1851,7 @@ test "selection colors and dark/light theme UI colors" {
     frame.overlay_gen = 1;
     try r.build(&t, &font, frame);
     var saw_palette_bg = false;
-    for (r.front.items) |q| {
+    for (r.overlay.items) |q| {
         if (q.kind == .solid and std.meta.eql(q.color, [4]u8{ light.palette_ui.bg.r, light.palette_ui.bg.g, light.palette_ui.bg.b, 255 })) {
             saw_palette_bg = true;
         }
@@ -1880,7 +1922,7 @@ test "configEditorLayout hit-testing and drawConfigEditor quads" {
         .config_editor = &view,
     };
     try r.build(&t, &font, frame);
-    try std.testing.expect(r.front.items.len > 20);
+    try std.testing.expect(r.overlay.items.len > 20);
 }
 
 test "alacritty render options: bright bold, dim palette, cursor text, thickness, vi shape, glyph offset" {
@@ -2056,7 +2098,7 @@ test "scrollbar geometry, offset mapping, and unfocused split dimming" {
     r.beginMulti();
     try r.addPane(&t, &font, fr, 0, 0, 160, 100, true);
     var found_dim = false;
-    for (r.front.items) |q| {
+    for (r.overlay.items) |q| {
         if (q.kind == .solid and q.w == 160 and q.h == 100 and q.color[3] > 0 and q.color[3] < 255) {
             found_dim = true;
             break;
@@ -2069,13 +2111,60 @@ test "scrollbar geometry, offset mapping, and unfocused split dimming" {
     r.beginMulti();
     try r.addPane(&t, &font, fr, 0, 0, 160, 100, true);
     found_dim = false;
-    for (r.front.items) |q| {
+    for (r.overlay.items) |q| {
         if (q.kind == .solid and q.w == 160 and q.h == 100 and q.color[3] > 0 and q.color[3] < 255) {
             found_dim = true;
             break;
         }
     }
     try std.testing.expect(!found_dim);
+}
+
+test "clipDrawImage crops source rect proportionally and drops out-of-bounds images" {
+    const base: DrawImage = .{
+        .id = 1,
+        .gen = 1,
+        .dst_x = 10,
+        .dst_y = 20,
+        .dst_w = 100,
+        .dst_h = 80,
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = 100,
+        .src_h = 80,
+        .img_w = 100,
+        .img_h = 80,
+        .rgba = &.{},
+        .z_index = 0,
+    };
+    // Fully inside
+    const inside = clipDrawImage(base, 0, 0, 200, 200).?;
+    try std.testing.expectEqual(@as(i32, 10), inside.dst_x);
+    try std.testing.expectEqual(@as(i32, 100), inside.dst_w);
+    try std.testing.expectEqual(@as(u32, 0), inside.src_x);
+    try std.testing.expectEqual(@as(u32, 100), inside.src_w);
+
+    // Partial right/bottom clip
+    const rb = clipDrawImage(base, 0, 0, 60, 60).?;
+    try std.testing.expectEqual(@as(i32, 10), rb.dst_x);
+    try std.testing.expectEqual(@as(i32, 50), rb.dst_w);
+    try std.testing.expectEqual(@as(i32, 20), rb.dst_y);
+    try std.testing.expectEqual(@as(i32, 40), rb.dst_h);
+    try std.testing.expectEqual(@as(u32, 50), rb.src_w);
+    try std.testing.expectEqual(@as(u32, 40), rb.src_h);
+
+    // Partial left/top clip
+    const lt = clipDrawImage(base, 35, 40, 200, 200).?;
+    try std.testing.expectEqual(@as(i32, 35), lt.dst_x);
+    try std.testing.expectEqual(@as(i32, 75), lt.dst_w);
+    try std.testing.expectEqual(@as(u32, 25), lt.src_x);
+    try std.testing.expectEqual(@as(u32, 75), lt.src_w);
+    try std.testing.expectEqual(@as(u32, 20), lt.src_y);
+    try std.testing.expectEqual(@as(u32, 60), lt.src_h);
+
+    // Completely outside
+    try std.testing.expect(clipDrawImage(base, 200, 200, 50, 50) == null);
+    try std.testing.expect(clipDrawImage(base, 0, 0, 10, 100) == null);
 }
 
 test "putCluster emits a single color_glyph quad and caches it" {
