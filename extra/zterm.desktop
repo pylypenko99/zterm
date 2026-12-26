@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=zterm
+GenericName=Terminal
+Comment=Fast, modular Wayland terminal emulator written in Zig
+Exec=zterm
+Icon=zterm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;wayland;
+StartupNotify=true
+StartupWMClass=zterm
+Actions=new-client;
+
+[Desktop Action new-client]
+Name=New Client Window
+Exec=zterm --client

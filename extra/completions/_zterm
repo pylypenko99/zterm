@@ -1,0 +1,95 @@
+#compdef zterm
+
+_zterm() {
+    local -a modules msg_cmds
+    modules=(
+        links hints search vi_mode command_palette mux shell_integration
+        notifications paste_guard graphics boxdraw ligatures color_emoji
+        primary_selection fractional_scale ime appearance theme ipc
+        font_cache renderer kitty_keyboard
+    )
+    msg_cmds=(
+        'ls:List windows and panes'
+        'new-window:Open a new window'
+        'reload-config:Reload configuration'
+        'notify:Send a desktop notification'
+        'new-tab:Open a new tab'
+        'split:Split current pane'
+        'close-pane:Close active pane'
+        'set-theme:Switch color theme'
+        'set-font-size:Set font size'
+        'set-opacity:Set window opacity'
+        'send-text:Send text to active pane'
+        'get-text:Get text from active pane'
+        'latency:Print key-to-screen latency stats'
+        'save-session:Save tabs, splits, and CWDs'
+        'restore-session:Restore saved session'
+        'modules:List status of all modules'
+        'module:Toggle or configure a module'
+    )
+
+    if (( CURRENT >= 2 )) && [[ "${words[2]}" == "init-config" ]]; then
+        _arguments \
+            '(-h --help)'{-h,--help}'[Show help message and exit]' \
+            '(-f --force)'{-f,--force}'[Overwrite existing config file]' \
+            '--config=[Target configuration file path]:config file:_files'
+        return
+    fi
+
+    if (( CURRENT >= 2 )) && [[ "${words[2]}" == "msg" ]]; then
+        local -a pos
+        local i
+        for (( i = 3; i < CURRENT; i++ )); do
+            [[ "${words[i]}" == --socket=* ]] && continue
+            pos+=("${words[i]}")
+        done
+        if [[ "$words[CURRENT]" == --socket=* ]]; then
+            _files
+            return
+        fi
+        if (( ${#pos[@]} == 0 )); then
+            _describe 'msg command' msg_cmds
+            return
+        fi
+        case "${pos[1]}" in
+            split)
+                (( ${#pos[@]} == 1 )) && _values 'direction' horizontal vertical
+                ;;
+            set-theme)
+                (( ${#pos[@]} == 1 )) && _values 'theme' dark light
+                ;;
+            module)
+                if (( ${#pos[@]} == 1 )); then
+                    _values 'module' $modules
+                elif (( ${#pos[@]} == 2 )); then
+                    _values 'state' on off toggle
+                fi
+                ;;
+        esac
+        return
+    fi
+
+    _arguments -C \
+        '(-h --help)'{-h,--help}'[Show help message and exit]' \
+        '(-v --version)'{-v,--version}'[Print version and exit]' \
+        '--init-config=-[Generate full documented config file]:config file:_files' \
+        '--force[Overwrite existing config file with init-config]' \
+        '--shell=[Default shell executable]:shell:_command_names -e' \
+        '--opacity=[Background opacity (0.0..1.0)]:opacity:' \
+        '--opacity-cells[Apply opacity to non-default cell backgrounds]' \
+        '--blur[Enable Wayland background blur]' \
+        '--renderer=[Renderer backend]:renderer:(shm gpu auto)' \
+        '--theme=[Initial color theme]:theme:(dark light)' \
+        '--config=[Path to config file]:config file:_files' \
+        '(-W --window-size-chars)'{-W,--window-size-chars=}'[Initial size (COLSxLINES)]:size:' \
+        '--history=[Scrollback history lines]:lines:' \
+        '--latency-log[Log key-to-screen latency samples]' \
+        '--restore-session=-[Restore session from file]:session file:_files' \
+        '--session=[Override session file path]:session file:_files' \
+        '--server[Run as background daemon]' \
+        '--client[Open a new window via running server]' \
+        '-e[Execute command]:command:_command_names -e' \
+        '1:subcommand:(init-config msg)'
+}
+
+_zterm "$@"

@@ -84,8 +84,9 @@ max_memory_mb = 32
 - [x] Прозорість і розмиття вікна (`opacity`, `opacity_cells`, `Ctrl+Shift+PageUp/PageDown`, `ext-background-effect-v1` на Wayland, Mica/Acrylic + layered alpha на Windows)
 - [x] Вбудовані символи рамок, блоків (U+2500..U+259F) і Powerline (U+E0B0..U+E0BF)
 - [x] Вікно IME біля курсора (`zwp_text_input_v3` preedit/commit)
-- [ ] Окремі шрифти для жирного й курсиву, `font.offset` (Linux вже підбирає через fontconfig)
-- [ ] Дзвінок, решта параметрів `alacritty.toml`
+- [x] Окремі шрифти для жирного й курсиву, `font.offset` (Linux + Windows)
+- [x] Дзвінок (`[bell]`: `duration`, `color`, `command`)
+- [ ] Решта дрібних параметрів `alacritty.toml`
 
 ## 3. Понад Alacritty
 
@@ -102,10 +103,13 @@ max_memory_mb = 32
 - [x] Перемикання теми (`Ctrl+Shift+L`) і `CSI ?2031` / `CSI ?996n` color-scheme reporting
 - [x] Primary Selection (`zwp_primary_selection_v1`), Fractional Scaling (`wp_fractional_scale_v1` + `wp_viewporter`)
 - [x] IPC / Remote Control (`zterm msg ...`)
+- [x] Власні regex-правила QuickSelect (`[[modules.hints.rules]]`: `copy` / `open` / `command`)
+- [x] Опційне gamma-коректне змішування шрифтів (`gamma_blending`, вимкнено за замовчуванням)
+- [x] Збереження та відновлення сесій (`save-session` / `restore-session` / `general.save_session`)
 
 ## 4. Швидкодія
 
-- [ ] Виміряти затримку від клавіші до появи символу й порівняти з Alacritty
+- [x] Виміряти затримку від клавіші до появи символу (`--latency-log`, `zterm msg latency`, `scripts/bench-latency.sh`)
 - [x] Перебудовувати лише змінені рядки кадру
 - [x] Прискорити кирилицю та CJK у ядрі
 - [x] Таймер коалесингу кадрів (`delayed-render`) і daemon-режим (`--server` / `--client`) на Linux
@@ -130,3 +134,5 @@ Ryzen 7 9700X, RX 6800 XT, Windows 11, грудень 2026, медіани.
 | Запуск і закриття | 91 мс | 280 мс | |
 
 Linux (headless `cage`, i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).
+
+Затримка від клавіші до кадру (Linux headless `cage`, `scripts/bench-latency.sh --samples=40`): `min = 729 us`, `p50 = 1062 us`, `p95 = 1236 us`, `p99 = 1277 us`, `max = 10041 us`.

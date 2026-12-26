@@ -1,0 +1,29 @@
+pkgbase = zterm-git
+	pkgdesc = Fast, modular Wayland terminal emulator written in Zig
+	pkgver = 0.1.0.r5.g8877a5e
+	pkgrel = 1
+	url = https://github.com/pylypenko99/zterm
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = git
+	makedepends = zig>=0.17.1
+	makedepends = wayland-protocols
+	depends = glibc
+	depends = wayland
+	depends = libglvnd
+	depends = libxkbcommon
+	depends = freetype2
+	depends = fontconfig
+	depends = harfbuzz
+	depends = hicolor-icon-theme
+	optdepends = xdg-utils: open clickable URLs and file paths via xdg-open
+	optdepends = libnotify: desktop notifications (OSC 9/99/777 via notify-send)
+	optdepends = noto-fonts-emoji: color emoji rendering
+	provides = zterm
+	conflicts = zterm
+	backup = etc/xdg/zterm/zterm.toml
+	source = zterm-git::git+https://github.com/pylypenko99/zterm.git
+	sha256sums = SKIP
+
+pkgname = zterm-git

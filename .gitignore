@@ -1,2 +1,7 @@
 .zig-cache/
 zig-out/
+aur/src/
+aur/pkg/
+aur/zterm-git/
+aur/*.pkg.tar.*
+

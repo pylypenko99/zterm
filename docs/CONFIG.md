@@ -2,7 +2,13 @@
 
 `zterm` підтримує формат TOML і повністю сумісний із наявним `alacritty.toml`, водночас додаючи власні секції модульної архітектури `[modules]`, прозорість/розмиття, вкладки/спліти, теми, графіку та вибір оболонки.
 
-Готовий шаблон із коментарями лежить у [zterm.example.toml](zterm.example.toml).
+Готовий повний шаблон із усіма 12 категоріями параметрів, значеннями за замовчуванням і коментарями лежить у [zterm.example.toml](zterm.example.toml). Згенерувати його у свій профіль можна вбудованою командою:
+
+```sh
+zterm init-config                  # створює ~/.config/zterm/zterm.toml
+zterm init-config --force          # перезаписує наявний файл
+zterm init-config --config=PATH    # записує у довільний шлях
+```
 
 ---
 
@@ -12,10 +18,9 @@
 
 1. Прапор командного рядка `--config=/шлях/до/файлу.toml`
 2. На Linux:
-   - `$XDG_CONFIG_HOME/zterm/zterm.toml` (якщо існує)
-   - `~/.config/zterm/zterm.toml` (якщо існує)
-   - `$XDG_CONFIG_HOME/alacritty/alacritty.toml`
-   - `~/.config/alacritty/alacritty.toml`
+   - `$XDG_CONFIG_HOME/zterm/zterm.toml` (або `~/.config/zterm/zterm.toml`, якщо існує)
+   - `$XDG_CONFIG_HOME/alacritty/alacritty.toml` (або `~/.config/alacritty/alacritty.toml`, якщо існує)
+   - `/etc/xdg/zterm/zterm.toml` (системний конфіг за замовчуванням із пакета Arch/AUR)
 3. На Windows:
    - `%APPDATA%\zterm\zterm.toml` (якщо існує)
    - `%APPDATA%\alacritty\alacritty.toml`
@@ -27,6 +32,8 @@
 import = ["~/.config/zterm/colors.toml", "keys.toml"]
 live_config_reload = true
 working_directory = "None"
+save_session = false   # авто-збереження/відновлення вкладок, сплітів і робочих тек
+session_file = ""      # порожній рядок -> $XDG_STATE_HOME/zterm/session.txt
 ```
 
 - Глибина вкладеності імпортів — до 5 рівнів.
@@ -119,6 +126,7 @@ blur = true
 | `opacity_cells` | bool | `false` | Застосовувати `opacity` до кольорових фонів клітинок |
 | `blur` | bool | `false` | Увімкнути розмиття фону |
 | `renderer` | string | `"shm"` | Бекенд на Linux: `"shm"`, `"gpu"`, `"auto"` |
+| `gamma_blending` | bool | `false` | Гамма-коректне змішування шрифтів (linear light) |
 | `title` | string | `"zterm"` | Початковий заголовок вікна |
 | `dynamic_title` | bool | `true` | Дозволити програмам змінювати заголовок через OSC 0/2 |
 | `startup_mode` | string | `"Windowed"` | `"Windowed"`, `"Maximized"`, `"Fullscreen"` |
@@ -128,6 +136,10 @@ blur = true
 | Параметр | Тип | За замовчуванням | Опис |
 |---|---|---|---|
 | `normal.family` | string | `"monospace"` / `"Consolas"` | Сімейство шрифту |
+| `bold.family` | string | — | Окреме сімейство шрифту для жирного накреслення |
+| `italic.family` | string | — | Окреме сімейство шрифту для курсиву |
+| `bold_italic.family` | string | — | Окреме сімейство шрифту для жирного курсиву |
+| `offset.x` / `offset.y` | int | `0` / `0` | Зміщення розміру комірки шрифту в px (`-64..64`) |
 | `size` | float | `11.25` | Розмір у пунктах (`1..200`) |
 | `ligatures` | bool | `true` | Лігатури HarfBuzz (із fast-path для звичайного тексту) |
 
@@ -195,10 +207,13 @@ background = "#f7f7f7"
 
 Також підтримуються `[[colors.indexed_colors]]` (`index`, `color`) та формати кольорів `#rrggbb`, `#rgb`, `0xrrggbb`, `rgb:rr/gg/bb`.
 
-### `[terminal]`, `[paste]`, `[notifications]`, `[env]`
+### `[bell]`, `[terminal]`, `[paste]`, `[notifications]`, `[env]`
 
 | Параметр | Тип | За замовчуванням | Опис |
 |---|---|---|---|
+| `bell.duration` | int | `0` | Тривалість візуального спалаху при BEL, мс (`0..5000`; `0` — вимкнено) |
+| `bell.color` | string | `"#ffffff"` | Колір візуального спалаху (`#rrggbb` / `0xrrggbb` / `rgb:r/g/b`) |
+| `bell.command` | string / table | — | Зовнішня команда при BEL (рядок або `{ program, args }`) |
 | `terminal.shell` | string / table | `$SHELL` | Оболонка за замовчуванням |
 | `terminal.confirm_multiline_paste` | bool | `true` | Підтвердження багаторядкової вставки без `bracketed paste` |
 | `paste.confirm_multiline` | bool | `true` | Псевдонім для `terminal.confirm_multiline_paste` |
@@ -222,7 +237,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | Модуль | Параметри (та значення за замовчуванням) | Призначення |
 |---|---|---|
 | `links` | `enabled=true`, `direct_click=true`, `ctrl_click=true`, `underline_on_hover=true`, `osc8=true`, `plain_urls=true` | Клікабельні URL (у т.ч. перенесені на кілька рядків) та OSC 8 |
-| `hints` | `enabled=true`, `urls=true`, `paths=true`, `git_sha=true`, `ips=true`, `uuids=true`, `alphabet="asdfjklewcmpghruioqvbnxyz"` | Клавіатурні підказки URL (`Ctrl+Shift+O`) і QuickSelect (`Ctrl+Shift+U`) |
+| `hints` | `enabled=true`, `urls=true`, `paths=true`, `git_sha=true`, `ips=true`, `uuids=true`, `alphabet="asdfjklewcmpghruioqvbnxyz"`, `[[modules.hints.rules]]` | Клавіатурні підказки URL (`Ctrl+Shift+O`), QuickSelect (`Ctrl+Shift+U`) і власні regex-правила (`regex`, `action = "copy" \| "open" \| "command"`, `command` із плейсхолдером `{}`) |
 | `search` | `enabled=true`, `regex=true`, `smart_case=true` | Пошук по історії (`Ctrl+Shift+F` / `Ctrl+Shift+B`) |
 | `vi_mode` | `enabled=true` | Клавіатурна навігація й виділення (`Ctrl+Shift+Space`) |
 | `command_palette` | `enabled=true`, `max_items=10` | Палітра команд (`Ctrl+Shift+P`) |
@@ -241,7 +256,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `theme` | `enabled=true`, `mode="dark"`, `color_scheme_reporting=true` | Тема dark/light та `CSI ?2031` / `CSI ?996n` |
 | `ipc` | `enabled=true`, `standalone_socket=true` | Unix-сокет для `zterm msg` |
 | `font_cache` | `enabled=true`, `max_idle_fonts=4`, `max_cached_glyphs=8192` | Спільний кеш шрифтів і гліфів між вікнами в `--server` |
-| `renderer` | `enabled=true`, `backend="shm"`, `row_cache=true`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`shm`/`gpu`/`auto`), кеш рядків і коалесинг кадрів |
+| `renderer` | `enabled=true`, `backend="shm"`, `row_cache=true`, `gamma_blending=false`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`shm`/`gpu`/`auto`), кеш рядків, гамма-змішування і коалесинг кадрів |
 | `kitty_keyboard` | `enabled=true` | Протокол клавіатури Kitty (`CSI >u / <u / =u / ?u`) |
 
 ---
@@ -289,7 +304,7 @@ action = "Paste"
 
 - `mods`: `Shift`, `Alt` (`Option`), `Control`, `Super` (`Command`), розділені `|`.
 - `mode`: `AppCursor`, `AppKeypad`, `Alt`, `Vi`, `Search` (префікс `~` — заперечення).
-- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
+- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
 - Також замість `action` можна вказати `chars = "..."` або `command = { program = "...", args = [...] }`.
 
 ---
@@ -316,6 +331,9 @@ zterm [опції] -e <команда> [аргументи...]
 | `--theme=dark\|light` | Початкова тема |
 | `--server[=<sock>]` | Запустити фоновий демон зі спільним `FontCache` |
 | `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` |
+| `--latency-log` | Логувати затримку від клавіші до кадру (також `ZTERM_LATENCY_LOG=1`) |
+| `--session=<path>` | Власний шлях до файлу сесії |
+| `--restore-session[=<path>]` | Відновити збережену сесію при запуску |
 | `-v`, `--version` | Показати версію |
 
 ### IPC-керування (`zterm msg`)
@@ -338,4 +356,7 @@ zterm msg send-text "ls -la\n"
 zterm msg get-text
 zterm msg notify "Заголовок" "Текст повідомлення"
 zterm msg reload-config
+zterm msg latency
+zterm msg save-session [path]
+zterm msg restore-session [path]
 ```

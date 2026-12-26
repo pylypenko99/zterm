@@ -16,6 +16,22 @@
 - **Wayland-інтеграція**: `wl_shm` + опційний `EGL/GLES2` (`--renderer=gpu|auto`), прозорість (`opacity`, `opacity_cells`) і розмиття (`ext-background-effect-v1`), Primary Selection, Fractional Scaling, IME (`zwp_text_input_v3`), desktop-сповіщення (`OSC 9/99/777`), прогрес-бар (`OSC 9;4`), теми dark/light (`CSI ?2031`), IPC (`zterm msg`).
 - **Оболонка за замовчуванням**: `ZTERM_SHELL` → `[terminal.shell]` → `$SHELL` → `/bin/sh` (на Windows: `ZTERM_SHELL` → `pwsh.exe` → `powershell.exe`).
 
+## Встановлення (Arch Linux / AUR)
+
+```sh
+paru -S zterm-git                               # з AUR (після публікації)
+# або локально з репозиторію:
+cd aur && makepkg -si
+# згенерувати повний конфіг із детальними описами:
+zterm init-config
+# опційно — фоновий демон зі спільним FontCache:
+systemctl --user enable --now zterm-server.service
+```
+
+Пакет також встановлює системний конфіг за замовчуванням у `/etc/xdg/zterm/zterm.toml` (`backup`).
+
+Ліцензія: [MIT](LICENSE).
+
 ## Збірка
 
 Потрібен Zig 0.17.1. На Linux потрібні `wayland-client`, `wayland-cursor`, `wayland-egl`, `EGL`, `GLESv2`, `xkbcommon`, `freetype`, `fontconfig`, `harfbuzz`, `wayland-scanner`, `wayland-protocols`.
@@ -40,7 +56,14 @@ zterm msg modules                       # стан усіх 22 модулів
 zterm msg module ligatures toggle       # живе перемикання модуля
 ```
 
-## Заміри
+## Заміри та скрипти
+
+У репозиторії є відтворювані скрипти бенчмарків для headless `cage`:
+
+```sh
+./scripts/bench-vs-foot.sh --mb=16   # порівняння з foot на 7 тестах (DSR-бар'єр)
+./scripts/bench-latency.sh           # замір затримки від клавіші до екрана (p50/p95/p99)
+```
 
 Linux (headless `cage`, Intel Core i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).
 
