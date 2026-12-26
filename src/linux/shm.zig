@@ -66,6 +66,27 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+pub const identity_lut: [256]u8 = blk: {
+    var t: [256]u8 = undefined;
+    for (0..256) |i| t[i] = @intCast(i);
+    break :blk t;
+};
+
+pub fn computeContrastLut(contrast: f32) [256]u8 {
+    const c_clamped = std.math.clamp(contrast, 0.1, 4.0);
+    if (@abs(c_clamped - 1.0) <= 0.001) return identity_lut;
+    const inv = 1.0 / @as(f64, c_clamped);
+    var lut: [256]u8 = undefined;
+    lut[0] = 0;
+    lut[255] = 255;
+    for (1..255) |i| {
+        const x = @as(f64, @floatFromInt(i)) / 255.0;
+        const y = std.math.clamp(std.math.pow(f64, x, inv), 0.0, 1.0);
+        lut[i] = @intFromFloat(@round(y * 255.0));
+    }
+    return lut;
+}
+
 pub const ShmGpu = struct {
     gpa: std.mem.Allocator,
     shm: *c.wl_shm,
@@ -74,6 +95,9 @@ pub const ShmGpu = struct {
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
     gamma_blending: bool = false,
+    text_contrast: f32 = 1.0,
+    contrast_identity: bool = true,
+    contrast_lut: [256]u8 = identity_lut,
     atlas: []align(std.heap.page_size_min) u8,
     slots: [3]Slot = @splat(.{}),
     last_slot: usize = 0,
@@ -125,6 +149,16 @@ pub const ShmGpu = struct {
     pub fn setGammaBlending(g: *ShmGpu, enabled: bool) void {
         if (enabled != g.gamma_blending) {
             g.gamma_blending = enabled;
+            for (&g.slots) |*s| s.valid = false;
+        }
+    }
+
+    pub fn setTextContrast(g: *ShmGpu, contrast: f32) void {
+        const clamped = std.math.clamp(contrast, 0.1, 4.0);
+        if (@abs(clamped - g.text_contrast) > 0.001) {
+            g.text_contrast = clamped;
+            g.contrast_identity = @abs(clamped - 1.0) <= 0.001;
+            g.contrast_lut = computeContrastLut(clamped);
             for (&g.slots) |*s| s.valid = false;
         }
     }
@@ -478,7 +512,7 @@ pub const ShmGpu = struct {
                 const uy0_i: usize = @intCast(y0);
                 const au0: usize = @intCast(tu0);
                 const av0: usize = @intCast(v0);
-                if (bg_a == 255 and !g.gamma_blending) {
+                if (bg_a == 255 and !g.gamma_blending and g.contrast_identity) {
                     for (0..draw_h) |ry| {
                         const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
                         const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
@@ -501,14 +535,15 @@ pub const ShmGpu = struct {
                     }
                 } else {
                     const use_gamma = g.gamma_blending;
+                    const use_contrast = !g.contrast_identity;
                     for (0..draw_h) |ry| {
                         const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
                         const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
                         for (0..draw_w) |rx| {
                             const si = rx * 4;
-                            const ar: u32 = src[si];
-                            const ag: u32 = src[si + 1];
-                            const ab: u32 = src[si + 2];
+                            const ar: u32 = if (use_contrast) g.contrast_lut[src[si]] else src[si];
+                            const ag: u32 = if (use_contrast) g.contrast_lut[src[si + 1]] else src[si + 1];
+                            const ab: u32 = if (use_contrast) g.contrast_lut[src[si + 2]] else src[si + 2];
                             if ((ar | ag | ab) == 0) continue;
                             if (ar == 255 and ag == 255 and ab == 255) {
                                 dst[rx] = col_u32;
@@ -631,5 +666,101 @@ test "translucent solid front quad blends over background" {
         try std.testing.expectEqual(r, g);
         try std.testing.expectEqual(r, b);
         try std.testing.expect(r >= 105 and r <= 116);
+    }
+}
+
+test "computeContrastLut properties and full contrast x gamma_blending x antialias x theme matrix" {
+    const id = computeContrastLut(1.0);
+    for (0..256) |i| try std.testing.expectEqual(@as(u8, @intCast(i)), id[i]);
+
+    const lo = computeContrastLut(0.5);
+    const hi = computeContrastLut(2.0);
+    try std.testing.expectEqual(@as(u8, 0), lo[0]);
+    try std.testing.expectEqual(@as(u8, 255), lo[255]);
+    try std.testing.expectEqual(@as(u8, 0), hi[0]);
+    try std.testing.expectEqual(@as(u8, 255), hi[255]);
+    try std.testing.expect(lo[128] < id[128] and id[128] < hi[128]);
+    for (1..256) |i| {
+        try std.testing.expect(lo[i] >= lo[i - 1]);
+        try std.testing.expect(hi[i] >= hi[i - 1]);
+    }
+
+    // Allocate a temporary atlas slice via mmap (same layout as ShmGpu.init) so blitQuad reads valid pixels.
+    const atlas_bytes: usize = atlas_size * atlas_size * 4;
+    const map_rc = linux.mmap(null, atlas_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(map_rc));
+    const atlas_ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(map_rc);
+    defer _ = linux.munmap(atlas_ptr, atlas_bytes);
+    const atlas = atlas_ptr[0..atlas_bytes];
+
+    // Pixel 0: LCD [64, 128, 192, 255]
+    atlas[0..4].* = .{ 64, 128, 192, 255 };
+    // Pixel 1: Grayscale [128, 128, 128, 255]
+    atlas[4..8].* = .{ 128, 128, 128, 255 };
+    // Pixel 2: Mono 0
+    atlas[8..12].* = .{ 0, 0, 0, 255 };
+    // Pixel 3: Mono 255
+    atlas[12..16].* = .{ 255, 255, 255, 255 };
+    // Pixel 4: Color emoji RGBA [100, 150, 200, 180]
+    atlas[16..20].* = .{ 100, 150, 200, 180 };
+
+    const themes = [_]struct { bg: Rgb, fg: Rgb, dark: bool }{
+        .{ .bg = .{ .r = 0x18, .g = 0x18, .b = 0x18 }, .fg = .{ .r = 0xd8, .g = 0xd8, .b = 0xd8 }, .dark = true },
+        .{ .bg = .{ .r = 0xf7, .g = 0xf7, .b = 0xf7 }, .fg = .{ .r = 0x1e, .g = 0x1e, .b = 0x2e }, .dark = false },
+    };
+    const contrasts = [_]f32{ 0.5, 1.0, 2.0 };
+
+    for (themes) |th| {
+        const bg_u32: u32 = 0xff000000 | (@as(u32, th.bg.r) << 16) | (@as(u32, th.bg.g) << 8) | th.bg.b;
+        const fg_u32: u32 = 0xff000000 | (@as(u32, th.fg.r) << 16) | (@as(u32, th.fg.g) << 8) | th.fg.b;
+        for ([_]bool{ false, true }) |gamma| {
+            var gray_vals: [3]u32 = undefined;
+            var color_ref: ?u32 = null;
+            for (contrasts, 0..) |ct, ci| {
+                var gpu: ShmGpu = .{
+                    .gpa = std.testing.allocator,
+                    .shm = undefined,
+                    .width = 5,
+                    .height = 1,
+                    .atlas = atlas,
+                };
+                gpu.setGammaBlending(gamma);
+                gpu.setTextContrast(ct);
+
+                var pixels: [5]u32 = @splat(bg_u32);
+                const gq: Quad = .{ .x = 0, .y = 0, .w = 4, .h = 1, .u = 0, .v = 0, .kind = .glyph, .color = .{ th.fg.r, th.fg.g, th.fg.b, 255 } };
+                gpu.blitQuad(&pixels, 5, 0, 1, gq, th.bg, 255, false);
+
+                // LCD pixel produces distinct channels
+                const lcd = pixels[0];
+                try std.testing.expect(((lcd >> 16) & 0xff) != (lcd & 0xff));
+
+                // Grayscale pixel stays neutral
+                const gr = (pixels[1] >> 16) & 0xff;
+                const gg = (pixels[1] >> 8) & 0xff;
+                const gb = pixels[1] & 0xff;
+                try std.testing.expectEqual(gr, gg);
+                if (th.dark) try std.testing.expectEqual(gr, gb);
+                gray_vals[ci] = gg;
+
+                // Monochrome endpoints are invariant
+                try std.testing.expectEqual(bg_u32, pixels[2]);
+                try std.testing.expectEqual(fg_u32, pixels[3]);
+
+                // Color emoji is invariant under contrast
+                const cq: Quad = .{ .x = 4, .y = 0, .w = 1, .h = 1, .u = 4, .v = 0, .kind = .color_glyph, .color = .{ 255, 255, 255, 255 } };
+                gpu.blitQuad(&pixels, 5, 0, 1, cq, th.bg, 255, false);
+                if (color_ref) |ref| {
+                    try std.testing.expectEqual(ref, pixels[4]);
+                } else {
+                    color_ref = pixels[4];
+                }
+            }
+            if (th.dark) {
+                try std.testing.expect(gray_vals[0] < gray_vals[1] and gray_vals[1] < gray_vals[2]);
+            } else {
+                try std.testing.expect(gray_vals[0] > gray_vals[1] and gray_vals[1] > gray_vals[2]);
+            }
+        }
     }
 }

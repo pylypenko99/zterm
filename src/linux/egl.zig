@@ -57,6 +57,7 @@ const quad_fs =
     \\precision mediump float;
     \\uniform sampler2D uAtlas;
     \\uniform float uGamma;
+    \\uniform float uContrast;
     \\varying vec2 vUv;
     \\varying vec4 vCol;
     \\varying vec2 vMeta;
@@ -69,11 +70,15 @@ const quad_fs =
     \\    } else if (k < 1.5) {
     \\        // LCD/gray glyph coverage
     \\        vec3 cov = texture2D(uAtlas, vUv).rgb;
-    \\        float a = max(cov.r, max(cov.g, cov.b)) * vCol.a;
-    \\        if (uGamma > 0.5) {
-    \\            float lum = dot(vCol.rgb, vec3(0.299, 0.587, 0.114));
-    \\            a = pow(clamp(a, 0.0, 1.0), mix(0.65, 1.0, lum * 0.5));
+    \\        float a = clamp(max(cov.r, max(cov.g, cov.b)), 0.0, 1.0);
+    \\        if (a > 0.0 && a < 1.0) {
+    \\            a = pow(a, 1.0 / max(0.1, uContrast));
+    \\            if (uGamma > 0.5) {
+    \\                float lum = dot(vCol.rgb, vec3(0.299, 0.587, 0.114));
+    \\                a = pow(a, mix(0.65, 1.0, lum * 0.5));
+    \\            }
     \\        }
+    \\        a *= vCol.a;
     \\        gl_FragColor = vec4(vCol.rgb * a, a);
     \\    } else if (k < 3.5) {
     \\        // dashed / curly fallback
@@ -154,12 +159,14 @@ pub const EglGpu = struct {
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
     gamma_blending: bool = false,
+    text_contrast: f32 = 1.0,
     pending_damage: std.ArrayList(shm.DamageRect) = .empty,
 
     quad_prog: c.GLuint,
     quad_inv: c.GLint,
     quad_atlas_loc: c.GLint,
     quad_gamma_loc: c.GLint,
+    quad_contrast_loc: c.GLint,
     a_pos: c.GLint,
     a_uv: c.GLint,
     a_col: c.GLint,
@@ -245,6 +252,7 @@ pub const EglGpu = struct {
             .quad_inv = c.glGetUniformLocation(qprog, "uInvSize"),
             .quad_atlas_loc = c.glGetUniformLocation(qprog, "uAtlas"),
             .quad_gamma_loc = c.glGetUniformLocation(qprog, "uGamma"),
+            .quad_contrast_loc = c.glGetUniformLocation(qprog, "uContrast"),
             .a_pos = c.glGetAttribLocation(qprog, "aPos"),
             .a_uv = c.glGetAttribLocation(qprog, "aUv"),
             .a_col = c.glGetAttribLocation(qprog, "aCol"),
@@ -283,6 +291,10 @@ pub const EglGpu = struct {
 
     pub fn setGammaBlending(g: *EglGpu, enabled: bool) void {
         g.gamma_blending = enabled;
+    }
+
+    pub fn setTextContrast(g: *EglGpu, contrast: f32) void {
+        g.text_contrast = std.math.clamp(contrast, 0.1, 4.0);
     }
 
     pub fn resize(g: *EglGpu, w: u32, h: u32) !void {
@@ -332,6 +344,7 @@ pub const EglGpu = struct {
         c.glBindTexture(c.GL_TEXTURE_2D, g.atlas_tex);
         c.glUniform1i(g.quad_atlas_loc, 0);
         c.glUniform1f(g.quad_gamma_loc, if (g.gamma_blending) 1.0 else 0.0);
+        c.glUniform1f(g.quad_contrast_loc, g.text_contrast);
         c.glBindBuffer(c.GL_ARRAY_BUFFER, g.vbo);
         const bytes = std.mem.sliceAsBytes(g.verts.items);
         c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(bytes.len), bytes.ptr, c.GL_STREAM_DRAW);

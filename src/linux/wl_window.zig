@@ -34,6 +34,13 @@ pub fn fontSpec(cfg: *const config.Config) fontmod.FontSpec {
             .grayscale => .grayscale,
             .none => .none,
         },
+        .hinting = switch (cfg.font_hinting) {
+            .none => .none,
+            .slight => .slight,
+            .medium => .medium,
+            .full => .full,
+        },
+        .thickness = cfg.font_thickness,
     };
 }
 

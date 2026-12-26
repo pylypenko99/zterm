@@ -16,6 +16,13 @@ const CachedBitmap = struct {
     data: []u8,
 };
 
+pub const Hinting = enum(u8) {
+    none,
+    slight,
+    medium,
+    full,
+};
+
 pub const Antialias = enum(u8) {
     /// Subpixel masks with separate red, green and blue coverage.
     lcd,
@@ -24,12 +31,25 @@ pub const Antialias = enum(u8) {
     /// Every pixel is either on or off.
     none,
 
-    fn loadFlags(a: Antialias) c.FT_Int32 {
-        return @intCast(c.FT_LOAD_RENDER | switch (a) {
-            .lcd => c.FT_LOAD_TARGET_LCD,
-            .grayscale => c.FT_LOAD_TARGET_NORMAL,
-            .none => c.FT_LOAD_TARGET_MONO,
-        });
+    fn renderMode(a: Antialias) c.FT_Render_Mode {
+        return switch (a) {
+            .lcd => c.FT_RENDER_MODE_LCD,
+            .grayscale => c.FT_RENDER_MODE_NORMAL,
+            .none => c.FT_RENDER_MODE_MONO,
+        };
+    }
+
+    fn loadFlags(a: Antialias, h: Hinting) c.FT_Int32 {
+        return switch (h) {
+            .none => @intCast(c.FT_LOAD_NO_HINTING | c.FT_LOAD_NO_AUTOHINT),
+            .slight => @intCast(c.FT_LOAD_TARGET_LIGHT),
+            .medium => @intCast(c.FT_LOAD_TARGET_NORMAL | c.FT_LOAD_FORCE_AUTOHINT),
+            .full => @intCast(switch (a) {
+                .lcd => c.FT_LOAD_TARGET_LCD,
+                .grayscale => c.FT_LOAD_TARGET_NORMAL,
+                .none => c.FT_LOAD_TARGET_MONO,
+            }),
+        };
     }
 };
 
@@ -41,6 +61,8 @@ pub const FontSpec = struct {
     offset_x: i32 = 0,
     offset_y: i32 = 0,
     antialias: Antialias = .grayscale,
+    hinting: Hinting = .full,
+    thickness: f32 = 0.0,
 };
 
 const CacheKey = struct {
@@ -52,6 +74,8 @@ const CacheKey = struct {
     offset_y: i32,
     px_i32: i32,
     antialias: Antialias,
+    hinting: Hinting,
+    thickness_26_6: i32,
 };
 
 const CacheKeyCtx = struct {
@@ -67,12 +91,15 @@ const CacheKeyCtx = struct {
         h.update(std.mem.asBytes(&k.offset_x));
         h.update(std.mem.asBytes(&k.offset_y));
         h.update(std.mem.asBytes(&k.px_i32));
-        h.update(&.{@backingInt(k.antialias)});
+        h.update(&.{ @backingInt(k.antialias), @backingInt(k.hinting) });
+        h.update(std.mem.asBytes(&k.thickness_26_6));
         return h.final();
     }
     pub fn eql(_: CacheKeyCtx, a: CacheKey, b: CacheKey) bool {
         return a.px_i32 == b.px_i32 and
             a.antialias == b.antialias and
+            a.hinting == b.hinting and
+            a.thickness_26_6 == b.thickness_26_6 and
             a.offset_x == b.offset_x and
             a.offset_y == b.offset_y and
             std.mem.eql(u8, a.family, b.family) and
@@ -90,6 +117,8 @@ pub const SharedFont = struct {
     offset_y: i32 = 0,
     px_i32: i32,
     antialias: Antialias,
+    hinting: Hinting,
+    thickness_26_6: i32,
     pixel_size: f32,
     faces: [4]c.FT_Face,
     hb_fonts: [4]?*c.hb_font_t = @splat(null),
@@ -247,15 +276,24 @@ pub const SharedFont = struct {
     fn rasterizeFaceGlyph(sf: *SharedFont, face: c.FT_Face, gid: u32, cells: u32, color_emoji: bool) !?Bitmap {
         const gpa = sf.cache.gpa;
         const has_color = color_emoji and (face.*.face_flags & c.FT_FACE_FLAG_COLOR) != 0;
-        const flags: c.FT_Int32 = if (has_color)
-            c.FT_LOAD_COLOR | c.FT_LOAD_RENDER
-        else
-            sf.antialias.loadFlags();
-
-        if (c.FT_Load_Glyph(face, gid, flags) != 0) {
-            if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_RENDER) != 0) return null;
-        }
         const slot = face.*.glyph;
+        if (has_color) {
+            if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_COLOR | c.FT_LOAD_RENDER) != 0) {
+                if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_RENDER) != 0) return null;
+            }
+        } else {
+            const load_flags = sf.antialias.loadFlags(sf.hinting);
+            if (c.FT_Load_Glyph(face, gid, load_flags) != 0) {
+                if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_DEFAULT) != 0) return null;
+            }
+            if (sf.thickness_26_6 != 0 and slot.*.format == c.FT_GLYPH_FORMAT_OUTLINE) {
+                _ = c.FT_Outline_Embolden(&slot.*.outline, sf.thickness_26_6);
+                c.FT_Outline_Translate(&slot.*.outline, -@divTrunc(sf.thickness_26_6, 2), -@divTrunc(sf.thickness_26_6, 2));
+            }
+            if (slot.*.format != c.FT_GLYPH_FORMAT_BITMAP) {
+                if (c.FT_Render_Glyph(slot, sf.antialias.renderMode()) != 0) return null;
+            }
+        }
         const bm = slot.*.bitmap;
         if (bm.width == 0 or bm.rows == 0 or bm.buffer == null) return null;
 
@@ -556,6 +594,7 @@ pub const FontCache = struct {
     pub fn acquireSpec(fc: *FontCache, spec: FontSpec, pixel_size: f32) !*SharedFont {
         const px = @max(6.0, pixel_size);
         const px_i32: i32 = @intFromFloat(@round(px * 4.0));
+        const thickness_26_6: i32 = @intFromFloat(@round(std.math.clamp(spec.thickness, -1.0, 2.0) * 64.0));
         const lookup: CacheKey = .{
             .family = @constCast(spec.normal),
             .bold = spec.bold orelse "",
@@ -565,6 +604,8 @@ pub const FontCache = struct {
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
             .antialias = spec.antialias,
+            .hinting = spec.hinting,
+            .thickness_26_6 = thickness_26_6,
         };
         if (fc.map.get(lookup)) |sf| {
             sf.refcount += 1;
@@ -625,6 +666,8 @@ pub const FontCache = struct {
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
             .antialias = spec.antialias,
+            .hinting = spec.hinting,
+            .thickness_26_6 = thickness_26_6,
             .pixel_size = px,
             .faces = faces,
             .hb_fonts = hb_fonts,
@@ -646,6 +689,8 @@ pub const FontCache = struct {
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
             .antialias = spec.antialias,
+            .hinting = spec.hinting,
+            .thickness_26_6 = thickness_26_6,
         };
         try fc.map.put(fc.gpa, key, sf);
         return sf;
@@ -673,6 +718,8 @@ pub const FontCache = struct {
                 .offset_y = sf.offset_y,
                 .px_i32 = sf.px_i32,
                 .antialias = sf.antialias,
+                .hinting = sf.hinting,
+                .thickness_26_6 = sf.thickness_26_6,
             };
             _ = fc.map.remove(key);
             sf.deinit();
@@ -926,4 +973,90 @@ test "font cache reuses a mode and keeps modes apart" {
     fc.release(lcd);
     fc.release(none);
     try std.testing.expectEqual(0, fc.map.count());
+}
+
+test "hinting modes across all antialias modes and stroke thickness monotonicity" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+
+    const samples = [_]u21{ 'H', 'S', 'e', 'W', 'ж', 'Ї' };
+
+    // Hinting x Antialias matrix
+    for ([_]Antialias{ .lcd, .grayscale, .none }) |aa| {
+        var masks_none: [samples.len]usize = @splat(0);
+        var masks_full: [samples.len]usize = @splat(0);
+        var hash_none = std.hash.Wyhash.init(1);
+        var hash_full = std.hash.Wyhash.init(1);
+
+        for ([_]Hinting{ .none, .slight, .medium, .full }) |h| {
+            var font = try Font.acquireSpec(&fc, .{ .normal = "monospace", .antialias = aa, .hinting = h }, 16.0, true, true);
+            defer font.deinit();
+            for (samples, 0..) |cp, si| {
+                const bm = (try font.rasterize(cp, .regular, 1)) orelse continue;
+                try std.testing.expect(!bm.color);
+                try std.testing.expectEqual(bm.w * bm.h * 3, bm.data.len);
+                var i: usize = 0;
+                while (i < bm.data.len) : (i += 3) {
+                    const px = bm.data[i..][0..3];
+                    if (aa == .none) {
+                        for (px) |v| try std.testing.expect(v == 0 or v == 255);
+                    } else if (aa == .grayscale) {
+                        try std.testing.expect(px[0] == px[1] and px[1] == px[2]);
+                    }
+                }
+                if (h == .none) {
+                    masks_none[si] = bm.data.len;
+                    hash_none.update(bm.data);
+                } else if (h == .full) {
+                    masks_full[si] = bm.data.len;
+                    hash_full.update(bm.data);
+                }
+            }
+            if (font.shared.colorEmojiFace(0x1f600) != null) {
+                try std.testing.expect((try font.rasterize(0x1f600, .regular, 2)).?.color);
+            }
+        }
+        try std.testing.expect(hash_none.final() != hash_full.final() or !std.mem.eql(usize, &masks_none, &masks_full));
+    }
+
+    // Stroke thickness monotonicity across antialias modes
+    const thicknesses = [_]f32{ -0.25, 0.0, 0.5, 1.0 };
+    for ([_]Antialias{ .lcd, .grayscale, .none }) |aa| {
+        var totals: [thicknesses.len]u64 = @splat(0);
+        for (thicknesses, 0..) |th, ti| {
+            var font = try Font.acquireSpec(&fc, .{ .normal = "monospace", .antialias = aa, .hinting = .slight, .thickness = th }, 20.0, true, true);
+            defer font.deinit();
+            for (samples) |cp| {
+                const bm = (try font.rasterize(cp, .regular, 1)) orelse continue;
+                for (bm.data) |v| totals[ti] += v;
+            }
+        }
+        try std.testing.expect(totals[0] < totals[1]);
+        try std.testing.expect(totals[1] < totals[2]);
+        try std.testing.expect(totals[2] < totals[3]);
+    }
+}
+
+test "font cache separates hinting and thickness keys and evicts cleanly" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+    fc.max_idle_fonts = 0;
+
+    const a = try fc.acquireSpec(.{ .normal = "monospace", .hinting = .none, .thickness = 0.0 }, 16.0);
+    const b = try fc.acquireSpec(.{ .normal = "monospace", .hinting = .full, .thickness = 0.0 }, 16.0);
+    const d = try fc.acquireSpec(.{ .normal = "monospace", .hinting = .full, .thickness = 0.5 }, 16.0);
+    const d2 = try fc.acquireSpec(.{ .normal = "monospace", .hinting = .full, .thickness = 0.5 }, 16.0);
+    try std.testing.expect(a != b and b != d and a != d);
+    try std.testing.expectEqual(d, d2);
+    try std.testing.expectEqual(@as(usize, 3), fc.map.count());
+
+    fc.release(d2);
+    try std.testing.expectEqual(@as(usize, 3), fc.map.count());
+    fc.release(d);
+    try std.testing.expectEqual(@as(usize, 2), fc.map.count());
+    fc.release(b);
+    fc.release(a);
+    try std.testing.expectEqual(@as(usize, 0), fc.map.count());
 }

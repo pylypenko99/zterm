@@ -142,6 +142,9 @@ blur = true
 | `bold_italic.family` | string | — | Окреме сімейство шрифту для жирного курсиву |
 | `offset.x` / `offset.y` | int | `0` / `0` | Зміщення розміру комірки шрифту в px (`-64..64`) |
 | `antialias` | string | `"grayscale"` | Згладжування гліфів на Linux: `"lcd"` — субпіксельне, можлива кольорова облямівка; `"grayscale"` — нейтральні контури, як у foot; `"none"` — без згладжування. Невідоме значення дає попередження і `"grayscale"`. Не залежить від `gamma_blending` |
+| `hinting` | string | `"full"` | Рівень хінтингу FreeType на Linux: `"none"`, `"slight"`, `"medium"`, `"full"`. Невідоме значення дає попередження і `"full"` |
+| `thickness` | float | `0.0` | Корекція товщини штрихів контурів у пікселях (`-1.0..2.0`, Linux FreeType) |
+| `contrast` | float | `1.0` | Контрастність покриття гліфів (`0.1..4.0`, степенева крива `1 / contrast`; працює разом із `antialias` та `gamma_blending`, не чіпає кольорові емодзі) |
 | `size` | float | `11.25` | Розмір у пунктах (`1..200`) |
 | `ligatures` | bool | `true` | Лігатури HarfBuzz (із fast-path для звичайного тексту) |
 
@@ -440,6 +443,7 @@ zterm msg close-pane
 zterm msg set-theme dark|light|<name>
 zterm msg set-opacity 0.82
 zterm msg set-font-size 12.5
+zterm msg font-rendering [antialias=...] [hinting=...] [thickness=...] [contrast=...] [gamma_blending=on|off]
 zterm msg send-text "ls -la\n"
 zterm msg get-text
 zterm msg notify "Заголовок" "Текст повідомлення"

@@ -632,7 +632,7 @@ const Ctx = struct {
             ctx.checkEnum(t, "startup_mode", "window.startup_mode", &.{ "Windowed", "Maximized", "Fullscreen" });
         }
         if (ctx.expectTable(root_tbl, "font", "font")) |t| {
-            ctx.checkUnknown(t, "font", &.{ "normal", "bold", "italic", "bold_italic", "offset", "antialias", "size", "ligatures" });
+            ctx.checkUnknown(t, "font", &.{ "normal", "bold", "italic", "bold_italic", "offset", "antialias", "hinting", "thickness", "contrast", "size", "ligatures" });
             ctx.checkFontFace(t, "normal", "font.normal", true);
             ctx.checkFontFace(t, "bold", "font.bold", false);
             ctx.checkFontFace(t, "italic", "font.italic", false);
@@ -643,6 +643,9 @@ const Ctx = struct {
                 ctx.checkIntRange(ot, "y", "font.offset.y", -64, 64);
             }
             ctx.checkEnum(t, "antialias", "font.antialias", &.{ "lcd", "grayscale", "none" });
+            ctx.checkEnum(t, "hinting", "font.hinting", &.{ "none", "slight", "medium", "full" });
+            ctx.checkFloatRange(t, "thickness", "font.thickness", -1.0, 2.0);
+            ctx.checkFloatRange(t, "contrast", "font.contrast", 0.1, 4.0);
             ctx.checkFloatRange(t, "size", "font.size", 1.0, 200.0);
             ctx.checkBool(t, "ligatures", "font.ligatures");
         }
@@ -974,5 +977,34 @@ test "validator accepts valid profiles and color schemes and rejects invalid one
         var rep = try checkTomlString(gpa, "bad.toml", txt);
         defer rep.deinit(gpa);
         try std.testing.expect(!rep.ok());
+    }
+}
+
+test "validator checks font.hinting, font.thickness, and font.contrast" {
+    const gpa = std.testing.allocator;
+    {
+        var rep = try checkTomlString(gpa, "ok.toml",
+            \\[font]
+            \\antialias = "grayscale"
+            \\hinting = "slight"
+            \\thickness = 0.5
+            \\contrast = 1.6
+        );
+        defer rep.deinit(gpa);
+        try std.testing.expect(rep.ok());
+    }
+    const bad = [_]struct { text: []const u8, substr: []const u8 }{
+        .{ .text = "[font]\nhinting = \"ultra\"\n", .substr = "font.hinting" },
+        .{ .text = "[font]\nthickness = -1.5\n", .substr = "font.thickness" },
+        .{ .text = "[font]\nthickness = 2.5\n", .substr = "font.thickness" },
+        .{ .text = "[font]\ncontrast = 0.05\n", .substr = "font.contrast" },
+        .{ .text = "[font]\ncontrast = 5.0\n", .substr = "font.contrast" },
+    };
+    for (bad) |tc| {
+        var rep = try checkTomlString(gpa, "bad.toml", tc.text);
+        defer rep.deinit(gpa);
+        try std.testing.expect(!rep.ok());
+        try std.testing.expectEqual(@as(usize, 2), rep.diagnostics.items[0].line);
+        try std.testing.expect(std.mem.find(u8, rep.diagnostics.items[0].message, tc.substr) != null);
     }
 }

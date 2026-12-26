@@ -345,6 +345,7 @@ pub const WaylandApp = struct {
 
         var gpu = try LinuxGpu.init(app.gpa, cfg.renderer, app.display, surface, app.shm.?, width, height, app.opts.log_render_timer);
         gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
+        gpu.setTextContrast(cfg.font_contrast);
 
         const sname_dup: ?[]u8 = if (session_name) |sn| try app.gpa.dupe(u8, sn) else null;
         errdefer if (sname_dup) |s| app.gpa.free(s);
@@ -423,6 +424,7 @@ pub const WaylandApp = struct {
 
         var gpu = try LinuxGpu.init(app.gpa, cfg.renderer, app.display, surface, app.shm.?, ds.logical_w, ds.logical_h, app.opts.log_render_timer);
         gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
+        gpu.setTextContrast(cfg.font_contrast);
 
         const w = try app.gpa.create(Window);
         w.* = .{
@@ -554,6 +556,7 @@ pub const WaylandApp = struct {
             w.opacity = cfg.opacity;
             w.blur = cfg.blur;
             w.renderer.gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
+            w.renderer.gpu.setTextContrast(cfg.font_contrast);
 
             if (cfg.modules.fractional_scale.enabled) {
                 if (w.frac_scale == null) if (app.frac_mgr) |fm| {
@@ -983,6 +986,71 @@ pub const WaylandApp = struct {
             if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: set-font-size <pt>");
             const sz = std.fmt.parseFloat(f32, argv[1]) catch return server.sendMsgReply(fd, false, "bad float");
             w.reloadFontForScale(sz);
+            return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "font-rendering")) {
+            if (argv.len == 1) {
+                const line = std.fmt.allocPrint(app.gpa, "antialias={s} hinting={s} thickness={d:.2} contrast={d:.2} gamma_blending={s} cell={d}x{d}\n", .{
+                    @tagName(w.cfg.font_antialias),
+                    @tagName(w.cfg.font_hinting),
+                    w.cfg.font_thickness,
+                    w.cfg.font_contrast,
+                    if (w.cfg.modules.renderer.gamma_blending) "on" else "off",
+                    w.font.cell_w,
+                    w.font.cell_h,
+                }) catch return server.sendMsgReply(fd, false, "oom");
+                defer app.gpa.free(line);
+                return server.sendMsgReply(fd, true, line);
+            }
+            var next_aa = w.cfg.font_antialias;
+            var next_hint = w.cfg.font_hinting;
+            var next_thick = w.cfg.font_thickness;
+            var next_contrast = w.cfg.font_contrast;
+            var next_gamma = w.cfg.modules.renderer.gamma_blending;
+            var reload_font = false;
+            for (argv[1..]) |arg| {
+                const eq = std.mem.findScalar(u8, arg, '=') orelse return server.sendMsgReply(fd, false, "expected key=value");
+                const k = arg[0..eq];
+                const val = arg[eq + 1 ..];
+                if (std.mem.eql(u8, k, "antialias")) {
+                    next_aa = std.meta.stringToEnum(config.FontAntialias, val) orelse return server.sendMsgReply(fd, false, "antialias must be lcd|grayscale|none");
+                    reload_font = true;
+                } else if (std.mem.eql(u8, k, "hinting")) {
+                    next_hint = std.meta.stringToEnum(config.FontHinting, val) orelse return server.sendMsgReply(fd, false, "hinting must be none|slight|medium|full");
+                    reload_font = true;
+                } else if (std.mem.eql(u8, k, "thickness")) {
+                    const f = std.fmt.parseFloat(f32, val) catch return server.sendMsgReply(fd, false, "bad thickness float");
+                    if (std.math.isNan(f) or f < -1.0 or f > 2.0) return server.sendMsgReply(fd, false, "thickness must be in -1.0..2.0");
+                    next_thick = f;
+                    reload_font = true;
+                } else if (std.mem.eql(u8, k, "contrast")) {
+                    const f = std.fmt.parseFloat(f32, val) catch return server.sendMsgReply(fd, false, "bad contrast float");
+                    if (std.math.isNan(f) or f < 0.1 or f > 4.0) return server.sendMsgReply(fd, false, "contrast must be in 0.1..4.0");
+                    next_contrast = f;
+                } else if (std.mem.eql(u8, k, "gamma_blending")) {
+                    if (std.mem.eql(u8, val, "on") or std.mem.eql(u8, val, "true")) {
+                        next_gamma = true;
+                    } else if (std.mem.eql(u8, val, "off") or std.mem.eql(u8, val, "false")) {
+                        next_gamma = false;
+                    } else {
+                        return server.sendMsgReply(fd, false, "gamma_blending must be on|off|true|false");
+                    }
+                } else {
+                    return server.sendMsgReply(fd, false, "unknown key (expected antialias|hinting|thickness|contrast|gamma_blending)");
+                }
+            }
+            w.cfg.font_antialias = next_aa;
+            w.cfg.font_hinting = next_hint;
+            w.cfg.font_thickness = next_thick;
+            w.cfg.font_contrast = next_contrast;
+            w.cfg.gamma_blending = next_gamma;
+            w.cfg.modules.renderer.gamma_blending = next_gamma;
+            w.renderer.gpu.setTextContrast(next_contrast);
+            w.renderer.gpu.setGammaBlending(next_gamma);
+            if (reload_font) {
+                w.reloadFontForScale(p.state.font_size);
+            } else {
+                w.scheduleRender();
+            }
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "set-opacity")) {
             if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: set-opacity <0..1>");

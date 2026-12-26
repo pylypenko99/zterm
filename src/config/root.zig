@@ -29,6 +29,7 @@ pub fn userConfigPath(arena: Allocator, sys: System) ![]const u8 {
 }
 
 pub const FontAntialias = enum { lcd, grayscale, none };
+pub const FontHinting = enum { none, slight, medium, full };
 
 pub const Profile = struct {
     name: []const u8,
@@ -51,6 +52,12 @@ pub const Config = struct {
     font_offset_y: i32 = 0,
     /// Glyph smoothing on Linux. Windows uses the DirectWrite settings.
     font_antialias: FontAntialias = .grayscale,
+    /// FreeType hinting level on Linux. Windows uses DirectWrite.
+    font_hinting: FontHinting = .full,
+    /// Outline stroke adjustment in pixels (-1.0..2.0) on Linux.
+    font_thickness: f32 = 0.0,
+    /// Text coverage contrast curve exponent multiplier (0.1..4.0) on Linux.
+    font_contrast: f32 = 1.0,
     /// Points.
     font_size: f32 = 11.25,
     ligatures: bool = true,
@@ -388,6 +395,19 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
             std.log.warn("font.antialias must be \"lcd\", \"grayscale\" or \"none\", using \"{s}\"", .{@tagName(cfg.font_antialias)});
         }
     }
+    if (v.get("font.hinting")) |x| {
+        if (if (x == .string) std.meta.stringToEnum(FontHinting, x.string) else null) |mode| {
+            cfg.font_hinting = mode;
+        } else {
+            std.log.warn("font.hinting must be \"none\", \"slight\", \"medium\" or \"full\", using \"{s}\"", .{@tagName(cfg.font_hinting)});
+        }
+    }
+    if (v.num("font.thickness")) |n| if (!std.math.isNan(n) and n >= -1.0 and n <= 2.0) {
+        cfg.font_thickness = @floatCast(n);
+    };
+    if (v.num("font.contrast")) |n| if (!std.math.isNan(n) and n >= 0.1 and n <= 4.0) {
+        cfg.font_contrast = @floatCast(n);
+    };
     if (v.num("font.size")) |n| if (n >= 1 and n <= 200) {
         cfg.font_size = @floatCast(n);
     };
@@ -793,6 +813,31 @@ test "font.antialias: all values, missing and invalid keys" {
     }
     // The template written by `zterm init-config` states the real default.
     try std.testing.expect(std.mem.find(u8, template_toml, "\nantialias = \"grayscale\"\n") != null);
+}
+
+test "font.hinting, font.thickness, and font.contrast: all values, defaults, and bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { text: []const u8, hint: FontHinting, thick: f32, contrast: f32 }{
+        .{ .text = "", .hint = .full, .thick = 0.0, .contrast = 1.0 },
+        .{ .text = "[font]\nhinting = \"none\"\nthickness = -0.5\ncontrast = 0.5\n", .hint = .none, .thick = -0.5, .contrast = 0.5 },
+        .{ .text = "[font]\nhinting = \"slight\"\nthickness = 0.0\ncontrast = 1.0\n", .hint = .slight, .thick = 0.0, .contrast = 1.0 },
+        .{ .text = "[font]\nhinting = \"medium\"\nthickness = 1.25\ncontrast = 2.5\n", .hint = .medium, .thick = 1.25, .contrast = 2.5 },
+        .{ .text = "[font]\nhinting = \"full\"\nthickness = 2.0\ncontrast = 4.0\n", .hint = .full, .thick = 2.0, .contrast = 4.0 },
+        .{ .text = "[font]\nhinting = \"bogus\"\nthickness = 5.0\ncontrast = 0.05\n", .hint = .full, .thick = 0.0, .contrast = 1.0 },
+        .{ .text = "[font]\nhinting = 1\nthickness = -2.0\ncontrast = 9.0\n", .hint = .full, .thick = 0.0, .contrast = 1.0 },
+    };
+    for (cases) |k| {
+        var p: toml.Parser = .{ .arena = arena, .s = k.text };
+        const cfg = try fromToml(arena, try p.parse());
+        try std.testing.expectEqual(k.hint, cfg.font_hinting);
+        try std.testing.expectApproxEqAbs(k.thick, cfg.font_thickness, 0.001);
+        try std.testing.expectApproxEqAbs(k.contrast, cfg.font_contrast, 0.001);
+    }
+    try std.testing.expect(std.mem.find(u8, template_toml, "\nhinting = \"full\"\n") != null);
+    try std.testing.expect(std.mem.find(u8, template_toml, "\nthickness = 0.0\n") != null);
+    try std.testing.expect(std.mem.find(u8, template_toml, "\ncontrast = 1.0\n") != null);
 }
 
 test "font overrides, font offset, bell, gamma_blending, session, and custom hint rules" {

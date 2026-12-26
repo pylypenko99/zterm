@@ -74,6 +74,13 @@ pub const LinuxGpu = union(enum) {
         }
     }
 
+    pub fn setTextContrast(g: *LinuxGpu, contrast: f32) void {
+        switch (g.*) {
+            .shm => |*s| s.setTextContrast(contrast),
+            .egl => |*e| e.setTextContrast(contrast),
+        }
+    }
+
     pub fn resize(g: *LinuxGpu, w: u32, h: u32) !void {
         switch (g.*) {
             .shm => |*s| try s.resize(w, h),
