@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
     for (tests(b, target)) |t| test_step.dependOn(&b.addRunArtifact(t).step);
 
     if (target.result.os.tag == .windows) {
-        windowsApp(b, target, optimize);
+        windowsApp(b, target, optimize, test_step);
     } else if (target.result.os.tag == .linux and target.result.abi != .musl) {
         linuxApp(b, target, optimize, test_step);
     }
@@ -232,19 +232,20 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     test_step.dependOn(&b.addRunArtifact(portal_tests).step);
 }
 
-fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, test_step: *std.Build.Step) void {
     // Bindings come from the Windows headers bundled with Zig, so no SDK is needed.
     const bindings = b.addTranslateC(.{
         .root_source_file = b.path("src/win/win32.h"),
         .target = target,
         .optimize = optimize,
     });
+    const c_mod = bindings.createModule();
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    mod.addImport("c", bindings.createModule());
+    mod.addImport("c", c_mod);
     Shared.init(b, target, optimize).addTo(mod);
     for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "d3d11", "dxgi", "dwrite" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
@@ -255,7 +256,7 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .target = target,
         .optimize = .safe,
     });
-    shaderc_mod.addImport("c", bindings.createModule());
+    shaderc_mod.addImport("c", c_mod);
     shaderc_mod.linkSystemLibrary("d3dcompiler_47", .{});
     const shaderc = b.addRunArtifact(b.addExecutable(.{ .name = "shaderc", .root_module = shaderc_mod }));
     mod.addAnonymousImport("vs.cso", .{ .root_source_file = shaderc.addOutputFileArg("vs.cso") });
@@ -265,4 +266,13 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     exe.subsystem = .windows;
     b.installArtifact(exe);
     b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
+
+    const pty_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/pty.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    pty_test_mod.addImport("c", c_mod);
+    const pty_tests = b.addTest(.{ .name = "test-win-pty", .root_module = pty_test_mod });
+    test_step.dependOn(&b.addRunArtifact(pty_tests).step);
 }

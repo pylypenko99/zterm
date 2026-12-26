@@ -137,12 +137,16 @@ const Pane = struct {
 
     fn destroy(p: *Pane) void {
         const gpa = p.app.gpa;
-        p.pty.close();
+        p.pty.shutdown();
         if (p.reader_thread != null) {
-            _ = c.WaitForSingleObject(p.reader_thread, 1000);
+            if (c.WaitForSingleObject(p.reader_thread, 1000) != c.WAIT_OBJECT_0) {
+                _ = c.CancelSynchronousIo(p.reader_thread);
+                _ = c.WaitForSingleObject(p.reader_thread, 500);
+            }
             _ = c.CloseHandle(p.reader_thread);
             p.reader_thread = null;
         }
+        p.pty.close();
         p.state.deinit();
         gpa.destroy(p);
     }
@@ -395,7 +399,7 @@ const App = struct {
         var i: usize = 0;
         while (i < a.panes.items.len) {
             const p = a.panes.items[i];
-            if (p.pty_closed.load(.acquire)) {
+            if (p.pty_closed.load(.acquire) or p.pty.exited()) {
                 a.closePane(p, true);
                 if (a.panes.items.len == 0) return true;
                 continue;
@@ -1633,11 +1637,13 @@ const App = struct {
                         }
                     }
                 }
-                const p = a.activePane();
-                p.acquire();
-                const over_url = p.state.hovered_url != null;
-                p.unlock();
-                if (over_url) cur_id = 32649; // IDC_HAND
+                if (a.panes.items.len > 0) {
+                    const p = a.activePane();
+                    p.acquire();
+                    const over_url = p.state.hovered_url != null;
+                    p.unlock();
+                    if (over_url) cur_id = 32649; // IDC_HAND
+                }
                 _ = c.SetCursor(LoadCursorW(null, cur_id));
                 return 1;
             } else return null,
@@ -1692,7 +1698,6 @@ const App = struct {
     }
 
     fn run(a: *App) void {
-        const handles = [_]c.HANDLE{a.wake};
         while (true) {
             if (a.reapClosedPanes()) return;
             var msg: c.MSG = undefined;
@@ -1703,12 +1708,30 @@ const App = struct {
                 _ = c.TranslateMessage(&msg);
                 _ = c.DispatchMessageW(&msg);
             }
+            if (a.reapClosedPanes()) return;
             if (a.dirty.load(.acquire) and c.IsIconic(a.hwnd) == 0) {
                 _ = c.WaitForSingleObjectEx(a.renderer.gpu.waitable, 100, 0);
                 a.render();
                 continue;
             }
-            _ = c.MsgWaitForMultipleObjectsEx(handles.len, &handles, c.INFINITE, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+            var handles: [63]c.HANDLE = undefined;
+            var count: u32 = 0;
+            handles[count] = a.wake;
+            count += 1;
+            var truncated = false;
+            for (a.panes.items) |p| {
+                if (p.pty.process != null) {
+                    if (count < handles.len) {
+                        handles[count] = p.pty.process;
+                        count += 1;
+                    } else {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+            const timeout: c.DWORD = if (truncated) 100 else c.INFINITE;
+            _ = c.MsgWaitForMultipleObjectsEx(count, &handles, timeout, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
         }
     }
 };
@@ -1909,6 +1932,7 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.start_fullscreen) app.toggleFullscreen();
     _ = c.SetTimer(hwnd, 1, cfg.blink_interval, null);
     app.run();
+    app_live = false;
     for (app.panes.items) |p| p.destroy();
     app.panes.deinit(gpa);
     app.workspace.deinit();

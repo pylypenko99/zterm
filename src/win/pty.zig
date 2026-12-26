@@ -163,13 +163,23 @@ pub const Pty = struct {
         p.writer_thread = h;
     }
 
-    pub fn close(p: *Pty) void {
+    /// Returns true once the child process has terminated.
+    pub fn exited(p: *const Pty) bool {
+        return p.process != null and c.WaitForSingleObject(p.process, 0) == c.WAIT_OBJECT_0;
+    }
+
+    /// Stops writer activity and closes the ConPTY host so a blocked reader sees EOF.
+    pub fn shutdown(p: *Pty) void {
         p.stopping.store(true, .release);
         c.WakeConditionVariable(&p.ready);
         if (p.console != null) {
             c.ClosePseudoConsole(p.console);
             p.console = null;
         }
+    }
+
+    pub fn close(p: *Pty) void {
+        p.shutdown();
         if (p.input != null) {
             _ = c.CloseHandle(p.input);
             p.input = null;
@@ -239,3 +249,39 @@ pub const Pty = struct {
         }
     }
 };
+
+test "commandLine quotes spaces and embedded quotes" {
+    const cmd = try commandLine(std.testing.allocator, &.{ "cmd.exe", "/c", "echo hi", "a\"b" });
+    defer std.testing.allocator.free(cmd);
+    const expected = std.unicode.utf8ToUtf16LeStringLiteral("cmd.exe /c \"echo hi\" \"a\\\"b\"");
+    try std.testing.expectEqualSlices(u16, expected, cmd);
+}
+
+test "Pty.exited detects child termination and shutdown unblocks reader" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var pty = try Pty.spawn(std.testing.allocator, &env, &.{ "cmd.exe", "/c", "echo", "zterm-pty-test" }, null, 80, 24);
+    errdefer pty.close();
+    try pty.start();
+
+    const Reader = struct {
+        fn run(arg: ?*anyopaque) callconv(.c) c.DWORD {
+            const p: *Pty = @ptrCast(@alignCast(arg.?));
+            var buf: [4096]u8 = undefined;
+            while (p.read(&buf)) |_| {}
+            return 0;
+        }
+    };
+    const th = c.CreateThread(null, 0, Reader.run, &pty, 0, null);
+    try std.testing.expect(th != null);
+    defer _ = c.CloseHandle(th);
+
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(pty.process, 5000));
+    try std.testing.expect(pty.exited());
+
+    pty.shutdown();
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(th, 2000));
+
+    pty.close();
+    try std.testing.expect(!pty.exited());
+}
