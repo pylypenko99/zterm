@@ -51,6 +51,14 @@ pub const Mux = struct {
     splits: bool = true,
     show_tab_bar: TabBarVisibility = .auto,
     split_gap: i32 = 2,
+    unfocused_split_opacity: f32 = 1.0,
+};
+
+pub const Scrollbar = struct {
+    enabled: bool = false,
+    width: i32 = 6,
+    auto_hide: bool = true,
+    min_thumb_px: i32 = 24,
 };
 
 pub const ShellIntegration = struct {
@@ -157,6 +165,7 @@ pub const Modules = struct {
     vi_mode: ViMode = .{},
     command_palette: CommandPalette = .{},
     mux: Mux = .{},
+    scrollbar: Scrollbar = .{},
     shell_integration: ShellIntegration = .{},
     notifications: Notifications = .{},
     paste_guard: PasteGuard = .{},
@@ -297,6 +306,14 @@ pub fn parseFromToml(arena: std.mem.Allocator, v: toml.Value, base: Modules) Mod
             m.mux.show_tab_bar = e;
         };
         if (clampNum(i32, sv, "split_gap", 0, 24)) |n| m.mux.split_gap = n;
+        if (sv.num("unfocused_split_opacity")) |n| if (!std.math.isNan(n)) {
+            m.mux.unfocused_split_opacity = @floatCast(std.math.clamp(n, 0.2, 1.0));
+        };
+    }
+    if (v.get("modules.scrollbar")) |sv| {
+        if (clampNum(i32, sv, "width", 2, 24)) |n| m.scrollbar.width = n;
+        if (sv.boolAt("auto_hide")) |b| m.scrollbar.auto_hide = b;
+        if (clampNum(i32, sv, "min_thumb_px", 8, 120)) |n| m.scrollbar.min_thumb_px = n;
     }
     if (v.get("modules.shell_integration")) |sv| {
         if (sv.boolAt("prompt_jumps")) |b| m.shell_integration.prompt_jumps = b;

@@ -92,3 +92,37 @@ pub fn ofRef(cp: u21) u2 {
     if (cp < 0x1100) return 1;
     return if (contains(&wide, cp)) 2 else 1;
 }
+
+pub inline fn isRegionalIndicator(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
+pub inline fn isEmojiPresentationUpgradeable(cp: u21) bool {
+    return switch (cp) {
+        0x23, 0x2A, '0'...'9', 0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139 => true,
+        0x2194...0x21AA, 0x231A...0x23FA, 0x24C2, 0x25AA...0x27BF => true,
+        0x2934...0x2935, 0x2B05...0x2B55, 0x3030, 0x303D, 0x3297, 0x3299 => true,
+        0x1F000...0x1FAFF => true,
+        else => false,
+    };
+}
+
+pub inline fn isHangulL(cp: u21) bool {
+    return (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C);
+}
+
+pub inline fn isHangulV(cp: u21) bool {
+    return (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6);
+}
+
+pub inline fn isHangulT(cp: u21) bool {
+    return (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB);
+}
+
+pub inline fn isHangulLV(cp: u21) bool {
+    return cp >= 0xAC00 and cp <= 0xD7A3 and ((cp - 0xAC00) % 28) == 0;
+}
+
+pub inline fn isHangulLVT(cp: u21) bool {
+    return cp >= 0xAC00 and cp <= 0xD7A3 and ((cp - 0xAC00) % 28) != 0;
+}

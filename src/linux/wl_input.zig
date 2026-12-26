@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const c = @import("c");
 const appmod = @import("app");
 const input = @import("input");
+const render = @import("render");
 const wl_util = @import("wl_util.zig");
 const wl = @import("wayland.zig");
 const WaylandApp = wl.WaylandApp;
@@ -38,9 +39,9 @@ pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, 
                     const ctrl_b: u8 = ch - 'a' + 1;
                     w.markKeySent();
                     if (app.kb_mods.alt) {
-                        p.pty.write(&.{ 0x1b, ctrl_b });
+                        w.writeInput(p, &.{ 0x1b, ctrl_b });
                     } else {
-                        p.pty.write(&.{ctrl_b});
+                        w.writeInput(p, &.{ctrl_b});
                     }
                     w.scheduleRender();
                     return;
@@ -48,7 +49,7 @@ pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, 
             }
             const n = std.unicode.utf8Encode(cp, buf[1..]) catch return;
             w.markKeySent();
-            p.pty.write(if (app.kb_mods.alt) buf[0 .. n + 1] else buf[1 .. n + 1]);
+            w.writeInput(p, if (app.kb_mods.alt) buf[0 .. n + 1] else buf[1 .. n + 1]);
             w.scheduleRender();
         }
     }
@@ -225,7 +226,7 @@ fn onTiDone(data: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: u32) callconv(.c) vo
     const w = app.focused_win orelse return;
     if (app.ime_pending_commit.items.len > 0) {
         const p = w.activePane();
-        p.pty.write(app.ime_pending_commit.items);
+        w.writeInput(p, app.ime_pending_commit.items);
         app.ime_pending_commit.clearRetainingCapacity();
     }
     w.scheduleRender();
@@ -276,6 +277,21 @@ fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t
     const py = w.physFixed(app.pointer_pos_fixed[1]);
     const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
 
+    if (w.drag_scrollbar_pane) |spid| {
+        if (w.findPane(spid)) |sp| {
+            const single = !w.workspace.tabBarVisible(w.tabBarH()) and w.pane_rects.items.len <= 1;
+            const area: mux.Rect = if (single) vp else sp.rect;
+            sp.lock();
+            const g = sp.state.term.screen();
+            const hist = g.history();
+            if (render.scrollbarGeom(area.x, area.y, area.w, area.h, w.cfg.modules.scrollbar.width, hist, g.lines, sp.state.offset, sp.state.term.alt_active, w.cfg.modules.scrollbar.auto_hide, w.cfg.modules.scrollbar.min_thumb_px)) |geom| {
+                sp.state.offset = render.scrollbarOffsetForY(geom, py, hist);
+            }
+            sp.unlock();
+            w.scheduleRender();
+        }
+        return;
+    }
     if (w.drag_divider) |hit| {
         if (mux.Workspace.dragDivider(hit, px, py, w.splitGap())) w.relayout();
         app.setPointerShape(if (hit.dir == .horizontal) .resize_ew else .resize_ns, false);
@@ -319,7 +335,7 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
     const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
 
     if (state == c.WL_POINTER_BUTTON_STATE_RELEASED and button == 0x110) {
-        if (w.drag_divider != null or w.drag_tab != null) {
+        if (w.drag_divider != null or w.drag_tab != null or w.drag_scrollbar_pane != null) {
             w.clearDrags();
             app.setPointerShape(.text, false);
             return;
@@ -337,6 +353,26 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
             return;
         }
         ep.unlock();
+
+        if (w.cfg.modules.scrollbar.enabled) {
+            const sp = w.paneAt(px, py) orelse w.activePane();
+            const single = !w.workspace.tabBarVisible(w.tabBarH()) and w.pane_rects.items.len <= 1;
+            const area: mux.Rect = if (single) vp else sp.rect;
+            sp.lock();
+            const g = sp.state.term.screen();
+            const hist = g.history();
+            const hit_sb = render.scrollbarGeom(area.x, area.y, area.w, area.h, w.cfg.modules.scrollbar.width, hist, g.lines, sp.state.offset, sp.state.term.alt_active, w.cfg.modules.scrollbar.auto_hide, w.cfg.modules.scrollbar.min_thumb_px);
+            if (hit_sb) |geom| {
+                if (geom.track.contains(px, py)) {
+                    sp.state.offset = render.scrollbarOffsetForY(geom, py, hist);
+                    sp.unlock();
+                    w.drag_scrollbar_pane = sp.id;
+                    w.scheduleRender();
+                    return;
+                }
+            }
+            sp.unlock();
+        }
 
         if (w.cfg.modules.mux.enabled and w.cfg.modules.mux.splits) {
             if (w.workspace.hitTestDivider(px, py, vp, w.tabBarH(), w.splitGap(), @max(4, w.physX(4)))) |hit| {

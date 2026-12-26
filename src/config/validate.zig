@@ -328,6 +328,7 @@ const Ctx = struct {
             "vi_mode",
             "command_palette",
             "mux",
+            "scrollbar",
             "shell_integration",
             "notifications",
             "paste_guard",
@@ -408,10 +409,18 @@ const Ctx = struct {
             ctx.checkIntRange(t, "max_items", "modules.command_palette.max_items", 1, 50);
         }
         if (ctx.expectTable(mt, "mux", "modules.mux")) |t| {
-            ctx.checkUnknown(t, "modules.mux", &.{ "enabled", "tabs", "splits", "show_tab_bar", "split_gap" });
+            ctx.checkUnknown(t, "modules.mux", &.{ "enabled", "tabs", "splits", "show_tab_bar", "split_gap", "unfocused_split_opacity" });
             for ([_][]const u8{ "enabled", "tabs", "splits" }) |k| ctx.checkBool(t, k, k);
             ctx.checkEnum(t, "show_tab_bar", "modules.mux.show_tab_bar", &.{ "auto", "always", "never" });
             ctx.checkIntRange(t, "split_gap", "modules.mux.split_gap", 0, 24);
+            ctx.checkFloatRange(t, "unfocused_split_opacity", "modules.mux.unfocused_split_opacity", 0.2, 1.0);
+        }
+        if (ctx.expectTable(mt, "scrollbar", "modules.scrollbar")) |t| {
+            ctx.checkUnknown(t, "modules.scrollbar", &.{ "enabled", "width", "auto_hide", "min_thumb_px" });
+            ctx.checkBool(t, "enabled", "modules.scrollbar.enabled");
+            ctx.checkIntRange(t, "width", "modules.scrollbar.width", 2, 24);
+            ctx.checkBool(t, "auto_hide", "modules.scrollbar.auto_hide");
+            ctx.checkIntRange(t, "min_thumb_px", "modules.scrollbar.min_thumb_px", 8, 120);
         }
         if (ctx.expectTable(mt, "shell_integration", "modules.shell_integration")) |t| {
             ctx.checkUnknown(t, "modules.shell_integration", &.{ "enabled", "prompt_jumps", "copy_last_output", "pipe_pager", "auto_inject" });

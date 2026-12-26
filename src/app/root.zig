@@ -65,6 +65,7 @@ pub const Effects = struct {
     toggle_pin_tab: bool = false,
     move_tab_delta: i8 = 0,
     toggle_pane_zoom: bool = false,
+    toggle_broadcast_input: bool = false,
     opacity_delta: f32 = 0,
     opacity_reset: bool = false,
     font_size: ?f32 = null,
@@ -797,6 +798,7 @@ pub const State = struct {
             .toggle_pane_zoom => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
                 out.toggle_pane_zoom = true;
             },
+            .toggle_broadcast_input => out.toggle_broadcast_input = true,
             .toggle_theme => if (s.cfg.modules.theme.enabled) {
                 out.toggle_theme = true;
             },
@@ -1557,6 +1559,10 @@ pub const State = struct {
             .vi_cursor_shape = s.cfg.cursor_vi_shape orelse .block,
             .glyph_offset_x = s.cfg.font_glyph_offset_x,
             .glyph_offset_y = s.cfg.font_glyph_offset_y,
+            .scrollbar = s.cfg.modules.scrollbar.enabled,
+            .scrollbar_width = s.cfg.modules.scrollbar.width,
+            .scrollbar_auto_hide = s.cfg.modules.scrollbar.auto_hide,
+            .scrollbar_min_thumb_px = s.cfg.modules.scrollbar.min_thumb_px,
         };
     }
 };

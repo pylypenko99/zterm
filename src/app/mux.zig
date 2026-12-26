@@ -218,6 +218,11 @@ pub const Workspace = struct {
         return ws.tabs.items[ws.active_tab].active_pane;
     }
 
+    pub fn activeTabContainsPane(ws: *const Workspace, id: PaneId) bool {
+        if (ws.tabs.items.len == 0) return false;
+        return ws.tabs.items[ws.active_tab].root.contains(id);
+    }
+
     pub fn isZoomed(ws: *const Workspace) bool {
         return ws.tabs.items[ws.active_tab].zoomed;
     }
@@ -623,4 +628,9 @@ test "mux resize (nested splits + divider drag) and tab rename/pin/reorder" {
     // Unpin tab 0
     _ = ws.togglePinTab(0);
     try std.testing.expectEqual(@as(usize, 0), ws.pinnedCount());
+
+    // activeTabContainsPane tracks membership in the active tab only
+    ws.selectTab(0);
+    try std.testing.expect(ws.activeTabContainsPane(20));
+    try std.testing.expect(!ws.activeTabContainsPane(10));
 }

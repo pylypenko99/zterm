@@ -797,6 +797,63 @@ test "terminal.osc52 policy enforces copy and paste restrictions" {
     try expectStr("world", f.t.clipboard.items);
 }
 
+test "CSI ?2027 grapheme clustering and CSI ?2048 in-band resize" {
+    var f = try Fixture.init(20, 5, 0);
+    defer f.deinit();
+    f.t.cell_w = 10;
+    f.t.cell_h = 20;
+    f.t.win_w = 200;
+    f.t.win_h = 100;
+
+    // DECRQM before enabling
+    f.feed("\x1b[?2027$p\x1b[?2048$p");
+    try expectStr("\x1b[?2027;2$y\x1b[?2048;2$y", f.t.reply.items);
+    f.t.reply.clearRetainingCapacity();
+
+    // Enable ?2027 and ?2048 (?2048h reports immediately)
+    f.feed("\x1b[?2027h\x1b[?2048h\x1b[?2027$p\x1b[?2048$p");
+    try expectStr("\x1b[48;5;20;100;200t\x1b[?2027;1$y\x1b[?2048;1$y", f.t.reply.items);
+    f.t.reply.clearRetainingCapacity();
+
+    // Resize triggers ?2048 notification
+    f.t.win_w = 300;
+    f.t.win_h = 160;
+    try f.t.resize(30, 8);
+    try expectStr("\x1b[48;8;30;160;300t", f.t.reply.items);
+    f.t.reply.clearRetainingCapacity();
+
+    // Disable ?2048 stops reports
+    f.feed("\x1b[?2048l");
+    try f.t.resize(20, 5);
+    try std.testing.expectEqual(@as(usize, 0), f.t.reply.items.len);
+
+    // Flag pair (UA = U+1F1FA U+1F1E6) clusters into a single wide cell
+    f.feed("\x1b[H\x1b[2J\xf0\x9f\x87\xba\xf0\x9f\x87\xa6");
+    const r0 = f.t.main.row(0);
+    try std.testing.expectEqual(@as(u21, 0x1F1FA), r0.cells[0].cp);
+    try std.testing.expect(r0.cells[0].flags.wide);
+    try std.testing.expect(r0.cells[1].flags.tail);
+    try std.testing.expectEqual(@as(u21, 0x1F1E6), f.t.extras.get(r0.cells[0].extra).combining[0]);
+    try std.testing.expectEqual(@as(usize, 2), f.t.cur.pos.x);
+
+    // Heart + VS16 (U+2764 U+FE0F) widens to 2 columns
+    f.feed("\x1b[2;1H\xe2\x9d\xa4\xef\xb8\x8f");
+    const r1 = f.t.main.row(1);
+    try std.testing.expectEqual(@as(u21, 0x2764), r1.cells[0].cp);
+    try std.testing.expect(r1.cells[0].flags.wide);
+    try std.testing.expect(r1.cells[1].flags.tail);
+    try std.testing.expectEqual(@as(u21, 0xFE0F), f.t.extras.get(r1.cells[0].extra).combining[0]);
+    try std.testing.expectEqual(@as(usize, 2), f.t.cur.pos.x);
+
+    // Hangul Jamo L + V + T (U+1100 U+1161 U+11A8) clusters into one cell
+    f.feed("\x1b[3;1H\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8");
+    const r2 = f.t.main.row(2);
+    try std.testing.expectEqual(@as(u21, 0x1100), r2.cells[0].cp);
+    const ex = f.t.extras.get(r2.cells[0].extra);
+    try std.testing.expectEqual(@as(u21, 0x1161), ex.combining[0]);
+    try std.testing.expectEqual(@as(u21, 0x11A8), ex.combining[1]);
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("graphics.zig");

@@ -34,8 +34,12 @@ pub const Modes = struct {
     mouse_utf8: bool = false,
     /// Synchronized output: the renderer keeps the previous frame while set.
     sync: bool = false,
+    /// Unicode grapheme clustering mode (CSI ?2027).
+    grapheme_cluster: bool = false,
     /// Color scheme reporting (CSI ?2031).
     color_scheme_report: bool = false,
+    /// In-band window resize notifications (CSI ?2048).
+    in_band_resize: bool = false,
 };
 
 pub const ProgressState = enum(u8) { hidden = 0, normal = 1, @"error" = 2, indeterminate = 3, paused = 4 };
@@ -81,6 +85,8 @@ const Cursor = struct {
     pending: bool = false,
     /// A zero-width joiner (U+200D) was just attached to the previous cell.
     zwj_pending: bool = false,
+    /// An unpaired Regional Indicator was just printed under CSI ?2027.
+    ri_pending: bool = false,
     charsets: [4]Charset = @splat(.ascii),
     gl: u2 = 0,
     origin: bool = false,
@@ -222,6 +228,14 @@ pub const Terminal = struct {
             s.pos = .{ .x = @min(s.pos.x, c - 1), .y = @min(s.pos.y, t.bot) };
             s.pending = false;
         }
+        if (t.modes.in_band_resize) t.reportResize();
+    }
+
+    pub fn reportResize(t: *Terminal) void {
+        if (!t.modes.in_band_resize) return;
+        const wp = if (t.win_w > 0) t.win_w else @as(u32, @intCast(t.main.cols)) * @max(1, t.cell_w);
+        const hp = if (t.win_h > 0) t.win_h else @as(u32, @intCast(t.main.lines)) * @max(1, t.cell_h);
+        t.send("\x1b[48;{d};{d};{d};{d}t", .{ t.main.lines, t.main.cols, hp, wp });
     }
 
     // Printing
@@ -258,6 +272,7 @@ pub const Terminal = struct {
 
     pub fn printAscii(t: *Terminal, text: []const u8) void {
         t.cur.zwj_pending = false;
+        t.cur.ri_pending = false;
         if (t.modes.insert or t.cur.charsets[t.cur.gl] != .ascii) {
             for (text) |b| t.print(b);
             return;
@@ -331,9 +346,17 @@ pub const Terminal = struct {
 
     pub fn printRun(t: *Terminal, cps: []const u21) void {
         if (cps.len == 0) return;
-        if (t.cur.zwj_pending or t.modes.insert or !t.modes.autowrap or t.cur.charsets[t.cur.gl] != .ascii) {
+        if (t.cur.zwj_pending or t.cur.ri_pending or t.modes.insert or !t.modes.autowrap or t.cur.charsets[t.cur.gl] != .ascii) {
             for (cps) |cp| t.print(cp);
             return;
+        }
+        if (t.modes.grapheme_cluster) {
+            for (cps) |cp| {
+                if (cp == 0xFE0F or width.isRegionalIndicator(cp) or width.isHangulV(cp) or width.isHangulT(cp)) {
+                    for (cps) |c2| t.print(c2);
+                    return;
+                }
+            }
         }
         const cols = t.main.cols;
         var row = t.screen().row(t.cur.pos.y);
@@ -482,14 +505,96 @@ pub const Terminal = struct {
         if (last_cp != 0) t.last_cp = last_cp;
     }
 
+    fn widenPrevCell(t: *Terminal, row: *grid.Row, x: usize) void {
+        if (row.cells[x].flags.wide) return;
+        if (x + 1 >= t.main.cols or t.cur.pending or t.cur.pos.x != x + 1) return;
+        if (row.has_wide) {
+            splitWide(row, x + 1);
+            splitWide(row, x + 2);
+        }
+        row.cells[x].flags.wide = true;
+        row.has_wide = true;
+        row.cells[x + 1] = .{
+            .cp = 0,
+            .fg = row.cells[x].fg,
+            .bg = row.cells[x].bg,
+            .flags = .{ .tail = true },
+        };
+        if (x + 2 >= t.main.cols) {
+            t.cur.pos.x = t.main.cols - 1;
+            t.cur.pending = true;
+        } else {
+            t.cur.pos.x = x + 2;
+        }
+        row.touch(x + 2);
+        row.dirty = true;
+    }
+
+    fn prevCellIndex(t: *Terminal, row: *grid.Row) ?usize {
+        var x = t.cur.pos.x;
+        if (!t.cur.pending) {
+            if (x == 0) return null;
+            x -= 1;
+        }
+        if (row.cells[x].flags.tail and x > 0) x -= 1;
+        if (row.cells[x].cp == 0) return null;
+        return x;
+    }
+
+    fn lastCpInCell(t: *const Terminal, c: cell.Cell) u21 {
+        if (c.extra == 0) return @intCast(c.cp);
+        const e = t.extras.get(c.extra);
+        var last: u21 = @intCast(c.cp);
+        for (e.combining) |slot| {
+            if (slot != 0) last = @intCast(slot);
+        }
+        return last;
+    }
+
     pub fn print(t: *Terminal, raw: u21) void {
         const cp = translate(t.cur.charsets[t.cur.gl], raw);
         const w: usize = width.of(cp);
         if (t.cur.zwj_pending) {
             t.cur.zwj_pending = false;
+            t.cur.ri_pending = false;
             if (w > 0) return t.combine(cp);
         }
         if (w == 0) return t.combine(cp);
+        var set_ri = false;
+        if (t.modes.grapheme_cluster) {
+            if (width.isRegionalIndicator(cp)) {
+                if (t.cur.ri_pending) {
+                    t.cur.ri_pending = false;
+                    const row = t.screen().row(t.cur.pos.y);
+                    const prev_x = t.prevCellIndex(row);
+                    t.combine(cp);
+                    if (prev_x) |px| t.widenPrevCell(row, px);
+                    return;
+                }
+                set_ri = true;
+            } else {
+                t.cur.ri_pending = false;
+                if (width.isHangulV(cp)) {
+                    const row = t.screen().row(t.cur.pos.y);
+                    if (t.prevCellIndex(row)) |px| {
+                        const prev = t.lastCpInCell(row.cells[px]);
+                        if (width.isHangulL(prev) or width.isHangulLV(prev) or width.isHangulV(prev)) {
+                            return t.combine(cp);
+                        }
+                    }
+                } else if (width.isHangulT(cp)) {
+                    const row = t.screen().row(t.cur.pos.y);
+                    if (t.prevCellIndex(row)) |px| {
+                        const prev = t.lastCpInCell(row.cells[px]);
+                        if (width.isHangulV(prev) or width.isHangulLV(prev) or width.isHangulLVT(prev) or width.isHangulT(prev)) {
+                            return t.combine(cp);
+                        }
+                    }
+                }
+            }
+        } else {
+            t.cur.ri_pending = false;
+        }
         if (cp >= 0x10000 and isEmojiModifier(cp)) {
             const row = t.screen().row(t.cur.pos.y);
             var px = t.cur.pos.x;
@@ -535,19 +640,14 @@ pub const Terminal = struct {
             t.cur.pending = true;
         } else t.cur.pos.x = x + w;
         t.last_cp = cp;
+        t.cur.ri_pending = set_ri;
     }
 
     /// Attaches a zero-width character (or ZWJ-joined emoji) to the previously printed cell.
     fn combine(t: *Terminal, cp: u21) void {
         const row = t.screen().row(t.cur.pos.y);
-        var x = t.cur.pos.x;
-        if (!t.cur.pending) {
-            if (x == 0) return;
-            x -= 1;
-        }
-        if (row.cells[x].flags.tail and x > 0) x -= 1;
+        const x = t.prevCellIndex(row) orelse return;
         const c = &row.cells[x];
-        if (c.cp == 0) return;
         var e = t.extras.get(c.extra);
         for (&e.combining) |*slot| if (slot.* == 0) {
             slot.* = cp;
@@ -555,6 +655,9 @@ pub const Terminal = struct {
             if (id != 0) c.extra = id;
             if (cp == 0x200d) t.cur.zwj_pending = true;
             row.dirty = true;
+            if (t.modes.grapheme_cluster and cp == 0xFE0F and !c.flags.wide and width.isEmojiPresentationUpgradeable(@intCast(c.cp))) {
+                t.widenPrevCell(row, x);
+            }
             return;
         };
     }
@@ -592,6 +695,7 @@ pub const Terminal = struct {
         t.cur.pos.x = @min(x, t.main.cols - 1);
         t.cur.pending = false;
         t.cur.zwj_pending = false;
+        t.cur.ri_pending = false;
     }
 
     /// Absolute row, honouring origin mode.
@@ -599,6 +703,7 @@ pub const Terminal = struct {
         t.cur.pos.y = if (t.modes.origin) @min(t.top + y, t.bot) else @min(y, t.main.lines - 1);
         t.cur.pending = false;
         t.cur.zwj_pending = false;
+        t.cur.ri_pending = false;
     }
 
     fn moveUp(t: *Terminal, n: usize) void {
@@ -606,6 +711,7 @@ pub const Terminal = struct {
         t.cur.pos.y = @max(t.cur.pos.y -| n, limit);
         t.cur.pending = false;
         t.cur.zwj_pending = false;
+        t.cur.ri_pending = false;
     }
 
     fn moveDown(t: *Terminal, n: usize) void {
@@ -613,6 +719,7 @@ pub const Terminal = struct {
         t.cur.pos.y = @min(t.cur.pos.y + n, limit);
         t.cur.pending = false;
         t.cur.zwj_pending = false;
+        t.cur.ri_pending = false;
     }
 
     fn tab(t: *Terminal, n: usize) void {
@@ -1061,7 +1168,12 @@ pub const Terminal = struct {
             },
             2004 => m.bracketed_paste = on,
             2026 => m.sync = on,
+            2027 => m.grapheme_cluster = on,
             2031 => m.color_scheme_report = on,
+            2048 => {
+                m.in_band_resize = on;
+                if (on) t.reportResize();
+            },
             else => {},
         }
     }
@@ -1084,7 +1196,9 @@ pub const Terminal = struct {
             1007 => m.alt_scroll,
             2004 => m.bracketed_paste,
             2026 => m.sync,
+            2027 => m.grapheme_cluster,
             2031 => m.color_scheme_report,
+            2048 => m.in_band_resize,
             else => null,
         };
     }

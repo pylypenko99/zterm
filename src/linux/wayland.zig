@@ -700,7 +700,7 @@ pub const WaylandApp = struct {
             const size_changed = cfg.font_size != old_font_size;
 
             w.cfg = cfg;
-            w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
+            w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always) or w.broadcast_input;
             w.opacity = cfg.opacity;
             w.blur = cfg.blur;
             w.renderer.gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
@@ -1251,6 +1251,20 @@ pub const WaylandApp = struct {
             }
             w.scheduleRender();
             return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "broadcast")) {
+            if (argv.len < 2) {
+                return server.sendMsgReply(fd, true, if (w.broadcast_input) "on" else "off");
+            }
+            if (std.mem.eql(u8, argv[1], "on")) {
+                w.setBroadcastInput(true);
+            } else if (std.mem.eql(u8, argv[1], "off")) {
+                w.setBroadcastInput(false);
+            } else if (std.mem.eql(u8, argv[1], "toggle")) {
+                w.setBroadcastInput(!w.broadcast_input);
+            } else {
+                return server.sendMsgReply(fd, false, "expected on|off|toggle");
+            }
+            return server.sendMsgReply(fd, true, if (w.broadcast_input) "on" else "off");
         } else if (std.mem.eql(u8, cmd, "close-pane")) {
             w.closePane(p, true);
             return server.sendMsgReply(fd, true, "ok");

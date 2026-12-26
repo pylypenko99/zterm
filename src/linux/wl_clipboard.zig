@@ -75,7 +75,7 @@ pub fn requestPaste(app: *WaylandApp, w: *Window, p: *Pane, use_primary: bool) v
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(w.gpa);
     appmod.State.formatPaste(w.gpa, text.items, bracketed, &out) catch return;
-    p.pty.write(out.items);
+    w.writeInput(p, out.items);
     w.scheduleRender();
 }
 
@@ -314,7 +314,7 @@ fn onDataDrop(data: ?*anyopaque, _: ?*c.wl_data_device) callconv(.c) void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(w.gpa);
     appmod.State.formatPaste(w.gpa, payload.items, bracketed, &out) catch return;
-    p.pty.write(out.items);
+    w.writeInput(p, out.items);
     w.scheduleRender();
 }
 

@@ -133,6 +133,13 @@ pub const Pane = struct {
         p.state.term.graphics.cell_w = font.cell_w;
         p.state.term.graphics.cell_h = font.cell_h;
         const changed = p.state.resize(cols, lines) catch false;
+        var reply_buf: [128]u8 = undefined;
+        var reply_len: usize = 0;
+        if (p.state.term.reply.items.len > 0) {
+            reply_len = @min(reply_buf.len, p.state.term.reply.items.len);
+            @memcpy(reply_buf[0..reply_len], p.state.term.reply.items[0..reply_len]);
+            p.state.term.reply.clearRetainingCapacity();
+        }
         const eff = appmod.contentPadding(
             r.w,
             r.h,
@@ -148,6 +155,7 @@ pub const Pane = struct {
         p.pad_y_eff = eff[1];
         p.unlock();
         if (changed) p.pty.resize(cols, lines);
+        if (reply_len > 0) p.pty.write(reply_buf[0..reply_len]);
     }
 
     pub fn destroy(p: *Pane) i32 {
@@ -222,6 +230,8 @@ pub const Window = struct {
     tab_infos: std.ArrayList(render.TabInfo) = .empty,
     drag_divider: ?mux.DividerHit = null,
     drag_tab: ?usize = null,
+    drag_scrollbar_pane: ?mux.PaneId = null,
+    broadcast_input: bool = false,
     last_tab_click_idx: ?usize = null,
     last_tab_click_ms: u64 = 0,
 
@@ -790,6 +800,7 @@ pub const Window = struct {
                 }
                 var fr = p.state.frame(pr.rect.x + p.pad_x_eff, pr.rect.y + p.pad_y_eff);
                 fr.focused = fr.focused and pr.focused;
+                fr.dim_opacity = if (multi_pane and !pr.focused) w.cfg.modules.mux.unfocused_split_opacity else 1.0;
                 if (pr.focused) fr.preedit = preedit;
                 w.renderer.addPane(&p.state.term, &w.font, fr, pr.rect.x, pr.rect.y, pr.rect.w, pr.rect.h, multi_pane) catch {};
                 w.collectPaneImages(p, pr.rect, fr.offset);
@@ -808,6 +819,7 @@ pub const Window = struct {
                         .active = ti == w.workspace.active_tab,
                         .zoomed = tab.zoomed,
                         .pinned = tab.pinned,
+                        .broadcast = w.broadcast_input and ti == w.workspace.active_tab,
                     }) catch {};
                 }
                 w.renderer.addTabBar(&w.font, w.tab_infos.items, gw, w.tabBarH(), active_colors) catch {};
@@ -1073,6 +1085,27 @@ pub const Window = struct {
     pub fn clearDrags(w: *Window) void {
         w.drag_divider = null;
         w.drag_tab = null;
+        w.drag_scrollbar_pane = null;
+    }
+
+    pub fn writeInput(w: *Window, active_pane: *Pane, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (!w.broadcast_input) {
+            active_pane.pty.write(bytes);
+            return;
+        }
+        for (w.panes.items) |pane| {
+            if (w.workspace.activeTabContainsPane(pane.id)) {
+                pane.pty.write(bytes);
+            }
+        }
+    }
+
+    pub fn setBroadcastInput(w: *Window, on: bool) void {
+        if (w.broadcast_input == on) return;
+        w.broadcast_input = on;
+        w.workspace.show_single_tab_bar = (w.cfg.modules.mux.show_tab_bar == .always) or on;
+        w.relayout();
     }
 
     fn discardSpawnedPane(w: *Window, p: *Pane) void {
@@ -1295,7 +1328,7 @@ pub const Window = struct {
     }
 
     pub fn applyEffects(w: *Window, p: *Pane, fx: *appmod.Effects) void {
-        if (fx.write_len > 0) p.pty.write(fx.writeSlice());
+        if (fx.write_len > 0) w.writeInput(p, fx.writeSlice());
         if (fx.copy) {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(w.gpa);
@@ -1346,7 +1379,7 @@ pub const Window = struct {
             const ok = if (p.state.takePendingPaste(w.gpa, fx.confirm_paste_flat, &out)) true else |_| false;
             p.state.resetToBottom();
             p.unlock();
-            if (ok) p.pty.write(out.items);
+            if (ok) w.writeInput(p, out.items);
             w.scheduleRender();
         }
         if (fx.opacity_delta != 0) {
@@ -1471,6 +1504,9 @@ pub const Window = struct {
         if (fx.toggle_pane_zoom) {
             w.workspace.toggleZoom();
             w.relayout();
+        }
+        if (fx.toggle_broadcast_input) {
+            w.setBroadcastInput(!w.broadcast_input);
         }
         if (fx.fullscreen) {
             w.fullscreen = !w.fullscreen;

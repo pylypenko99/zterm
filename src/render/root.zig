@@ -170,11 +170,60 @@ pub fn configEditorLayout(area_x: i32, area_y: i32, area_w: i32, area_h: i32, ce
     };
 }
 
+pub const ScrollbarGeom = struct {
+    track: UiRect,
+    thumb: UiRect,
+};
+
+/// Computes scrollbar track/thumb geometry inside `(area_x, area_y, area_w, area_h)`.
+pub fn scrollbarGeom(
+    area_x: i32,
+    area_y: i32,
+    area_w: i32,
+    area_h: i32,
+    width: i32,
+    history: usize,
+    visible_lines: usize,
+    offset: usize,
+    alt_active: bool,
+    auto_hide: bool,
+    min_thumb_px: i32,
+) ?ScrollbarGeom {
+    if (alt_active or width <= 0 or area_w <= width or area_h < 8) return null;
+    if (auto_hide and history == 0) return null;
+    const total = history + @max(1, visible_lines);
+    const thumb_h_raw: i32 = @intCast(@divTrunc(@as(i64, area_h) * @as(i64, @intCast(@max(1, visible_lines))), @as(i64, @intCast(total))));
+    const thumb_h = @min(area_h, @max(@min(area_h, min_thumb_px), thumb_h_raw));
+    const travel = area_h - thumb_h;
+    const thumb_y = if (history == 0 or travel == 0)
+        area_y + travel
+    else blk: {
+        const clamped_off = @min(offset, history);
+        const ratio_num = history - clamped_off;
+        break :blk area_y + @as(i32, @intCast(@divTrunc(@as(i64, travel) * @as(i64, @intCast(ratio_num)), @as(i64, @intCast(history)))));
+    };
+    return .{
+        .track = .{ .x = area_x + area_w - width, .y = area_y, .w = width, .h = area_h },
+        .thumb = .{ .x = area_x + area_w - width, .y = thumb_y, .w = width, .h = thumb_h },
+    };
+}
+
+/// Maps a pointer Y coordinate inside the scrollbar track back to scrollback `offset` (0 = bottom).
+pub fn scrollbarOffsetForY(geom: ScrollbarGeom, py: i32, history: usize) usize {
+    if (history == 0) return 0;
+    const travel = geom.track.h - geom.thumb.h;
+    if (travel <= 0) return 0;
+    const half_thumb = @divTrunc(geom.thumb.h, 2);
+    const rel = std.math.clamp(py - geom.track.y - half_thumb, 0, travel);
+    return @intCast(@divTrunc(@as(i64, travel - rel) * @as(i64, @intCast(history)), @as(i64, travel)));
+}
+
 pub const TabInfo = struct {
     title: []const u8,
     active: bool = false,
     zoomed: bool = false,
     pinned: bool = false,
+    broadcast: bool = false,
 };
 
 /// GPU instance layout, shared with the shaders.
@@ -249,6 +298,11 @@ pub const Frame = struct {
     vi_cursor_shape: CursorShape = .block,
     glyph_offset_x: i32 = 0,
     glyph_offset_y: i32 = 0,
+    scrollbar: bool = false,
+    scrollbar_width: i32 = 6,
+    scrollbar_auto_hide: bool = true,
+    scrollbar_min_thumb_px: i32 = 24,
+    dim_opacity: f32 = 1.0,
 };
 
 fn isLigatureChar(cp: u32) bool {
@@ -603,6 +657,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
 
             // Overlays appended on top of cached rows so they do not invalidate row caches.
+            if (f.scrollbar) {
+                const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
+                const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
+                try r.drawScrollbar(&r.front, 0, 0, area_w, area_h, t, f);
+            }
             if (f.progress.state != .hidden) {
                 try r.drawProgressBar(&r.front, f.progress, f.pad_x, f.pad_y, @as(i32, @intCast(g.cols)) * cw, t.colors);
             }
@@ -709,6 +768,22 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const py = f.pad_y + @as(i32, @intCast(t.cur.pos.y)) * ch;
                 try r.drawPreedit(&r.front, font, pe, px, py, rect_x + rect_w, t.colors);
             };
+            if (f.scrollbar) {
+                try r.drawScrollbar(&r.front, rect_x, rect_y, rect_w, rect_h, t, f);
+            }
+            if (draw_border and !f.focused and f.dim_opacity < 0.999) {
+                const alpha: u8 = @intFromFloat(std.math.clamp((1.0 - f.dim_opacity) * 255.0, 0.0, 220.0));
+                if (alpha > 0) {
+                    try r.front.append(r.gpa, .{
+                        .x = @intCast(std.math.clamp(rect_x, -32768, 32767)),
+                        .y = @intCast(std.math.clamp(rect_y, -32768, 32767)),
+                        .w = @intCast(@min(@max(0, rect_w), 65535)),
+                        .h = @intCast(@min(@max(0, rect_h), 65535)),
+                        .kind = .solid,
+                        .color = .{ t.colors.bg.r, t.colors.bg.g, t.colors.bg.b, alpha },
+                    });
+                }
+            }
             if (draw_border) {
                 const bcol = if (f.focused) t.colors.pane.active_border else t.colors.pane.inactive_border;
                 try r.outline(&r.front, rect_x, rect_y, rect_w, rect_h, bcol);
@@ -747,11 +822,12 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const ty = @divTrunc(bar_h - ch, 2);
                 const max_chars: usize = @intCast(@max(0, @divTrunc(w - cw, cw)));
                 var buf: [128]u8 = undefined;
-                const txt = std.fmt.bufPrint(&buf, "{s}{d}: {s}{s}", .{
+                const txt = std.fmt.bufPrint(&buf, "{s}{d}: {s}{s}{s}", .{
                     if (tab.pinned) "[P] " else "",
                     i + 1,
                     tab.title,
                     if (tab.zoomed) " [Z]" else "",
+                    if (tab.broadcast) " [BCAST]" else "",
                 }) catch tab.title;
                 try r.drawText(&r.front, font, txt, tx + @divTrunc(cw, 2), ty, max_chars, if (tab.active) fg_act else colors.tabs.inactive_fg);
             }
@@ -768,6 +844,40 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 }
                 col += 1;
             }
+        }
+
+        fn drawScrollbar(r: *Renderer, list: *std.ArrayList(Quad), area_x: i32, area_y: i32, area_w: i32, area_h: i32, t: *Terminal, f: Frame) !void {
+            const g = t.screen();
+            const geom = scrollbarGeom(
+                area_x,
+                area_y,
+                area_w,
+                area_h,
+                f.scrollbar_width,
+                g.history(),
+                g.lines,
+                f.offset,
+                t.alt_active,
+                f.scrollbar_auto_hide,
+                f.scrollbar_min_thumb_px,
+            ) orelse return;
+            try list.append(r.gpa, .{
+                .x = @intCast(std.math.clamp(geom.track.x, -32768, 32767)),
+                .y = @intCast(std.math.clamp(geom.track.y, -32768, 32767)),
+                .w = @intCast(@min(@max(0, geom.track.w), 65535)),
+                .h = @intCast(@min(@max(0, geom.track.h), 65535)),
+                .kind = .solid,
+                .color = .{ t.colors.fg.r, t.colors.fg.g, t.colors.fg.b, 26 },
+            });
+            const thumb_col = t.colors.tabs.accent;
+            try list.append(r.gpa, .{
+                .x = @intCast(std.math.clamp(geom.thumb.x, -32768, 32767)),
+                .y = @intCast(std.math.clamp(geom.thumb.y, -32768, 32767)),
+                .w = @intCast(@min(@max(0, geom.thumb.w), 65535)),
+                .h = @intCast(@min(@max(0, geom.thumb.h), 65535)),
+                .kind = .solid,
+                .color = .{ thumb_col.r, thumb_col.g, thumb_col.b, 140 },
+            });
         }
 
         fn drawProgressBar(r: *Renderer, list: *std.ArrayList(Quad), prog: core.terminal.Progress, x: i32, y: i32, w: i32, colors: palette.Palette) !void {
@@ -1812,4 +1922,83 @@ test "alacritty render options: bright bold, dim palette, cursor text, thickness
         }
     }
     try std.testing.expect(saw_vi_under);
+}
+
+test "scrollbar geometry, offset mapping, and unfocused split dimming" {
+    // Auto-hidden when no history
+    try std.testing.expect(scrollbarGeom(0, 0, 400, 200, 6, 0, 10, 0, false, true, 24) == null);
+    // Hidden on alt screen
+    try std.testing.expect(scrollbarGeom(0, 0, 400, 200, 6, 100, 10, 0, true, false, 24) == null);
+    // Bottom at offset=0, top at offset=history
+    const g_bot = scrollbarGeom(0, 0, 400, 200, 6, 90, 10, 0, false, true, 24).?;
+    const g_top = scrollbarGeom(0, 0, 400, 200, 6, 90, 10, 90, false, true, 24).?;
+    try std.testing.expectEqual(@as(i32, 394), g_bot.track.x);
+    try std.testing.expectEqual(@as(i32, 200), g_bot.thumb.y + g_bot.thumb.h);
+    try std.testing.expectEqual(@as(i32, 0), g_top.thumb.y);
+    try std.testing.expectEqual(@as(usize, 0), scrollbarOffsetForY(g_bot, g_bot.thumb.y + @divTrunc(g_bot.thumb.h, 2), 90));
+    try std.testing.expectEqual(@as(usize, 90), scrollbarOffsetForY(g_top, g_top.thumb.y + @divTrunc(g_top.thumb.h, 2), 90));
+
+    // Dimming quad emitted only when draw_border && !focused && dim_opacity < 1.0
+    const MockGpu = struct {
+        width: u32 = 320,
+        height: u32 = 200,
+        pub fn upload(_: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {}
+        pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
+    };
+    const MockFont = struct {
+        cell_w: u32 = 8,
+        cell_h: u32 = 16,
+        baseline: i32 = 12,
+        underline_y: i32 = 14,
+        strike_y: i32 = 8,
+        line_h: u32 = 1,
+        pub fn rasterize(_: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            return null;
+        }
+    };
+    const R = RendererFor(MockGpu, MockFont);
+    const gpa = std.testing.allocator;
+    var t = try Terminal.init(gpa, 10, 4, 20);
+    defer t.deinit();
+    var font: MockFont = .{};
+    var r: R = .{ .gpa = gpa, .gpu = .{} };
+    defer r.deinit();
+
+    var fr: Frame = .{
+        .offset = 0,
+        .focused = false,
+        .cursor = .{},
+        .cursor_on = false,
+        .unfocused_hollow = false,
+        .selection = null,
+        .pad_x = 0,
+        .pad_y = 0,
+        .scrollbar = true,
+        .scrollbar_auto_hide = false,
+        .dim_opacity = 0.6,
+    };
+    r.beginMulti();
+    try r.addPane(&t, &font, fr, 0, 0, 160, 100, true);
+    var found_dim = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and q.w == 160 and q.h == 100 and q.color[3] > 0 and q.color[3] < 255) {
+            found_dim = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_dim);
+
+    // Focused pane does not emit dim overlay
+    fr.focused = true;
+    r.beginMulti();
+    try r.addPane(&t, &font, fr, 0, 0, 160, 100, true);
+    found_dim = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and q.w == 160 and q.h == 100 and q.color[3] > 0 and q.color[3] < 255) {
+            found_dim = true;
+            break;
+        }
+    }
+    try std.testing.expect(!found_dim);
 }

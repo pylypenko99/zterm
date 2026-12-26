@@ -24,6 +24,7 @@ pub const entries = [_]Entry{
     .{ .label = "Split Horizontal", .shortcut = "Ctrl+Shift+D", .action = .split_horizontal },
     .{ .label = "Split Vertical", .shortcut = "Ctrl+Shift+R", .action = .split_vertical },
     .{ .label = "Toggle Pane Zoom", .shortcut = "Ctrl+Shift+M", .action = .toggle_pane_zoom },
+    .{ .label = "Toggle Broadcast Input (All Panes in Tab)", .shortcut = "Ctrl+Alt+B", .action = .toggle_broadcast_input },
     .{ .label = "Close Pane / Tab", .shortcut = "Ctrl+Shift+W", .action = .close_pane },
     .{ .label = "Focus Pane Left", .shortcut = "Alt+Shift+Left", .action = .focus_pane_left },
     .{ .label = "Focus Pane Right", .shortcut = "Alt+Shift+Right", .action = .focus_pane_right },
