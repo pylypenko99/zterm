@@ -86,7 +86,7 @@ max_memory_mb = 32
 - [x] Вікно IME біля курсора (`zwp_text_input_v3` preedit/commit)
 - [x] Окремі шрифти для жирного й курсиву, `font.offset` (Linux + Windows)
 - [x] Дзвінок (`[bell]`: `duration`, `color`, `command`)
-- [ ] Решта дрібних параметрів `alacritty.toml`
+- [x] Решта дрібних параметрів `alacritty.toml` (`draw_bold_text_with_bright_colors`, `colors.cursor.text`, `colors.vi_mode_cursor`, `colors.dim`, `cursor.thickness`, `cursor.vi_mode_style`, `cursor.blink_timeout`, `font.glyph_offset`, `font.builtin_box_drawing`, `font.*.style`, `window.decorations`, `window.class`, `mouse.hide_when_typing`, `terminal.osc52`)
 
 ## 3. Понад Alacritty
 

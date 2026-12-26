@@ -244,6 +244,11 @@ pub const Frame = struct {
     config_editor: ?*const ConfigEditorView = null,
     boxdraw_opts: boxdraw.Options = .{},
     row_cache_enabled: bool = true,
+    draw_bold_with_bright: bool = false,
+    cursor_thickness: f32 = 0.15,
+    vi_cursor_shape: CursorShape = .block,
+    glyph_offset_x: i32 = 0,
+    glyph_offset_y: i32 = 0,
 };
 
 fn isLigatureChar(cp: u32) bool {
@@ -329,6 +334,10 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         last_has_overlay: bool = false,
         last_boxdraw_opts: boxdraw.Options = .{},
         last_palette_gen: u64 = 0,
+        last_draw_bold_bright: bool = false,
+        last_cursor_thickness: f32 = 0.15,
+        last_vi_cursor_shape: CursorShape = .block,
+        last_glyph_offset: [2]i32 = .{ 0, 0 },
         /// Number of rows rebuilt during the most recent `build` call.
         rebuilt_rows: usize = 0,
 
@@ -507,7 +516,12 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 search_changed or
                 hints_changed or
                 preedit_changed or
-                t.palette_gen != r.last_palette_gen;
+                t.palette_gen != r.last_palette_gen or
+                f.draw_bold_with_bright != r.last_draw_bold_bright or
+                f.cursor_thickness != r.last_cursor_thickness or
+                f.vi_cursor_shape != r.last_vi_cursor_shape or
+                f.glyph_offset_x != r.last_glyph_offset[0] or
+                f.glyph_offset_y != r.last_glyph_offset[1];
 
             try r.resizeRows(g.lines);
 
@@ -630,6 +644,10 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.last_overlay_gen = f.overlay_gen;
             r.last_has_overlay = has_overlay;
             r.last_palette_gen = t.palette_gen;
+            r.last_draw_bold_bright = f.draw_bold_with_bright;
+            r.last_cursor_thickness = f.cursor_thickness;
+            r.last_vi_cursor_shape = f.vi_cursor_shape;
+            r.last_glyph_offset = .{ f.glyph_offset_x, f.glyph_offset_y };
         }
 
         /// Begins a multi-pane / tab-bar frame that shares this renderer's glyph atlas.
@@ -1046,14 +1064,27 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
             var run_x: usize = 0;
             var run_bg = t.colors.bg;
+            const cur_thick = std.math.clamp(f.cursor_thickness, 0.01, 1.0);
+            const beam_w: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(cw)) * cur_thick))));
+            const under_h: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(ch)) * cur_thick))));
             // Fast path for plain rows with no cursor, selection, search, hover, hints, or shaping.
             if (!is_cur_row and !is_vi_row and !row_has_sel and !row_has_search and !row_has_hover and !row_has_hints and !row_shaped) {
                 for (0..end) |x| {
                     const cell = row.cellAt(x);
-                    var fg = resolve(&t.colors, cell.fg, t.colors.fg);
+                    const fg_col = if (f.draw_bold_with_bright and cell.flags.bold and cell.fg.kind == .indexed and cell.fg.a < 8)
+                        cellmod.Color.indexed(cell.fg.a + 8)
+                    else
+                        cell.fg;
+                    var fg = resolve(&t.colors, fg_col, t.colors.fg);
                     var bg = resolve(&t.colors, cell.bg, t.colors.bg);
                     if (cell.flags.inverse) std.mem.swap(Rgb, &fg, &bg);
-                    if (cell.flags.dim) fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                    if (cell.flags.dim) {
+                        if (cell.fg.kind == .indexed and cell.fg.a < 8) {
+                            fg = t.colors.dim[cell.fg.a] orelse .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                        } else {
+                            fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                        }
+                    }
                     if (!std.meta.eql(bg, run_bg)) {
                         try r.background(&out.back, t, f, run_x, x, py, cw, ch, run_bg);
                         run_x = x;
@@ -1064,10 +1095,13 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     const span: u32 = if (cell.flags.wide) 2 else 1;
                     if (cell.cp > ' ') {
                         const style: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cell.flags.bold)) | @as(u2, @intFromBool(cell.flags.italic)) << 1));
-                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, px, py, fg);
+                        const is_bd = f.boxdraw_opts.enabled and boxdraw.isBox(@intCast(cell.cp));
+                        const gx = if (is_bd) px else px + f.glyph_offset_x;
+                        const gy = if (is_bd) py else py + f.glyph_offset_y;
+                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
                         if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
                             if (m == 0) break;
-                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, px, py, fg);
+                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
                         };
                     }
                     if (cell.flags.underline != .none or cell.flags.strike or cell.flags.overline or cell.extra != 0) {
@@ -1079,7 +1113,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
             for (0..end) |x| {
                 const cell = row.cellAt(x);
-                var fg = resolve(&t.colors, cell.fg, t.colors.fg);
+                const fg_col = if (f.draw_bold_with_bright and cell.flags.bold and cell.fg.kind == .indexed and cell.fg.a < 8)
+                    cellmod.Color.indexed(cell.fg.a + 8)
+                else
+                    cell.fg;
+                var fg = resolve(&t.colors, fg_col, t.colors.fg);
                 var bg = resolve(&t.colors, cell.bg, t.colors.bg);
                 if (cell.flags.inverse) std.mem.swap(Rgb, &fg, &bg);
                 if (row_has_search) if (f.search) |s| switch (s.matchAt(row_id, x)) {
@@ -1101,16 +1139,28 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         if (t.colors.selection.bg) |sbg| bg = sbg;
                     }
                 };
-                if (cell.flags.dim) fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                if (cell.flags.dim) {
+                    if (cell.fg.kind == .indexed and cell.fg.a < 8) {
+                        fg = t.colors.dim[cell.fg.a] orelse .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                    } else {
+                        fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                    }
+                }
                 const px: i32 = f.pad_x + @as(i32, @intCast(x)) * cw;
 
                 const is_term_cursor = is_cur_row and y == t.cur.pos.y and x == t.cur.pos.x;
                 const is_vi_cursor = is_vi_row and f.vi_cursor != null and f.vi_cursor.?.x == x;
                 if (is_vi_cursor) {
-                    const col = t.colors.cursor orelse palette.hex(0x00ffaa);
+                    const col = t.colors.vi_cursor orelse t.colors.cursor orelse palette.hex(0x00ffaa);
                     const w = if (cell.flags.wide) cw * 2 else cw;
-                    try out.front.append(r.gpa, solid(px, py, w, ch, col));
-                    fg = t.colors.bg;
+                    switch (f.vi_cursor_shape) {
+                        .block => {
+                            try out.front.append(r.gpa, solid(px, py, w, ch, col));
+                            fg = t.colors.vi_cursor_text orelse t.colors.bg;
+                        },
+                        .beam => try out.front.append(r.gpa, solid(px, py, beam_w, ch, col)),
+                        .underline => try out.front.append(r.gpa, solid(px, py + ch - under_h, w, under_h, col)),
+                    }
                 } else if (is_term_cursor) {
                     const col = t.colors.cursor orelse fg;
                     const w = if (cell.flags.wide) cw * 2 else cw;
@@ -1119,13 +1169,10 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     } else if (f.cursor_on) switch (f.cursor.shape) {
                         .block => {
                             try out.front.append(r.gpa, solid(px, py, w, ch, col));
-                            fg = bg;
+                            fg = t.colors.cursor_text orelse bg;
                         },
-                        .beam => try out.front.append(r.gpa, solid(px, py, @max(1, @divTrunc(cw * 3, 20)), ch, col)),
-                        .underline => {
-                            const h: i32 = @max(1, @divTrunc(cw * 3, 20));
-                            try out.front.append(r.gpa, solid(px, py + ch - h, w, h, col));
-                        },
+                        .beam => try out.front.append(r.gpa, solid(px, py, beam_w, ch, col)),
+                        .underline => try out.front.append(r.gpa, solid(px, py + ch - under_h, w, under_h, col)),
                     };
                 }
 
@@ -1139,6 +1186,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const span: u32 = if (cell.flags.wide) 2 else 1;
                 if (cell.cp > ' ') {
                     const style: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cell.flags.bold)) | @as(u2, @intFromBool(cell.flags.italic)) << 1));
+                    const is_bd = f.boxdraw_opts.enabled and boxdraw.isBox(@intCast(cell.cp));
+                    const gx = if (is_bd) px else px + f.glyph_offset_x;
+                    const gy = if (is_bd) py else py + f.glyph_offset_y;
                     var emitted_shaped = false;
                     if (use_shaping and row_shaped) {
                         for (r.shaped_buf.items) |sg| {
@@ -1146,8 +1196,8 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                                 const gg = r.shapedGlyph(font, sg.gid, sg.face_hash, style, sg.span);
                                 if (gg.w > 0) {
                                     try out.front.append(r.gpa, .{
-                                        .x = @intCast(px + gg.x + sg.x_off),
-                                        .y = @intCast(py + font.baseline + gg.y + sg.y_off),
+                                        .x = @intCast(gx + gg.x + sg.x_off),
+                                        .y = @intCast(gy + font.baseline + gg.y + sg.y_off),
                                         .w = gg.w,
                                         .h = gg.h,
                                         .u = gg.u,
@@ -1165,10 +1215,10 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         }
                     }
                     if (!emitted_shaped) {
-                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, px, py, fg);
+                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
                         if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
                             if (m == 0) break;
-                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, px, py, fg);
+                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
                         };
                     }
                 }
@@ -1646,4 +1696,120 @@ test "configEditorLayout hit-testing and drawConfigEditor quads" {
     };
     try r.build(&t, &font, frame);
     try std.testing.expect(r.front.items.len > 20);
+}
+
+test "alacritty render options: bright bold, dim palette, cursor text, thickness, vi shape, glyph offset" {
+    const MockGpu = struct {
+        width: u32 = 320,
+        height: u32 = 160,
+        pub fn upload(_: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {}
+        pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
+    };
+    const MockFont = struct {
+        cell_w: u32 = 10,
+        cell_h: u32 = 20,
+        baseline: i32 = 15,
+        underline_y: i32 = 17,
+        strike_y: i32 = 10,
+        line_h: u32 = 1,
+        pixels: [10 * 20 * 3]u8 = @splat(255),
+        pub fn rasterize(self: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            return .{ .x = 0, .y = -10, .w = 6, .h = 10, .data = self.pixels[0 .. 6 * 10 * 3] };
+        }
+    };
+    const R = RendererFor(MockGpu, MockFont);
+    const gpa = std.testing.allocator;
+    var t = try Terminal.init(gpa, 16, 4, 0);
+    defer t.deinit();
+    t.colors.table[1] = palette.hex(0xaa0000);
+    t.colors.table[9] = palette.hex(0xff5555);
+    t.colors.dim[1] = palette.hex(0x440000);
+    t.colors.cursor = palette.hex(0x112233);
+    t.colors.cursor_text = palette.hex(0xfefefe);
+    t.colors.vi_cursor = palette.hex(0x00cc88);
+    t.colors.vi_cursor_text = palette.hex(0x010203);
+
+    t.main.row(0).cells[0] = .{ .cp = 'B', .fg = cellmod.Color.indexed(1), .flags = .{ .bold = true } };
+    t.main.row(0).cells[1] = .{ .cp = 'D', .fg = cellmod.Color.indexed(1), .flags = .{ .dim = true } };
+    t.main.row(0).touch(2);
+    t.cur.pos = .{ .x = 0, .y = 0 };
+
+    var font: MockFont = .{};
+    var r: R = .{ .gpa = gpa, .gpu = .{} };
+    defer r.deinit();
+
+    // 1. draw_bold_with_bright + cursor_text + glyph_offset
+    try r.build(&t, &font, .{
+        .offset = 0,
+        .focused = true,
+        .cursor = .{ .shape = .block },
+        .cursor_on = true,
+        .unfocused_hollow = false,
+        .selection = null,
+        .pad_x = 0,
+        .pad_y = 0,
+        .draw_bold_with_bright = true,
+        .glyph_offset_x = 2,
+        .glyph_offset_y = -1,
+    });
+    var saw_cur_text = false;
+    var saw_dim_red = false;
+    var saw_offset_glyph = false;
+    for (r.front.items) |q| {
+        if (q.kind == .glyph and q.color[0] == 0xfe and q.color[1] == 0xfe and q.color[2] == 0xfe) {
+            saw_cur_text = true;
+            if (q.x == 2 and q.y == 4) saw_offset_glyph = true; // baseline 15 + y(-10) + offset(-1) = 4
+        }
+        if (q.kind == .glyph and q.color[0] == 0x44 and q.color[1] == 0x00 and q.color[2] == 0x00) {
+            saw_dim_red = true;
+        }
+    }
+    try std.testing.expect(saw_cur_text);
+    try std.testing.expect(saw_dim_red);
+    try std.testing.expect(saw_offset_glyph);
+
+    // 2. Beam cursor thickness = 0.4 on cell_w=10 -> width 4; bold bright red at col 0
+    try r.build(&t, &font, .{
+        .offset = 0,
+        .focused = true,
+        .cursor = .{ .shape = .beam },
+        .cursor_on = true,
+        .unfocused_hollow = false,
+        .selection = null,
+        .pad_x = 0,
+        .pad_y = 0,
+        .draw_bold_with_bright = true,
+        .cursor_thickness = 0.4,
+    });
+    var saw_beam4 = false;
+    var saw_bright_red = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and q.w == 4 and q.h == 20 and q.color[0] == 0x11) saw_beam4 = true;
+        if (q.kind == .glyph and q.color[0] == 0xff and q.color[1] == 0x55 and q.color[2] == 0x55) saw_bright_red = true;
+    }
+    try std.testing.expect(saw_beam4);
+    try std.testing.expect(saw_bright_red);
+
+    // 3. Vi cursor underline shape + custom vi_cursor color
+    try r.build(&t, &font, .{
+        .offset = 0,
+        .focused = true,
+        .cursor = .{ .shape = .block },
+        .cursor_on = true,
+        .unfocused_hollow = false,
+        .selection = null,
+        .pad_x = 0,
+        .pad_y = 0,
+        .vi_cursor = .{ .row = 0, .x = 1 },
+        .vi_cursor_shape = .underline,
+        .cursor_thickness = 0.25, // 20 * 0.25 = 5
+    });
+    var saw_vi_under = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and q.x == 10 and q.h == 5 and q.y == 15 and q.color[0] == 0x00 and q.color[1] == 0xcc and q.color[2] == 0x88) {
+            saw_vi_under = true;
+        }
+    }
+    try std.testing.expect(saw_vi_under);
 }

@@ -762,6 +762,41 @@ test "OSC 8 hyperlink table reclaims evicted links and bounds memory" {
     try std.testing.expectEqual(f.t.links.items.len, f.t.link_ids.count() + f.t.free_link_ids.items.len);
 }
 
+test "terminal.osc52 policy enforces copy and paste restrictions" {
+    var f = try Fixture.init(16, 4, 0);
+    defer f.deinit();
+
+    // disabled: ignores both copy and paste query
+    f.t.features.osc52 = .disabled;
+    f.feed("\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07");
+    try std.testing.expect(!f.t.events.clipboard_set);
+    try std.testing.expect(!f.t.events.clipboard_get);
+    try std.testing.expectEqual(@as(usize, 0), f.t.clipboard.items.len);
+
+    // only_copy: allows copy, blocks paste query
+    f.t.features.osc52 = .only_copy;
+    f.feed("\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07");
+    try std.testing.expect(f.t.events.clipboard_set);
+    try std.testing.expect(!f.t.events.clipboard_get);
+    try expectStr("hello", f.t.clipboard.items);
+
+    // only_paste: allows paste query, ignores copy
+    f.t.events = .{};
+    f.t.features.osc52 = .only_paste;
+    f.feed("\x1b]52;c;d29ybGQ=\x07\x1b]52;c;?\x07");
+    try std.testing.expect(!f.t.events.clipboard_set);
+    try std.testing.expect(f.t.events.clipboard_get);
+    try expectStr("hello", f.t.clipboard.items);
+
+    // copy_paste: allows both
+    f.t.events = .{};
+    f.t.features.osc52 = .copy_paste;
+    f.feed("\x1b]52;c;d29ybGQ=\x07\x1b]52;c;?\x07");
+    try std.testing.expect(f.t.events.clipboard_set);
+    try std.testing.expect(f.t.events.clipboard_get);
+    try expectStr("world", f.t.clipboard.items);
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("graphics.zig");

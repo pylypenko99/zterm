@@ -83,6 +83,11 @@ session_file = ""
 # Також керується модулем [modules.paste_guard].
 confirm_multiline_paste = true
 
+# Політика OSC 52 для роботи програм у терміналі з буфером обміну:
+# "Disabled" | "OnlyCopy" | "OnlyPaste" | "CopyPaste"
+# За замовчуванням: "OnlyCopy"
+osc52 = "OnlyCopy"
+
 # Розширений варіант вибору оболонки з аргументами (наприклад, login shell).
 # Замініть або розкоментуйте блок нижче (не задавайте разом із `terminal.shell`
 # вище, щоб уникнути дублювання ключа TOML).
@@ -171,6 +176,12 @@ dynamic_title = true
 # За замовчуванням: "Windowed"
 startup_mode = "Windowed"
 
+# Декорації вікна: "Full" (системна рамка) | "None" (без рамки)
+decorations = "Full"
+
+# Ідентифікатори вікна Wayland app_id / класу вікна.
+class = { instance = "zterm", general = "zterm" }
+
 
 # ==============================================================================
 #  4. Шрифт і типографіка
@@ -230,6 +241,12 @@ size = 11.25
 # Також керується модулем [modules.ligatures].
 ligatures = true
 
+# Вбудований рендер символів рамок, блоків і Powerline (синонім `[modules.boxdraw].enabled`).
+builtin_box_drawing = true
+
+# Зміщення гліфів усередині клітинки без зміни розміру сітки (як в Alacritty).
+glyph_offset = { x = 0, y = 0 }
+
 
 # ==============================================================================
 #  5. Прокручування та історія (scrollback)
@@ -264,6 +281,16 @@ blink_interval = 750
 # Відображати курсор порожнистим контуром, коли вікно не у фокусі.
 # Тип: bool | За замовчуванням: true
 unfocused_hollow = true
+
+# Товщина курсора Beam/Underline як частка клітинки (0.01..1.0).
+thickness = 0.15
+
+# Таймаут зупинки миготіння курсора при бездіяльності (у секундах; 0 — не зупиняти).
+blink_timeout = 5
+
+# Форма курсора у Vi-режимі: "None" | "Block" | "Beam" | "Underline"
+# (або таблиця { shape = "Block", blinking = "Off" }).
+vi_mode_style = "None"
 
 
 # ==============================================================================
@@ -327,6 +354,9 @@ threshold_sec = 10
 # Також керується модулем [modules.theme].
 theme = "dark"
 
+# Використовувати яскраву палітру ANSI (8..15) для жирного тексту з кольорами 0..7.
+draw_bold_text_with_bright_colors = false
+
 # Вбудована або користувацька схема кольорів (~/.config/zterm/themes/<name>.toml).
 # Вбудовані: zterm-dark, zterm-light, foot, catppuccin-mocha, catppuccin-latte,
 #            gruvbox-dark, nord, tokyo-night, dracula, solarized-light
@@ -341,6 +371,21 @@ background = "#181818"
 # Колір курсора (якщо закоментовано — інвертує кольори клітинки під курсором)
 [colors.cursor]
 # cursor = "#ffffff"
+# text = "#181818"
+
+[colors.vi_mode_cursor]
+# cursor = "#00ffaa"
+# text = "#181818"
+
+[colors.dim]
+# black = "#101010"
+# red = "#722c2c"
+# green = "#60703b"
+# yellow = "#a27f4e"
+# blue = "#466a78"
+# magenta = "#755b70"
+# cyan = "#507877"
+# white = "#909090"
 
 # Кольори виділеного тексту (якщо обидва закоментовані — інвертує кольори клітинки)
 # Також підтримується псевдонім Alacritty `text` замість `foreground`.

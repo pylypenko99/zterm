@@ -106,6 +106,7 @@ pub const WaylandApp = struct {
     cursor_ns: ?*c.wl_cursor = null,
     cursor_grab: ?*c.wl_cursor = null,
     pointer_shape: PointerShape = .text,
+    pointer_hidden: bool = false,
     xkb_ctx: *c.xkb_context,
     xkb_keymap: ?*c.xkb_keymap = null,
     xkb_state: ?*c.xkb_state = null,
@@ -291,14 +292,23 @@ pub const WaylandApp = struct {
 
         const title_z = try app.gpa.dupeSentinel(u8, title, 0);
         defer app.gpa.free(title_z);
+        const app_id_src = if (w.cfg.window_class_instance.len > 0) w.cfg.window_class_instance else "zterm";
+        const app_id_z = try app.gpa.dupeSentinel(u8, app_id_src, 0);
+        defer app.gpa.free(app_id_z);
 
         _ = c.xdg_surface_add_listener(w.xdg_surface, &wl_window.xdg_surface_listener, w);
         _ = c.xdg_toplevel_add_listener(w.toplevel, &wl_window.xdg_toplevel_listener, w);
-        c.xdg_toplevel_set_app_id(w.toplevel, "zterm");
+        c.xdg_toplevel_set_app_id(w.toplevel, app_id_z.ptr);
         c.xdg_toplevel_set_title(w.toplevel, title_z.ptr);
         if (app.decoration_mgr) |dm| {
             w.decoration = c.zxdg_decoration_manager_v1_get_toplevel_decoration(dm, w.toplevel);
-            if (w.decoration) |d| c.zxdg_toplevel_decoration_v1_set_mode(d, c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+            if (w.decoration) |d| {
+                const mode: u32 = if (w.cfg.decorations == .none)
+                    c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                else
+                    c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+                c.zxdg_toplevel_decoration_v1_set_mode(d, mode);
+            }
         }
         if (w.cfg.start_maximized) c.xdg_toplevel_set_maximized(w.toplevel);
         if (w.cfg.start_fullscreen) c.xdg_toplevel_set_fullscreen(w.toplevel, null);
@@ -311,6 +321,8 @@ pub const WaylandApp = struct {
         if (w.session_name != null and w.client_fd >= 0) {
             wl_util.epollAdd(app.epfd, w.client_fd);
         }
+        w.last_activity_ms = wl_util.nowMs();
+        w.blink_paused = false;
         if (w.cfg.cursor.blink) {
             const iv = @as(u64, w.cfg.blink_interval) * 1_000_000;
             wl_util.setTimerNs(w.blink_fd, iv, iv);
@@ -607,6 +619,14 @@ pub const WaylandApp = struct {
                 };
             }
 
+            if (w.decoration) |d| {
+                const mode: u32 = if (cfg.decorations == .none)
+                    c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                else
+                    c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+                c.zxdg_toplevel_decoration_v1_set_mode(d, mode);
+            }
+            w.blink_paused = false;
             if (cfg.cursor.blink) {
                 const iv = @as(u64, cfg.blink_interval) * 1_000_000;
                 wl_util.setTimerNs(w.blink_fd, iv, iv);
@@ -692,8 +712,14 @@ pub const WaylandApp = struct {
         app.cursor_surface = c.wl_compositor_create_surface(comp);
     }
 
+    pub fn hidePointer(app: *WaylandApp) void {
+        const ptr = app.pointer orelse return;
+        c.wl_pointer_set_cursor(ptr, app.pointer_serial, null, 0, 0);
+        app.pointer_hidden = true;
+    }
+
     pub fn setPointerShape(app: *WaylandApp, shape: PointerShape, force: bool) void {
-        if (!force and app.pointer_shape == shape) return;
+        if (!force and !app.pointer_hidden and app.pointer_shape == shape) return;
         const ptr = app.pointer orelse return;
         app.ensureCursorTheme();
         const cur = (switch (shape) {
@@ -710,6 +736,7 @@ pub const WaylandApp = struct {
         c.wl_surface_damage_buffer(cs, 0, 0, @intCast(img.*.width), @intCast(img.*.height));
         c.wl_surface_commit(cs);
         app.pointer_shape = shape;
+        app.pointer_hidden = false;
     }
 
     pub fn openLink(app: *WaylandApp, uri: []const u8) void {
@@ -1444,9 +1471,17 @@ pub const WaylandApp = struct {
                     } else if (fd == w.blink_fd) {
                         wl_util.drainFd(fd);
                         const p = w.activePane();
-                        p.lock();
-                        p.state.cursor_on = !p.state.cursor_on;
-                        p.unlock();
+                        if (w.cfg.blink_timeout_sec > 0 and (wl_util.nowMs() -| w.last_activity_ms) >= @as(u64, w.cfg.blink_timeout_sec) * 1000) {
+                            p.lock();
+                            p.state.cursor_on = true;
+                            p.unlock();
+                            w.blink_paused = true;
+                            wl_util.disarmTimer(w.blink_fd);
+                        } else {
+                            p.lock();
+                            p.state.cursor_on = !p.state.cursor_on;
+                            p.unlock();
+                        }
                         w.scheduleRender();
                         handled_fd = true;
                         break;

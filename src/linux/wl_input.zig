@@ -11,6 +11,12 @@ const Window = WaylandApp.Window;
 const mux = appmod.mux;
 
 pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, kind: input.KeyEventKind) void {
+    if (kind != .release) {
+        w.noteActivity();
+        if (kind == .press and w.cfg.hide_mouse_when_typing and !app.pointer_hidden) {
+            app.hidePointer();
+        }
+    }
     const p = w.activePane();
     var fx: appmod.Effects = .{};
     p.lock();
@@ -110,6 +116,7 @@ fn onKbEnter(data: ?*anyopaque, _: ?*c.wl_keyboard, serial: u32, surface: ?*c.wl
                 c.zwp_text_input_v3_enable(ti);
                 c.zwp_text_input_v3_commit(ti);
             }
+            w.noteActivity();
             w.scheduleRender();
             break;
         }
@@ -263,6 +270,7 @@ fn onPtrLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) c
 fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
     const w = app.pointer_win orelse return;
+    if (app.pointer_hidden) app.setPointerShape(app.pointer_shape, true);
     app.pointer_pos_fixed = .{ sx, sy };
     const px = w.physFixed(app.pointer_pos_fixed[0]);
     const py = w.physFixed(app.pointer_pos_fixed[1]);

@@ -216,8 +216,9 @@ const Ctx = struct {
 
     fn checkFontFace(ctx: *Ctx, parent: *const toml.Table, key: []const u8, path: []const u8, non_empty_family: bool) void {
         const t = ctx.expectTable(parent, key, path) orelse return;
-        ctx.checkUnknown(t, path, &.{"family"});
+        ctx.checkUnknown(t, path, &.{ "family", "style" });
         ctx.checkString(t, "family", "family", non_empty_family);
+        ctx.checkString(t, "style", "style", false);
     }
 
     fn checkColorSet(ctx: *Ctx, parent: *const toml.Table, key: []const u8, path: []const u8) void {
@@ -238,20 +239,27 @@ const Ctx = struct {
 
     fn checkPalette(ctx: *Ctx, tbl: *const toml.Table, prefix: []const u8, is_light: bool) void {
         if (is_light) {
-            ctx.checkUnknown(tbl, prefix, &.{ "primary", "cursor", "selection", "normal", "bright", "indexed_colors", "search", "tabs", "pane", "palette" });
+            ctx.checkUnknown(tbl, prefix, &.{ "primary", "cursor", "vi_mode_cursor", "selection", "normal", "bright", "dim", "indexed_colors", "search", "tabs", "pane", "palette" });
         } else {
-            ctx.checkUnknown(tbl, prefix, &.{ "theme", "scheme", "light_scheme", "light", "primary", "cursor", "selection", "normal", "bright", "indexed_colors", "search", "tabs", "pane", "palette" });
+            ctx.checkUnknown(tbl, prefix, &.{ "theme", "scheme", "light_scheme", "light", "draw_bold_text_with_bright_colors", "primary", "cursor", "vi_mode_cursor", "selection", "normal", "bright", "dim", "indexed_colors", "search", "tabs", "pane", "palette" });
             ctx.checkEnum(tbl, "theme", "colors.theme", &.{ "dark", "light" });
             ctx.checkString(tbl, "scheme", "colors.scheme", true);
             ctx.checkString(tbl, "light_scheme", "colors.light_scheme", true);
+            ctx.checkBool(tbl, "draw_bold_text_with_bright_colors", "colors.draw_bold_text_with_bright_colors");
             if (ctx.expectTable(tbl, "light", "colors.light")) |lt| {
                 ctx.checkPalette(lt, "colors.light", true);
             }
         }
         ctx.checkFgBgTable(tbl, "primary", "primary");
         if (ctx.expectTable(tbl, "cursor", "cursor")) |ct| {
-            ctx.checkUnknown(ct, "cursor", &.{"cursor"});
-            ctx.checkColor(ct, "cursor", "cursor");
+            ctx.checkUnknown(ct, "cursor", &.{ "cursor", "text" });
+            ctx.checkColor(ct, "cursor", "cursor.cursor");
+            ctx.checkColor(ct, "text", "cursor.text");
+        }
+        if (ctx.expectTable(tbl, "vi_mode_cursor", "vi_mode_cursor")) |vt| {
+            ctx.checkUnknown(vt, "vi_mode_cursor", &.{ "cursor", "text" });
+            ctx.checkColor(vt, "cursor", "vi_mode_cursor.cursor");
+            ctx.checkColor(vt, "text", "vi_mode_cursor.text");
         }
         if (ctx.expectTable(tbl, "selection", "selection")) |st| {
             ctx.checkUnknown(st, "selection", &.{ "foreground", "background", "text" });
@@ -261,6 +269,7 @@ const Ctx = struct {
         }
         ctx.checkColorSet(tbl, "normal", "normal");
         ctx.checkColorSet(tbl, "bright", "bright");
+        ctx.checkColorSet(tbl, "dim", "dim");
         if (tbl.get("indexed_colors")) |iv| {
             if (iv != .array) {
                 ctx.errKey(tbl, "indexed_colors", "'indexed_colors' must be an array of tables", .{});
@@ -590,9 +599,10 @@ const Ctx = struct {
             ctx.checkString(t, "session_file", "general.session_file", false);
         }
         if (ctx.expectTable(root_tbl, "terminal", "terminal")) |t| {
-            ctx.checkUnknown(t, "terminal", &.{ "shell", "confirm_multiline_paste" });
+            ctx.checkUnknown(t, "terminal", &.{ "shell", "confirm_multiline_paste", "osc52" });
             ctx.checkCommand(t, "shell", "terminal.shell");
             ctx.checkBool(t, "confirm_multiline_paste", "terminal.confirm_multiline_paste");
+            ctx.checkEnum(t, "osc52", "terminal.osc52", &.{ "Disabled", "OnlyCopy", "OnlyPaste", "CopyPaste" });
         }
         if (ctx.expectTable(root_tbl, "paste", "paste")) |t| {
             ctx.checkUnknown(t, "paste", &.{"confirm_multiline"});
@@ -604,7 +614,7 @@ const Ctx = struct {
             }
         }
         if (ctx.expectTable(root_tbl, "window", "window")) |t| {
-            ctx.checkUnknown(t, "window", &.{ "dimensions", "padding", "dynamic_padding", "opacity", "opacity_cells", "blur", "renderer", "gamma_blending", "title", "dynamic_title", "startup_mode" });
+            ctx.checkUnknown(t, "window", &.{ "dimensions", "padding", "dynamic_padding", "opacity", "opacity_cells", "blur", "renderer", "gamma_blending", "title", "dynamic_title", "startup_mode", "decorations", "class" });
             if (ctx.expectTable(t, "dimensions", "window.dimensions")) |dt| {
                 ctx.checkUnknown(dt, "window.dimensions", &.{ "columns", "lines" });
                 if (dt.get("columns")) |cv| {
@@ -630,9 +640,15 @@ const Ctx = struct {
             ctx.checkString(t, "title", "window.title", false);
             ctx.checkBool(t, "dynamic_title", "window.dynamic_title");
             ctx.checkEnum(t, "startup_mode", "window.startup_mode", &.{ "Windowed", "Maximized", "Fullscreen" });
+            ctx.checkEnum(t, "decorations", "window.decorations", &.{ "Full", "None" });
+            if (ctx.expectTable(t, "class", "window.class")) |ct| {
+                ctx.checkUnknown(ct, "window.class", &.{ "instance", "general" });
+                ctx.checkString(ct, "instance", "window.class.instance", true);
+                ctx.checkString(ct, "general", "window.class.general", true);
+            }
         }
         if (ctx.expectTable(root_tbl, "font", "font")) |t| {
-            ctx.checkUnknown(t, "font", &.{ "normal", "bold", "italic", "bold_italic", "offset", "antialias", "hinting", "thickness", "contrast", "size", "ligatures" });
+            ctx.checkUnknown(t, "font", &.{ "normal", "bold", "italic", "bold_italic", "offset", "glyph_offset", "builtin_box_drawing", "antialias", "hinting", "thickness", "contrast", "size", "ligatures" });
             ctx.checkFontFace(t, "normal", "font.normal", true);
             ctx.checkFontFace(t, "bold", "font.bold", false);
             ctx.checkFontFace(t, "italic", "font.italic", false);
@@ -642,6 +658,12 @@ const Ctx = struct {
                 ctx.checkIntRange(ot, "x", "font.offset.x", -64, 64);
                 ctx.checkIntRange(ot, "y", "font.offset.y", -64, 64);
             }
+            if (ctx.expectTable(t, "glyph_offset", "font.glyph_offset")) |got| {
+                ctx.checkUnknown(got, "font.glyph_offset", &.{ "x", "y" });
+                ctx.checkIntRange(got, "x", "font.glyph_offset.x", -64, 64);
+                ctx.checkIntRange(got, "y", "font.glyph_offset.y", -64, 64);
+            }
+            ctx.checkBool(t, "builtin_box_drawing", "font.builtin_box_drawing");
             ctx.checkEnum(t, "antialias", "font.antialias", &.{ "lcd", "grayscale", "none" });
             ctx.checkEnum(t, "hinting", "font.hinting", &.{ "none", "slight", "medium", "full" });
             ctx.checkFloatRange(t, "thickness", "font.thickness", -1.0, 2.0);
@@ -655,7 +677,7 @@ const Ctx = struct {
             ctx.checkIntRange(t, "multiplier", "scrolling.multiplier", 0, 1000);
         }
         if (ctx.expectTable(root_tbl, "cursor", "cursor")) |t| {
-            ctx.checkUnknown(t, "cursor", &.{ "style", "blink_interval", "unfocused_hollow" });
+            ctx.checkUnknown(t, "cursor", &.{ "style", "vi_mode_style", "thickness", "blink_interval", "blink_timeout", "unfocused_hollow" });
             if (t.get("style")) |sv| {
                 switch (sv) {
                     .string => ctx.checkEnum(t, "style", "cursor.style", &.{ "Block", "Beam", "Underline" }),
@@ -667,7 +689,20 @@ const Ctx = struct {
                     else => ctx.errKey(t, "style", "'cursor.style' must be a string or table", .{}),
                 }
             }
+            if (t.get("vi_mode_style")) |vv| {
+                switch (vv) {
+                    .string => ctx.checkEnum(t, "vi_mode_style", "cursor.vi_mode_style", &.{ "None", "Block", "Beam", "Underline" }),
+                    .table => |vt| {
+                        ctx.checkUnknown(vt, "cursor.vi_mode_style", &.{ "shape", "blinking" });
+                        ctx.checkEnum(vt, "shape", "cursor.vi_mode_style.shape", &.{ "Block", "Beam", "Underline" });
+                        ctx.checkEnum(vt, "blinking", "cursor.vi_mode_style.blinking", &.{ "Off", "On", "Always", "Never" });
+                    },
+                    else => ctx.errKey(t, "vi_mode_style", "'cursor.vi_mode_style' must be a string or table", .{}),
+                }
+            }
+            ctx.checkFloatRange(t, "thickness", "cursor.thickness", 0.01, 1.0);
             ctx.checkIntRange(t, "blink_interval", "cursor.blink_interval", 10, 60_000);
+            ctx.checkIntRange(t, "blink_timeout", "cursor.blink_timeout", 0, 3600);
             ctx.checkBool(t, "unfocused_hollow", "cursor.unfocused_hollow");
         }
         if (ctx.expectTable(root_tbl, "selection", "selection")) |t| {
@@ -722,7 +757,8 @@ const Ctx = struct {
             ctx.checkBindings(t, "keyboard.bindings", false);
         }
         if (ctx.expectTable(root_tbl, "mouse", "mouse")) |t| {
-            ctx.checkUnknown(t, "mouse", &.{"bindings"});
+            ctx.checkUnknown(t, "mouse", &.{ "hide_when_typing", "bindings" });
+            ctx.checkBool(t, "hide_when_typing", "mouse.hide_when_typing");
             ctx.checkBindings(t, "mouse.bindings", true);
         }
     }
@@ -1006,5 +1042,56 @@ test "validator checks font.hinting, font.thickness, and font.contrast" {
         try std.testing.expect(!rep.ok());
         try std.testing.expectEqual(@as(usize, 2), rep.diagnostics.items[0].line);
         try std.testing.expect(std.mem.find(u8, rep.diagnostics.items[0].message, tc.substr) != null);
+    }
+}
+
+test "validator checks remaining alacritty.toml compatibility keys" {
+    const gpa = std.testing.allocator;
+    {
+        var rep = try checkTomlString(gpa, "ok.toml",
+            \\[font]
+            \\builtin_box_drawing = true
+            \\glyph_offset = { x = 1, y = -2 }
+            \\[font.normal]
+            \\family = "monospace"
+            \\style = "Regular"
+            \\[window]
+            \\decorations = "Full"
+            \\class = { instance = "zterm", general = "ZTerm" }
+            \\[cursor]
+            \\thickness = 0.2
+            \\blink_timeout = 5
+            \\vi_mode_style = "Block"
+            \\[mouse]
+            \\hide_when_typing = true
+            \\[terminal]
+            \\osc52 = "OnlyCopy"
+            \\[colors]
+            \\draw_bold_text_with_bright_colors = true
+            \\[colors.cursor]
+            \\text = "#000000"
+            \\[colors.vi_mode_cursor]
+            \\cursor = "#00ff00"
+            \\text = "#111111"
+            \\[colors.dim]
+            \\red = "#550000"
+        );
+        defer rep.deinit(gpa);
+        try std.testing.expect(rep.ok());
+    }
+    const bad = [_][]const u8{
+        "[window]\ndecorations = \"Minimal\"\n",
+        "[window.class]\ninstance = \"\"\n",
+        "[cursor]\nthickness = 2.0\n",
+        "[cursor]\nvi_mode_style = \"Diamond\"\n",
+        "[cursor]\nblink_timeout = 9999\n",
+        "[terminal]\nosc52 = \"AllowAll\"\n",
+        "[font.glyph_offset]\nx = 99\n",
+        "[colors.dim]\norange = \"#ff8800\"\n",
+    };
+    for (bad) |txt| {
+        var rep = try checkTomlString(gpa, "bad.toml", txt);
+        defer rep.deinit(gpa);
+        try std.testing.expect(!rep.ok());
     }
 }

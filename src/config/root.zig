@@ -31,6 +31,7 @@ pub fn userConfigPath(arena: Allocator, sys: System) ![]const u8 {
 
 pub const FontAntialias = enum { lcd, grayscale, none };
 pub const FontHinting = enum { none, slight, medium, full };
+pub const WindowDecorations = enum { full, none };
 
 pub const Profile = struct {
     name: []const u8,
@@ -51,6 +52,9 @@ pub const Config = struct {
     font_bold_italic: ?[]const u8 = null,
     font_offset_x: i32 = 0,
     font_offset_y: i32 = 0,
+    font_glyph_offset_x: i32 = 0,
+    font_glyph_offset_y: i32 = 0,
+    builtin_box_drawing: bool = true,
     /// Glyph smoothing on Linux. Windows uses the DirectWrite settings.
     font_antialias: FontAntialias = .grayscale,
     /// FreeType hinting level on Linux. Windows uses DirectWrite.
@@ -76,11 +80,20 @@ pub const Config = struct {
     dynamic_title: bool = true,
     start_maximized: bool = false,
     start_fullscreen: bool = false,
+    decorations: WindowDecorations = .full,
+    window_class_instance: []const u8 = "zterm",
+    window_class_general: []const u8 = "zterm",
     history: usize = 10_000,
     scroll_multiplier: i32 = 3,
     cursor: core.terminal.CursorStyle = .{},
+    cursor_thickness: f32 = 0.15,
+    cursor_vi_shape: ?core.terminal.CursorShape = null,
     blink_interval: u32 = 750,
+    blink_timeout_sec: u32 = 5,
     unfocused_hollow: bool = true,
+    draw_bold_with_bright: bool = false,
+    hide_mouse_when_typing: bool = false,
+    osc52: core.terminal.Osc52Policy = .only_copy,
     copy_on_select: bool = false,
     confirm_multiline_paste: bool = true,
     notify_threshold_sec: u32 = 10,
@@ -329,6 +342,9 @@ pub fn parsePaletteValue(tbl: toml.Value, p: *palette.Palette) void {
     if (color(tbl, "primary.foreground")) |x| p.fg = x;
     if (color(tbl, "primary.background")) |x| p.bg = x;
     if (color(tbl, "cursor.cursor")) |x| p.cursor = x;
+    if (color(tbl, "cursor.text")) |x| p.cursor_text = x;
+    if (color(tbl, "vi_mode_cursor.cursor")) |x| p.vi_cursor = x;
+    if (color(tbl, "vi_mode_cursor.text")) |x| p.vi_cursor_text = x;
     // Alacritty alias `text`, overridden by `foreground` if both are present.
     if (color(tbl, "selection.text")) |x| p.selection.fg = x;
     if (color(tbl, "selection.foreground")) |x| p.selection.fg = x;
@@ -337,6 +353,7 @@ pub fn parsePaletteValue(tbl: toml.Value, p: *palette.Palette) void {
     inline for (names, 0..) |n, i| {
         if (color(tbl, "normal." ++ n)) |x| p.table[i] = x;
         if (color(tbl, "bright." ++ n)) |x| p.table[i + 8] = x;
+        if (color(tbl, "dim." ++ n)) |x| p.dim[i] = x;
     }
     for (tbl.list("indexed_colors")) |e| {
         const i = int(usize, e, "index", 0, 255) orelse continue;
@@ -393,6 +410,9 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
     };
     if (int(i32, v, "font.offset.x", -64, 64)) |n| cfg.font_offset_x = n;
     if (int(i32, v, "font.offset.y", -64, 64)) |n| cfg.font_offset_y = n;
+    if (int(i32, v, "font.glyph_offset.x", -64, 64)) |n| cfg.font_glyph_offset_x = n;
+    if (int(i32, v, "font.glyph_offset.y", -64, 64)) |n| cfg.font_glyph_offset_y = n;
+    if (v.boolAt("font.builtin_box_drawing")) |b| cfg.builtin_box_drawing = b;
     if (v.get("font.antialias")) |x| {
         if (if (x == .string) std.meta.stringToEnum(FontAntialias, x.string) else null) |mode| {
             cfg.font_antialias = mode;
@@ -441,11 +461,33 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
         cfg.start_maximized = std.mem.eql(u8, s, "Maximized");
         cfg.start_fullscreen = std.mem.eql(u8, s, "Fullscreen");
     }
+    if (v.str("window.decorations")) |s| {
+        if (std.mem.eql(u8, s, "None")) cfg.decorations = .none else if (std.mem.eql(u8, s, "Full")) cfg.decorations = .full;
+    }
+    if (v.str("window.class.instance")) |s| if (s.len > 0) {
+        cfg.window_class_instance = s;
+    };
+    if (v.str("window.class.general")) |s| if (s.len > 0) {
+        cfg.window_class_general = s;
+    };
     if (int(usize, v, "scrolling.history", 0, 1_000_000)) |n| cfg.history = n;
     if (int(i32, v, "scrolling.multiplier", 0, 1000)) |n| cfg.scroll_multiplier = n;
     if (v.boolAt("selection.save_to_clipboard")) |b| cfg.copy_on_select = b;
     if (v.str("selection.semantic_escape_chars")) |s| cfg.separators = s;
     if (v.boolAt("terminal.confirm_multiline_paste")) |b| cfg.confirm_multiline_paste = b;
+    if (v.str("terminal.osc52")) |s| {
+        if (std.mem.eql(u8, s, "Disabled")) {
+            cfg.osc52 = .disabled;
+        } else if (std.mem.eql(u8, s, "OnlyCopy")) {
+            cfg.osc52 = .only_copy;
+        } else if (std.mem.eql(u8, s, "OnlyPaste")) {
+            cfg.osc52 = .only_paste;
+        } else if (std.mem.eql(u8, s, "CopyPaste")) {
+            cfg.osc52 = .copy_paste;
+        }
+    }
+    if (v.boolAt("mouse.hide_when_typing")) |b| cfg.hide_mouse_when_typing = b;
+    if (v.boolAt("colors.draw_bold_text_with_bright_colors")) |b| cfg.draw_bold_with_bright = b;
     if (v.boolAt("paste.confirm_multiline")) |b| cfg.confirm_multiline_paste = b;
     if (int(u32, v, "bell.notify_threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
     if (int(u32, v, "bell.duration", 0, 5000)) |n| cfg.bell_duration_ms = n;
@@ -472,6 +514,21 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
         cfg.cursor.blink = std.mem.eql(u8, s, "On") or std.mem.eql(u8, s, "Always");
     }
     if (int(u32, v, "cursor.blink_interval", 10, 60_000)) |n| cfg.blink_interval = n;
+    if (int(u32, v, "cursor.blink_timeout", 0, 3600)) |n| cfg.blink_timeout_sec = n;
+    if (v.num("cursor.thickness")) |n| if (!std.math.isNan(n) and n >= 0.01 and n <= 1.0) {
+        cfg.cursor_thickness = @floatCast(n);
+    };
+    if (v.str("cursor.vi_mode_style.shape") orelse v.str("cursor.vi_mode_style")) |vs| {
+        if (std.mem.eql(u8, vs, "Block")) {
+            cfg.cursor_vi_shape = .block;
+        } else if (std.mem.eql(u8, vs, "Beam")) {
+            cfg.cursor_vi_shape = .beam;
+        } else if (std.mem.eql(u8, vs, "Underline")) {
+            cfg.cursor_vi_shape = .underline;
+        } else if (std.mem.eql(u8, vs, "None")) {
+            cfg.cursor_vi_shape = null;
+        }
+    }
     if (v.boolAt("cursor.unfocused_hollow")) |b| cfg.unfocused_hollow = b;
 
     if (v.str("colors.scheme")) |s| if (s.len > 0) {
@@ -569,6 +626,7 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
 
     // Seed module defaults from legacy alacritty.toml keys, then let [modules.*] override them.
     cfg.modules.ligatures.enabled = cfg.ligatures;
+    cfg.modules.boxdraw.enabled = cfg.builtin_box_drawing;
     cfg.modules.appearance.opacity = cfg.opacity;
     cfg.modules.appearance.opacity_cells = cfg.opacity_cells;
     cfg.modules.appearance.blur = cfg.blur;
@@ -582,6 +640,7 @@ fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
 
     // Sync convenience top-level mirrors from resolved module config.
     cfg.ligatures = cfg.modules.ligatures.enabled;
+    cfg.builtin_box_drawing = cfg.modules.boxdraw.enabled;
     cfg.opacity = if (cfg.modules.appearance.enabled) cfg.modules.appearance.opacity else 1.0;
     cfg.opacity_cells = cfg.modules.appearance.enabled and cfg.modules.appearance.opacity_cells;
     cfg.blur = cfg.modules.appearance.enabled and cfg.modules.appearance.blur;
@@ -1030,6 +1089,63 @@ test "colors.scheme, colors.light_scheme, profiles, findProfile, and tilde expan
     try std.testing.expectEqualStrings("EDITOR", dev.env[0][0]);
     try std.testing.expectEqualStrings("nvim", dev.env[0][1]);
     try std.testing.expect(cfg.findProfile("missing") == null);
+}
+
+test "remaining alacritty.toml compatibility options parse cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{
+        .arena = arena,
+        .s =
+        \\[font]
+        \\builtin_box_drawing = false
+        \\glyph_offset = { x = 2, y = -3 }
+        \\[font.normal]
+        \\family = "JetBrains Mono"
+        \\style = "Regular"
+        \\[window]
+        \\decorations = "None"
+        \\class = { instance = "my-zterm", general = "MyZterm" }
+        \\[cursor]
+        \\thickness = 0.35
+        \\blink_timeout = 12
+        \\vi_mode_style = { shape = "Underline", blinking = "Off" }
+        \\[mouse]
+        \\hide_when_typing = true
+        \\[terminal]
+        \\osc52 = "CopyPaste"
+        \\[colors]
+        \\draw_bold_text_with_bright_colors = true
+        \\[colors.cursor]
+        \\cursor = "#abcdef"
+        \\text = "#010203"
+        \\[colors.vi_mode_cursor]
+        \\cursor = "#00ff88"
+        \\text = "#111111"
+        \\[colors.dim]
+        \\red = "#550000"
+        \\blue = "#000055"
+    };
+    const cfg = try fromTomlTest(arena, try p.parse());
+    try std.testing.expect(!cfg.builtin_box_drawing);
+    try std.testing.expect(!cfg.modules.boxdraw.enabled);
+    try std.testing.expectEqual(@as(i32, 2), cfg.font_glyph_offset_x);
+    try std.testing.expectEqual(@as(i32, -3), cfg.font_glyph_offset_y);
+    try std.testing.expectEqual(WindowDecorations.none, cfg.decorations);
+    try std.testing.expectEqualStrings("my-zterm", cfg.window_class_instance);
+    try std.testing.expectEqualStrings("MyZterm", cfg.window_class_general);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), cfg.cursor_thickness, 0.001);
+    try std.testing.expectEqual(@as(u32, 12), cfg.blink_timeout_sec);
+    try std.testing.expectEqual(core.terminal.CursorShape.underline, cfg.cursor_vi_shape.?);
+    try std.testing.expect(cfg.hide_mouse_when_typing);
+    try std.testing.expectEqual(core.terminal.Osc52Policy.copy_paste, cfg.osc52);
+    try std.testing.expect(cfg.draw_bold_with_bright);
+    try std.testing.expectEqual(palette.hex(0x010203), cfg.colors.cursor_text.?);
+    try std.testing.expectEqual(palette.hex(0x00ff88), cfg.colors.vi_cursor.?);
+    try std.testing.expectEqual(palette.hex(0x111111), cfg.colors.vi_cursor_text.?);
+    try std.testing.expectEqual(palette.hex(0x550000), cfg.colors.dim[1].?);
+    try std.testing.expectEqual(palette.hex(0x000055), cfg.colors.dim[4].?);
 }
 
 test {

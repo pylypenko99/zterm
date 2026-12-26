@@ -325,6 +325,7 @@ pub const State = struct {
             .sixel = m.graphics.enabled and m.graphics.sixel,
             .color_scheme_reporting = m.theme.enabled and m.theme.color_scheme_reporting,
             .kitty_keyboard = m.kitty_keyboard.enabled,
+            .osc52 = s.cfg.osc52,
         };
         s.term.graphics.max_bytes = @as(usize, @max(1, m.graphics.max_memory_mb)) << 20;
         if (!m.links.enabled) s.clearHover();
@@ -1551,6 +1552,11 @@ pub const State = struct {
                 .powerline = bd.powerline,
             },
             .row_cache_enabled = s.cfg.modules.renderer.row_cache,
+            .draw_bold_with_bright = s.cfg.draw_bold_with_bright,
+            .cursor_thickness = s.cfg.cursor_thickness,
+            .vi_cursor_shape = s.cfg.cursor_vi_shape orelse .block,
+            .glyph_offset_x = s.cfg.font_glyph_offset_x,
+            .glyph_offset_y = s.cfg.font_glyph_offset_y,
         };
     }
 };

@@ -52,6 +52,14 @@ pub const Palette = struct {
     bg: Rgb = hex(0x181818),
     /// null: the cursor inverts the cell below it.
     cursor: ?Rgb = null,
+    /// null: falls back to the cell background under a block cursor.
+    cursor_text: ?Rgb = null,
+    /// null: falls back to `cursor`, then default green.
+    vi_cursor: ?Rgb = null,
+    /// null: falls back to `bg`.
+    vi_cursor_text: ?Rgb = null,
+    /// Custom dim ANSI 0..7 colors; null dims the normal color by 2/3.
+    dim: [8]?Rgb = @splat(null),
     selection: SelectionColors = .{},
     search: SearchColors = .{},
     tabs: TabColors = .{},

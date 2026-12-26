@@ -162,6 +162,9 @@ blur = true
 | `style.shape` | string | `"Block"` | `"Block"`, `"Beam"`, `"Underline"` |
 | `style.blinking` | string | `"Off"` | `"Off"`, `"On"`, `"Always"` |
 | `blink_interval` | int | `750` | Інтервал блимання в мс (`10..60000`) |
+| `blink_timeout` | int | `5` | Зупинка миготіння після бездіяльності, сек (`0` — вимкнено) |
+| `thickness` | float | `0.15` | Товщина курсора `Beam`/`Underline` (`0.01..1.0`) |
+| `vi_mode_style` | string/table | `"None"` | Форма курсора у Vi-режимі (`"None"`, `"Block"`, `"Beam"`, `"Underline"`) |
 | `unfocused_hollow` | bool | `true` | Порожній курсор, коли вікно неактивне |
 
 ### `[selection]`
@@ -178,6 +181,7 @@ blur = true
 theme = "dark"            # "dark" | "light"
 scheme = "zterm-dark"     # вбудована або користувацька тема (~/.config/zterm/themes/<name>.toml)
 light_scheme = "zterm-light"
+draw_bold_text_with_bright_colors = false
 
 [colors.primary]
 foreground = "#d8d8d8"
@@ -185,6 +189,15 @@ background = "#181818"
 
 [colors.cursor]
 cursor = "#f4bf75"
+# text = "#181818"
+
+[colors.vi_mode_cursor]
+# cursor = "#00ffaa"
+# text = "#181818"
+
+# Необов'язкова палітра для SGR dim (індекси 0..7):
+# [colors.dim]
+# red = "#722c2c"
 
 [colors.selection]
 # Якщо обидва параметри не задані — кольори клітинки інвертуються.

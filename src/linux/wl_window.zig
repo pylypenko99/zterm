@@ -235,6 +235,8 @@ pub const Window = struct {
     timer_lower: linux.fd_t,
     timer_upper: linux.fd_t,
     blink_fd: linux.fd_t,
+    blink_paused: bool = false,
+    last_activity_ms: u64 = 0,
     timer_upper_armed: bool = false,
 
     configured: bool = false,
@@ -294,6 +296,24 @@ pub const Window = struct {
             const fd: linux.fd_t = @intCast(rc);
             defer _ = linux.close(fd);
             server.writeAll(fd, line) catch {};
+        }
+    }
+
+    pub fn noteActivity(w: *Window) void {
+        w.last_activity_ms = wl_util.nowMs();
+        if (w.blink_paused) {
+            w.blink_paused = false;
+            if (w.panes.items.len > 0) {
+                const p = w.activePane();
+                p.lock();
+                p.state.cursor_on = true;
+                p.unlock();
+            }
+            if (w.cfg.cursor.blink) {
+                const iv = @as(u64, w.cfg.blink_interval) * 1_000_000;
+                wl_util.setTimerNs(w.blink_fd, iv, iv);
+            }
+            w.scheduleRender();
         }
     }
 

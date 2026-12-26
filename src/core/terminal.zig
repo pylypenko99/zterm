@@ -56,6 +56,8 @@ pub const Notification = struct {
     }
 };
 
+pub const Osc52Policy = enum { disabled, only_copy, only_paste, copy_paste };
+
 pub const Features = struct {
     osc8: bool = true,
     osc9: bool = true,
@@ -67,6 +69,7 @@ pub const Features = struct {
     sixel: bool = true,
     color_scheme_reporting: bool = true,
     kitty_keyboard: bool = true,
+    osc52: Osc52Policy = .only_copy,
 };
 
 const Cursor = struct {
@@ -1277,9 +1280,12 @@ pub const Terminal = struct {
                 const s = std.mem.findScalar(u8, arg, ';') orelse return;
                 const body = arg[s + 1 ..];
                 if (std.mem.eql(u8, body, "?")) {
-                    t.events.clipboard_get = true;
+                    if (t.features.osc52 == .only_paste or t.features.osc52 == .copy_paste) {
+                        t.events.clipboard_get = true;
+                    }
                     return;
                 }
+                if (t.features.osc52 != .only_copy and t.features.osc52 != .copy_paste) return;
                 const dec = std.base64.standard.Decoder;
                 const n = dec.calcSizeForSlice(body) catch return;
                 t.clipboard.resize(t.gpa, n) catch return;
