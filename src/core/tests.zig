@@ -448,6 +448,11 @@ test "OSC 9/9;4/99/777, OSC 133;D + output range, CSI ?2031/?996n, 14t/16t, DA1,
     try expectEqual(@as(usize, 1), f.t.graphics.images.count());
     f.feed("\x1bPq#0;2;100;0;0#0!5~\x1b\\");
     try expectEqual(@as(usize, 2), f.t.graphics.images.count());
+
+    // XTGETTCAP (DCS +q): known caps (TN, indn) and unknown cap
+    f.t.reply.clearRetainingCapacity();
+    f.feed("\x1bP+q544e;696e646e;71756572792d6f732d6e616d65\x1b\\");
+    try expectStr("\x1bP1+r544e=7a7465726d\x1b\\\x1bP1+r696e646e=1b5b257031256453\x1b\\\x1bP0+r71756572792d6f732d6e616d65\x1b\\", f.t.reply.items);
 }
 
 test {

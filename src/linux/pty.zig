@@ -135,6 +135,34 @@ pub const Pty = struct {
         }
     }
 
+    /// Returns null when the program closes the terminal or `stop_fd` becomes readable.
+    pub fn readOrStop(p: *Pty, buf: []u8, stop_fd: linux.fd_t) ?[]u8 {
+        var fds = [2]linux.pollfd{
+            .{ .fd = p.fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            const prc = linux.poll(&fds, fds.len, -1);
+            switch (linux.errno(prc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return null,
+            }
+            if ((fds[1].revents & linux.POLL.IN) != 0) return null;
+            if ((fds[0].revents & linux.POLL.IN) != 0) {
+                const rc = linux.read(p.fd, buf.ptr, buf.len);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => return if (rc == 0) null else buf[0..rc],
+                    .INTR => continue,
+                    else => return null,
+                }
+            }
+            if ((fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) return null;
+        }
+    }
+
     pub fn write(p: *Pty, bytes: []const u8) void {
         var rest = bytes;
         while (rest.len > 0) {
@@ -150,7 +178,36 @@ pub const Pty = struct {
     pub fn close(p: *Pty) i32 {
         _ = linux.close(p.fd);
         var status: u32 = 0;
-        _ = linux.wait4(p.pid, @ptrCast(&status), 0, null);
+        // Try non-blocking wait first; send SIGHUP, then escalate to SIGTERM / SIGKILL so window close never hangs.
+        const first = linux.wait4(p.pid, @ptrCast(&status), linux.W.NOHANG, null);
+        if (linux.errno(first) == .SUCCESS and first == 0) {
+            _ = linux.kill(-p.pid, linux.SIG.HUP);
+            _ = linux.kill(p.pid, linux.SIG.HUP);
+            const ms_sleep: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            var waited: usize = 0;
+            while (waited < 100) : (waited += 1) {
+                const w = linux.wait4(p.pid, @ptrCast(&status), linux.W.NOHANG, null);
+                if (linux.errno(w) != .SUCCESS or w != 0) break;
+                _ = linux.nanosleep(&ms_sleep, null);
+            }
+            const chk1 = linux.wait4(p.pid, @ptrCast(&status), linux.W.NOHANG, null);
+            if (linux.errno(chk1) == .SUCCESS and chk1 == 0) {
+                _ = linux.kill(-p.pid, linux.SIG.TERM);
+                _ = linux.kill(p.pid, linux.SIG.TERM);
+                waited = 0;
+                while (waited < 50) : (waited += 1) {
+                    const w = linux.wait4(p.pid, @ptrCast(&status), linux.W.NOHANG, null);
+                    if (linux.errno(w) != .SUCCESS or w != 0) break;
+                    _ = linux.nanosleep(&ms_sleep, null);
+                }
+            }
+            const chk2 = linux.wait4(p.pid, @ptrCast(&status), linux.W.NOHANG, null);
+            if (linux.errno(chk2) == .SUCCESS and chk2 == 0) {
+                _ = linux.kill(-p.pid, linux.SIG.KILL);
+                _ = linux.kill(p.pid, linux.SIG.KILL);
+                _ = linux.wait4(p.pid, @ptrCast(&status), 0, null);
+            }
+        }
         // WIFEXITED / WEXITSTATUS
         if ((status & 0x7f) == 0) return @intCast((status >> 8) & 0xff);
         return @intCast(128 + (status & 0x7f));

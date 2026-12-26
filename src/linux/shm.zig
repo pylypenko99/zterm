@@ -73,7 +73,7 @@ pub const ShmGpu = struct {
     height: u32,
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
-    atlas: []u8,
+    atlas: []align(std.heap.page_size_min) u8,
     slots: [3]Slot = @splat(.{}),
     last_slot: usize = 0,
     pending_damage: std.ArrayList(DamageRect) = .empty,
@@ -84,14 +84,17 @@ pub const ShmGpu = struct {
     log_timer: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, shm: *c.wl_shm, width: u32, height: u32, log_timer: bool) !ShmGpu {
-        const atlas = try gpa.alloc(u8, atlas_size * atlas_size * 4);
-        @memset(atlas, 0);
+        const atlas_bytes: usize = atlas_size * atlas_size * 4;
+        // Demand-paged anonymous mmap avoids zero-filling 16 MiB upfront and cuts per-window RSS.
+        const map_rc = linux.mmap(null, atlas_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (linux.errno(map_rc) != .SUCCESS) return error.OutOfMemory;
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(map_rc);
         return .{
             .gpa = gpa,
             .shm = shm,
             .width = @max(width, 1),
             .height = @max(height, 1),
-            .atlas = atlas,
+            .atlas = ptr[0..atlas_bytes],
             .log_timer = log_timer,
         };
     }
@@ -106,7 +109,7 @@ pub const ShmGpu = struct {
         g.stripe_lists_img.deinit(g.gpa);
         g.stripe_hashes.deinit(g.gpa);
         g.pending_damage.deinit(g.gpa);
-        g.gpa.free(g.atlas);
+        _ = linux.munmap(g.atlas.ptr, g.atlas.len);
     }
 
     pub fn setOpacity(g: *ShmGpu, opacity: f32, opacity_cells: bool) void {
@@ -208,8 +211,14 @@ pub const ShmGpu = struct {
         try g.stripe_hashes.resize(g.gpa, n);
     }
 
-    fn hashQuad(h: *std.hash.Wyhash, q: Quad) void {
-        h.update(std.mem.asBytes(&q));
+    inline fn mix64(h: u64, v: u64) u64 {
+        return (h ^ v) *% 0x9e3779b97f4a7c15;
+    }
+
+    inline fn hashQuad(h: *u64, q: Quad) void {
+        const words: *align(1) const [2]u64 = @ptrCast(&q);
+        const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
+        h.* = mix64(mix64(mix64(h.*, words[0]), words[1]), tail.*);
     }
 
     pub fn present(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
@@ -223,6 +232,7 @@ pub const ShmGpu = struct {
         try g.ensureStripes(stripes);
         g.pending_damage.clearRetainingCapacity();
 
+        const has_imgs = images.len > 0;
         for (back, 0..) |q, qi| {
             if (q.w == 0 or q.h == 0) continue;
             const y0 = @max(0, @as(i32, q.y));
@@ -241,14 +251,16 @@ pub const ShmGpu = struct {
             const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
             for (s0..s1 + 1) |si| try g.stripe_lists_front.items[si].append(g.gpa, @intCast(qi));
         }
-        for (images, 0..) |im, ii| {
-            if (im.dst_w <= 0 or im.dst_h <= 0) continue;
-            const y0 = @max(0, im.dst_y);
-            const y1 = @min(@as(i32, @intCast(g.height)), im.dst_y + im.dst_h);
-            if (y0 >= y1) continue;
-            const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
-            const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
-            for (s0..s1 + 1) |si| try g.stripe_lists_img.items[si].append(g.gpa, @intCast(ii));
+        if (has_imgs) {
+            for (images, 0..) |im, ii| {
+                if (im.dst_w <= 0 or im.dst_h <= 0) continue;
+                const y0 = @max(0, im.dst_y);
+                const y1 = @min(@as(i32, @intCast(g.height)), im.dst_y + im.dst_h);
+                if (y0 >= y1) continue;
+                const s0: usize = @intCast(@divTrunc(y0, @as(i32, @intCast(stripe_h))));
+                const s1: usize = @intCast(@divTrunc(y1 - 1, @as(i32, @intCast(stripe_h))));
+                for (s0..s1 + 1) |si| try g.stripe_lists_img.items[si].append(g.gpa, @intCast(ii));
+            }
         }
 
         const pixels: [*]u32 = @ptrCast(@alignCast(slot.mem.ptr));
@@ -260,25 +272,22 @@ pub const ShmGpu = struct {
         const w = g.width;
         const h = g.height;
 
+        if (!slot.valid) @memset(pixels[0 .. @as(usize, w) * h], bg_u32);
+
         var run_start: ?u32 = null;
         for (0..stripes) |si| {
-            var wh = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
-            wh.update(std.mem.asBytes(&bg_u32));
-            for (g.stripe_lists_back.items[si].items) |qi| hashQuad(&wh, back[qi]);
-            wh.update(&.{0xaa});
-            for (g.stripe_lists_front.items[si].items) |qi| hashQuad(&wh, front[qi]);
-            wh.update(&.{0x55});
-            for (g.stripe_lists_img.items[si].items) |ii| {
-                const im = images[ii];
-                wh.update(std.mem.asBytes(&im.id));
-                wh.update(std.mem.asBytes(&im.gen));
-                wh.update(std.mem.asBytes(&im.dst_x));
-                wh.update(std.mem.asBytes(&im.dst_y));
-                wh.update(std.mem.asBytes(&im.dst_w));
-                wh.update(std.mem.asBytes(&im.dst_h));
-                wh.update(std.mem.asBytes(&im.z_index));
+            var sh: u64 = mix64(0x9e3779b97f4a7c15, bg_u32);
+            for (g.stripe_lists_back.items[si].items) |qi| hashQuad(&sh, back[qi]);
+            sh = mix64(sh, 0xaa);
+            for (g.stripe_lists_front.items[si].items) |qi| hashQuad(&sh, front[qi]);
+            if (has_imgs) {
+                sh = mix64(sh, 0x55);
+                for (g.stripe_lists_img.items[si].items) |ii| {
+                    const im = images[ii];
+                    sh = mix64(mix64(mix64(sh, im.id), im.gen), @as(u64, @bitCast([2]i32{ im.dst_x, im.dst_y })));
+                    sh = mix64(sh, @as(u64, @bitCast([2]i32{ im.dst_w, im.dst_h })));
+                }
             }
-            const sh = wh.final();
             g.stripe_hashes.items[si] = sh;
 
             const dirty = !slot.valid or slot.stripe_hash[si] != sh;
@@ -290,19 +299,24 @@ pub const ShmGpu = struct {
                 }
                 continue;
             }
+            const was_valid = slot.valid;
             slot.stripe_hash[si] = sh;
             const sy0: u32 = @intCast(si * stripe_h);
             const sy1: u32 = @intCast(@min(h, (si + 1) * stripe_h));
             if (run_start == null) run_start = sy0;
 
-            @memset(pixels[sy0 * w .. sy1 * w], bg_u32);
+            if (was_valid) @memset(pixels[sy0 * w .. sy1 * w], bg_u32);
             for (g.stripe_lists_back.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, back[qi], bg, bg_a, true);
-            for (g.stripe_lists_img.items[si].items) |ii| {
-                if (images[ii].z_index < 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+            if (has_imgs) {
+                for (g.stripe_lists_img.items[si].items) |ii| {
+                    if (images[ii].z_index < 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+                }
             }
             for (g.stripe_lists_front.items[si].items) |qi| g.blitQuad(pixels, w, sy0, sy1, front[qi], bg, bg_a, false);
-            for (g.stripe_lists_img.items[si].items) |ii| {
-                if (images[ii].z_index >= 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+            if (has_imgs) {
+                for (g.stripe_lists_img.items[si].items) |ii| {
+                    if (images[ii].z_index >= 0) g.blitImage(pixels, w, sy0, sy1, images[ii]);
+                }
             }
         }
         if (run_start) |rs| {
@@ -394,32 +408,60 @@ pub const ShmGpu = struct {
                 }
             },
             .glyph => {
-                var y: i32 = y0;
-                while (y < y1) : (y += 1) {
-                    const v: u32 = @intCast(@as(i32, q.v) + (y - @as(i32, q.y)));
-                    if (v >= atlas_size) continue;
-                    const row_px = pixels[@as(u32, @intCast(y)) * fb_w ..];
-                    var x: i32 = x0;
-                    while (x < x1) : (x += 1) {
-                        const u: u32 = @intCast(@as(i32, q.u) + (x - @as(i32, q.x)));
-                        if (u >= atlas_size) continue;
-                        const ai = (v * atlas_size + u) * 4;
-                        const ar: u32 = g.atlas[ai];
-                        const ag: u32 = g.atlas[ai + 1];
-                        const ab: u32 = g.atlas[ai + 2];
-                        if ((ar | ag | ab) == 0) continue;
-                        const ux: u32 = @intCast(x);
-                        if (ar == 255 and ag == 255 and ab == 255) {
-                            row_px[ux] = col_u32;
-                        } else {
-                            const d = row_px[ux];
-                            const da = (d >> 24) & 0xff;
-                            const amax = @max(ar, @max(ag, ab));
-                            const rr = blendChan((d >> 16) & 0xff, fg_r, ar);
-                            const rg = blendChan((d >> 8) & 0xff, fg_g, ag);
-                            const rb = blendChan(d & 0xff, fg_b, ab);
-                            const oa = if (da == 255) 255 else amax + ((da * (255 - amax) + 127) / 255);
-                            row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
+                // Pre-clamp atlas bounds once so the inner pixel loop is branch-light and sequential.
+                const tu0: i32 = @as(i32, q.u) + (x0 - @as(i32, q.x));
+                const v0: i32 = @as(i32, q.v) + (y0 - @as(i32, q.y));
+                if (tu0 >= atlas_size or v0 >= atlas_size) return;
+                const draw_w: usize = @intCast(@min(x1 - x0, @as(i32, atlas_size) - tu0));
+                const draw_h: usize = @intCast(@min(y1 - y0, @as(i32, atlas_size) - v0));
+                if (draw_w == 0 or draw_h == 0) return;
+                const ux0_i: usize = @intCast(x0);
+                const uy0_i: usize = @intCast(y0);
+                const au0: usize = @intCast(tu0);
+                const av0: usize = @intCast(v0);
+                if (bg_a == 255) {
+                    for (0..draw_h) |ry| {
+                        const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
+                        const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
+                        for (0..draw_w) |rx| {
+                            const si = rx * 4;
+                            const ar: u32 = src[si];
+                            const ag: u32 = src[si + 1];
+                            const ab: u32 = src[si + 2];
+                            if ((ar | ag | ab) == 0) continue;
+                            if (ar == 255 and ag == 255 and ab == 255) {
+                                dst[rx] = col_u32;
+                            } else {
+                                const d = dst[rx];
+                                const rr = blendChan((d >> 16) & 0xff, fg_r, ar);
+                                const rg = blendChan((d >> 8) & 0xff, fg_g, ag);
+                                const rb = blendChan(d & 0xff, fg_b, ab);
+                                dst[rx] = 0xff000000 | (rr << 16) | (rg << 8) | rb;
+                            }
+                        }
+                    }
+                } else {
+                    for (0..draw_h) |ry| {
+                        const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
+                        const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
+                        for (0..draw_w) |rx| {
+                            const si = rx * 4;
+                            const ar: u32 = src[si];
+                            const ag: u32 = src[si + 1];
+                            const ab: u32 = src[si + 2];
+                            if ((ar | ag | ab) == 0) continue;
+                            if (ar == 255 and ag == 255 and ab == 255) {
+                                dst[rx] = col_u32;
+                            } else {
+                                const d = dst[rx];
+                                const da = (d >> 24) & 0xff;
+                                const amax = @max(ar, @max(ag, ab));
+                                const rr = blendChan((d >> 16) & 0xff, fg_r, ar);
+                                const rg = blendChan((d >> 8) & 0xff, fg_g, ag);
+                                const rb = blendChan(d & 0xff, fg_b, ab);
+                                const oa = if (da == 255) 255 else amax + ((da * (255 - amax) + 127) / 255);
+                                dst[rx] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
+                            }
                         }
                     }
                 }

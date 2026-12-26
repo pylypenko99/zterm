@@ -88,7 +88,84 @@ pub const Parser = struct {
                         const n = asciiRun(bytes[i..]);
                         h.printAscii(bytes[i..][0..n]);
                         i += n;
+                        if (i + 1 < bytes.len and bytes[i] == '\r' and bytes[i + 1] == '\n') {
+                            i += 2;
+                            if (comptime @hasDecl(@TypeOf(h.*), "crlf")) h.crlf() else {
+                                h.execute('\r');
+                                h.execute('\n');
+                            }
+                        }
                         continue;
+                    }
+                    if (b == 0x1b and i + 1 < bytes.len and bytes[i + 1] == '[') {
+                        var j = i + 2;
+                        var prefix: u8 = 0;
+                        if (j < bytes.len and bytes[j] >= '<' and bytes[j] <= '?') {
+                            prefix = bytes[j];
+                            j += 1;
+                        }
+                        var np: usize = 0;
+                        var val: u16 = 0;
+                        var in_num = false;
+                        var fast_ok = true;
+                        while (j < bytes.len) {
+                            const cb = bytes[j];
+                            if (cb >= '0' and cb <= '9') {
+                                val = val *| 10 +| (cb - '0');
+                                in_num = true;
+                                j += 1;
+                            } else if (cb == ';') {
+                                if (np >= max_params) {
+                                    fast_ok = false;
+                                    break;
+                                }
+                                p.params[np] = val;
+                                np += 1;
+                                val = 0;
+                                in_num = false;
+                                j += 1;
+                            } else if (cb >= 0x40 and cb <= 0x7e) {
+                                if (in_num or np > 0) {
+                                    if (np >= max_params) {
+                                        fast_ok = false;
+                                        break;
+                                    }
+                                    p.params[np] = val;
+                                    np += 1;
+                                }
+                                i = j + 1;
+                                h.csi(Csi{
+                                    .params = p.params[0..np],
+                                    .sub = 0,
+                                    .prefix = prefix,
+                                    .inter = 0,
+                                    .final = cb,
+                                });
+                                fast_ok = false;
+                                j = 0;
+                                break;
+                            } else {
+                                fast_ok = false;
+                                break;
+                            }
+                        }
+                        if (j == 0 and !fast_ok) continue;
+                        if (fast_ok) {
+                            // Hit end-of-buffer mid-CSI: preserve state for next feed().
+                            if (in_num and np < max_params) {
+                                p.params[np] = val;
+                                np += 1;
+                            } else if (np == 0) {
+                                p.params[0] = 0;
+                            }
+                            p.nparams = np;
+                            p.sub = 0;
+                            p.prefix = prefix;
+                            p.inter = 0;
+                            p.state = .csi;
+                            i = bytes.len;
+                            continue;
+                        }
                     }
                     if (b >= 0xc2 and b <= 0xf4) {
                         var cps: [128]u21 = undefined;
@@ -141,7 +218,18 @@ pub const Parser = struct {
                     i += 1;
                     switch (b) {
                         0x1b => p.enterEscape(),
-                        0...0x1a, 0x1c...0x1f => h.execute(b),
+                        '\r' => {
+                            if (i < bytes.len and bytes[i] == '\n') {
+                                i += 1;
+                                if (comptime @hasDecl(@TypeOf(h.*), "crlf")) h.crlf() else {
+                                    h.execute('\r');
+                                    h.execute('\n');
+                                }
+                            } else {
+                                h.execute('\r');
+                            }
+                        },
+                        0...0x0c, 0x0e...0x1a, 0x1c...0x1f => h.execute(b),
                         0xc2...0xdf => p.startUtf(b & 0x1f, 1, 0x80),
                         0xe0...0xef => p.startUtf(b & 0x0f, 2, 0x800),
                         0xf0...0xf4 => p.startUtf(b & 0x07, 3, 0x10000),

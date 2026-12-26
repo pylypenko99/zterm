@@ -42,6 +42,7 @@ pub const SharedFont = struct {
     hb_fonts: [4]?*c.hb_font_t = @splat(null),
     hb_buf: ?*c.hb_buffer_t = null,
     fallbacks: std.StringHashMapUnmanaged(c.FT_Face) = .empty,
+    ascii_bitmaps: [4][128]?CachedBitmap = @splat(@splat(null)),
     bitmaps: std.AutoHashMapUnmanaged(u64, CachedBitmap) = .empty,
     refcount: usize = 1,
     cell_w: u32,
@@ -55,6 +56,12 @@ pub const SharedFont = struct {
 
     fn deinit(sf: *SharedFont) void {
         const gpa = sf.cache.gpa;
+        for (&sf.ascii_bitmaps) |*row| {
+            for (row) |*slot| {
+                if (slot.*) |cb| gpa.free(cb.data);
+                slot.* = null;
+            }
+        }
         var bit = sf.bitmaps.valueIterator();
         while (bit.next()) |b| gpa.free(b.data);
         sf.bitmaps.deinit(gpa);
@@ -270,13 +277,40 @@ pub const SharedFont = struct {
         };
     }
 
-    pub fn rasterize(sf: *SharedFont, cp: u21, style: Style, cells: u32, color_emoji: bool) !?Bitmap {
-        const key: u64 = @as(u64, cp) | (@as(u64, @backingInt(style)) << 21) | (@as(u64, @min(cells, 7)) << 23) | (@as(u64, @intFromBool(color_emoji)) << 26);
-        if (sf.bitmaps.get(key)) |cb| {
-            if (cb.w == 0 or cb.h == 0) return null;
-            return .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h, .color = cb.color, .data = cb.data };
+    fn ensureStyleFace(sf: *SharedFont, style: Style) c.FT_Face {
+        const i = @backingInt(style);
+        if (sf.faces[i] != null) return sf.faces[i];
+        const path = SharedFont.matchFont(sf.cache.gpa, sf.family, style, null) catch null;
+        if (path) |p| {
+            defer sf.cache.gpa.free(p);
+            var face: c.FT_Face = null;
+            if (c.FT_New_Face(sf.cache.ft, p.ptr, 0, &face) == 0) {
+                SharedFont.loadFaceSize(face, sf.pixel_size);
+                sf.faces[i] = face;
+                sf.hb_fonts[i] = c.hb_ft_font_create_referenced(face);
+                return face;
+            }
         }
-        var face = sf.faces[@backingInt(style)];
+        sf.faces[i] = sf.faces[0];
+        sf.hb_fonts[i] = sf.hb_fonts[0];
+        return sf.faces[0];
+    }
+
+    pub fn rasterize(sf: *SharedFont, cp: u21, style: Style, cells: u32, color_emoji: bool) !?Bitmap {
+        const sidx = @backingInt(style);
+        if (cp < 128 and cells == 1 and !color_emoji) {
+            if (sf.ascii_bitmaps[sidx][cp]) |cb| {
+                return .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h, .color = cb.color, .data = cb.data };
+            }
+        }
+        const key: u64 = @as(u64, cp) | (@as(u64, sidx) << 21) | (@as(u64, @min(cells, 7)) << 23) | (@as(u64, @intFromBool(color_emoji)) << 26);
+        if (!(cp < 128 and cells == 1 and !color_emoji)) {
+            if (sf.bitmaps.get(key)) |cb| {
+                if (cb.w == 0 or cb.h == 0) return null;
+                return .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h, .color = cb.color, .data = cb.data };
+            }
+        }
+        var face = sf.ensureStyleFace(style);
         var gid = c.FT_Get_Char_Index(face, cp);
         if (gid == 0) {
             if (sf.fallbackFace(cp, style)) |fb| {
@@ -286,23 +320,36 @@ pub const SharedFont = struct {
         }
         if (gid == 0) return null;
         const bm = (try sf.rasterizeFaceGlyph(face, gid, cells, color_emoji)) orelse return null;
-        if (sf.bitmaps.count() < sf.max_cached_glyphs) {
-            if (sf.cache.gpa.dupe(u8, bm.data)) |owned| {
-                sf.bitmaps.put(sf.cache.gpa, key, .{
-                    .x = bm.x,
-                    .y = bm.y,
-                    .w = bm.w,
-                    .h = bm.h,
-                    .color = bm.color,
-                    .data = owned,
-                }) catch sf.cache.gpa.free(owned);
-            } else |_| {}
+        if (sf.max_cached_glyphs > 0) {
+            if (cp < 128 and cells == 1 and !color_emoji) {
+                if (sf.cache.gpa.dupe(u8, bm.data)) |owned| {
+                    sf.ascii_bitmaps[sidx][cp] = .{
+                        .x = bm.x,
+                        .y = bm.y,
+                        .w = bm.w,
+                        .h = bm.h,
+                        .color = bm.color,
+                        .data = owned,
+                    };
+                } else |_| {}
+            } else if (sf.bitmaps.count() < sf.max_cached_glyphs) {
+                if (sf.cache.gpa.dupe(u8, bm.data)) |owned| {
+                    sf.bitmaps.put(sf.cache.gpa, key, .{
+                        .x = bm.x,
+                        .y = bm.y,
+                        .w = bm.w,
+                        .h = bm.h,
+                        .color = bm.color,
+                        .data = owned,
+                    }) catch sf.cache.gpa.free(owned);
+                } else |_| {}
+            }
         }
         return bm;
     }
 
     pub fn rasterizeGlyphId(sf: *SharedFont, gid: u32, style: Style, cells: u32, color_emoji: bool) !?Bitmap {
-        const face = sf.faces[@backingInt(style)];
+        const face = sf.ensureStyleFace(style);
         if (face == null or gid == 0) return null;
         return sf.rasterizeFaceGlyph(face, gid, cells, color_emoji);
     }
@@ -317,8 +364,8 @@ pub const SharedFont = struct {
     ) !bool {
         if (!ligatures or cps.len < 2) return false;
         const sidx = @backingInt(style);
+        const face = sf.ensureStyleFace(style);
         const hf = sf.hb_fonts[sidx] orelse return false;
-        const face = sf.faces[sidx];
         const buf = sf.hb_buf orelse return false;
 
         c.hb_buffer_clear_contents(buf);
@@ -408,21 +455,15 @@ pub const FontCache = struct {
 
         var faces: [4]c.FT_Face = @splat(null);
         var hb_fonts: [4]?*c.hb_font_t = @splat(null);
-        for (0..4) |i| {
-            const style: Style = @fromBackingInt(@intCast(i));
-            const path = SharedFont.matchFont(fc.gpa, fam_z, style, null) catch null;
-            if (path) |p| {
-                defer fc.gpa.free(p);
-                var face: c.FT_Face = null;
-                if (c.FT_New_Face(fc.ft, p.ptr, 0, &face) == 0) {
-                    SharedFont.loadFaceSize(face, px);
-                    faces[i] = face;
-                    hb_fonts[i] = c.hb_ft_font_create_referenced(face);
-                }
-            }
-            if (faces[i] == null and i > 0) {
-                faces[i] = faces[0];
-                hb_fonts[i] = hb_fonts[0];
+        // Load only Regular face eagerly; Bold/Italic/BoldItalic load lazily on first use (cuts startup FcFontMatch by 75%).
+        const path0 = SharedFont.matchFont(fc.gpa, fam_z, .regular, null) catch null;
+        if (path0) |p| {
+            defer fc.gpa.free(p);
+            var face: c.FT_Face = null;
+            if (c.FT_New_Face(fc.ft, p.ptr, 0, &face) == 0) {
+                SharedFont.loadFaceSize(face, px);
+                faces[0] = face;
+                hb_fonts[0] = c.hb_ft_font_create_referenced(face);
             }
         }
         if (faces[0] == null) return error.NoFont;

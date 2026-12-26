@@ -212,7 +212,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         last_overlay_gen: u64 = 0,
         last_has_overlay: bool = false,
         last_boxdraw_opts: boxdraw.Options = .{},
-        last_colors: palette.Palette = .{},
+        last_palette_gen: u64 = 0,
         /// Number of rows rebuilt during the most recent `build` call.
         rebuilt_rows: usize = 0,
 
@@ -391,7 +391,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 search_changed or
                 hints_changed or
                 preedit_changed or
-                !std.meta.eql(r.last_colors, t.colors);
+                t.palette_gen != r.last_palette_gen;
 
             try r.resizeRows(g.lines);
 
@@ -508,7 +508,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.last_preedit_hash = preedit_hash;
             r.last_overlay_gen = f.overlay_gen;
             r.last_has_overlay = has_overlay;
-            r.last_colors = t.colors;
+            r.last_palette_gen = t.palette_gen;
         }
 
         /// Begins a multi-pane / tab-bar frame that shares this renderer's glyph atlas.
@@ -763,8 +763,6 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 if (font.ligaturesEnabled() and rowNeedsShaping(row, end)) {
                     r.shaped_buf.clearRetainingCapacity();
                     r.run_cps.clearRetainingCapacity();
-                    var run_cols: std.ArrayList(usize) = .empty;
-                    defer run_cols.deinit(r.gpa);
                     var sx: usize = 0;
                     while (sx < end) {
                         const c0 = row.cellAt(sx);
@@ -775,19 +773,15 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         const st0: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(c0.flags.bold)) | @as(u2, @intFromBool(c0.flags.italic)) << 1));
                         const rstart = sx;
                         r.run_cps.clearRetainingCapacity();
-                        run_cols.clearRetainingCapacity();
                         while (sx < end) {
                             const cc = row.cellAt(sx);
                             const stc: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cc.flags.bold)) | @as(u2, @intFromBool(cc.flags.italic)) << 1));
                             if (cc.cp <= ' ' or cc.flags.tail or cc.flags.wide or stc != st0 or boxdraw.isBox(@intCast(cc.cp))) break;
                             r.run_cps.append(r.gpa, @intCast(cc.cp)) catch break;
-                            run_cols.append(r.gpa, sx) catch break;
                             sx += 1;
                         }
                         if (r.run_cps.items.len >= 2 and isLigatureRun(r.run_cps.items)) {
-                            const start_len = r.shaped_buf.items.len;
                             if (font.shapeRun(r.run_cps.items, st0, rstart, &r.shaped_buf) catch false) {
-                                _ = start_len;
                                 row_shaped = true;
                             }
                         }
@@ -796,6 +790,37 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
             var run_x: usize = 0;
             var run_bg = t.colors.bg;
+            // Fast path for plain rows with no cursor, selection, search, hover, hints, or shaping.
+            if (!is_cur_row and !is_vi_row and !row_has_sel and !row_has_search and !row_has_hover and !row_has_hints and !row_shaped) {
+                for (0..end) |x| {
+                    const cell = row.cellAt(x);
+                    var fg = resolve(&t.colors, cell.fg, t.colors.fg);
+                    var bg = resolve(&t.colors, cell.bg, t.colors.bg);
+                    if (cell.flags.inverse) std.mem.swap(Rgb, &fg, &bg);
+                    if (cell.flags.dim) fg = .{ .r = fg.r / 3 * 2, .g = fg.g / 3 * 2, .b = fg.b / 3 * 2 };
+                    if (!std.meta.eql(bg, run_bg)) {
+                        try r.background(&out.back, t, f, run_x, x, py, cw, ch, run_bg);
+                        run_x = x;
+                        run_bg = bg;
+                    }
+                    if (cell.flags.tail or cell.flags.hidden) continue;
+                    const px: i32 = f.pad_x + @as(i32, @intCast(x)) * cw;
+                    const span: u32 = if (cell.flags.wide) 2 else 1;
+                    if (cell.cp > ' ') {
+                        const style: FontStyle = @fromBackingInt(@intCast(@as(u2, @intFromBool(cell.flags.bold)) | @as(u2, @intFromBool(cell.flags.italic)) << 1));
+                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, px, py, fg);
+                        if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
+                            if (m == 0) break;
+                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, px, py, fg);
+                        };
+                    }
+                    if (cell.flags.underline != .none or cell.flags.strike or cell.flags.overline or cell.extra != 0) {
+                        try r.decorate(&out.front, t, font, cell, px, py, cw * @as(i32, @intCast(span)), fg);
+                    }
+                }
+                try r.background(&out.back, t, f, run_x, end, py, cw, ch, run_bg);
+                return;
+            }
             for (0..end) |x| {
                 const cell = row.cellAt(x);
                 var fg = resolve(&t.colors, cell.fg, t.colors.fg);
@@ -884,7 +909,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         };
                     }
                 }
-                try r.decorate(&out.front, t, font, cell, px, py, cw * @as(i32, @intCast(span)), fg);
+                if (cell.flags.underline != .none or cell.flags.strike or cell.flags.overline or cell.extra != 0) {
+                    try r.decorate(&out.front, t, font, cell, px, py, cw * @as(i32, @intCast(span)), fg);
+                }
                 if (row_has_hover) if (f.hovered_url) |h| if (h.contains(row_id, x) and cell.flags.underline == .none) {
                     const lh: i32 = @intCast(font.line_h);
                     try out.front.append(r.gpa, solid(px, py + font.underline_y, cw * @as(i32, @intCast(span)), lh, fg));

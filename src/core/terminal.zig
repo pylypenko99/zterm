@@ -132,6 +132,7 @@ pub const Terminal = struct {
     link_ids: std.StringHashMapUnmanaged(u32) = .empty,
     colors: palette.Palette = .{},
     base_colors: palette.Palette = .{},
+    palette_gen: u64 = 0,
     /// null: use the configured style.
     cursor_style: ?CursorStyle = null,
     keyboard: [2]Keyboard = @splat(.{}),
@@ -245,14 +246,36 @@ pub const Terminal = struct {
             return;
         }
         const cols = t.main.cols;
+        const x0 = t.cur.pos.x;
+        // Fast single-row path for the common case (no wrap, no insert, ASCII charset).
+        if (!t.cur.pending and x0 + text.len < cols) {
+            const row = t.screen().row(t.cur.pos.y);
+            if (row.has_wide) {
+                splitWide(row, x0);
+                splitWide(row, x0 + text.len);
+            }
+            var c = t.cur.pen;
+            const dst = row.cells[x0..][0..text.len];
+            for (dst, text) |*d, b| {
+                c.cp = b;
+                d.* = c;
+            }
+            row.touch(x0 + text.len);
+            row.dirty = true;
+            t.cur.pos.x = x0 + text.len;
+            t.last_cp = text[text.len - 1];
+            return;
+        }
         var s = text;
         while (s.len > 0) {
             if (t.cur.pending and t.modes.autowrap) t.wrap();
             const row = t.screen().row(t.cur.pos.y);
             const x = t.cur.pos.x;
             const n = @min(cols - x, s.len);
-            splitWide(row, x);
-            splitWide(row, x + n);
+            if (row.has_wide) {
+                splitWide(row, x);
+                splitWide(row, x + n);
+            }
             var c = t.cur.pen;
             for (row.cells[x..][0..n], s[0..n]) |*dst, b| {
                 c.cp = b;
@@ -321,7 +344,7 @@ pub const Terminal = struct {
                     t.cur.zwj_pending = false;
                     if (row_started) {
                         if (x == cols) row.touch(cols) else {
-                            splitWide(row, x);
+                            if (row.has_wide) splitWide(row, x);
                             row.touch(x);
                         }
                         row.dirty = true;
@@ -349,7 +372,7 @@ pub const Terminal = struct {
                         row_started = false;
                     }
                     if (!row_started) {
-                        splitWide(row, x);
+                        if (row.has_wide) splitWide(row, x);
                         row_started = true;
                     }
                     narrow.cp = cp;
@@ -359,7 +382,7 @@ pub const Terminal = struct {
                 } else {
                     if (x + 2 > cols) {
                         if (x < cols) {
-                            if (!row_started) splitWide(row, x);
+                            if (!row_started and row.has_wide) splitWide(row, x);
                             row.cells[x].flags.filler = true;
                             row.used = cols;
                             row.dirty = true;
@@ -373,9 +396,10 @@ pub const Terminal = struct {
                         row_started = false;
                     }
                     if (!row_started) {
-                        splitWide(row, x);
+                        if (row.has_wide) splitWide(row, x);
                         row_started = true;
                     }
+                    row.has_wide = true;
                     wide_head.cp = cp;
                     row.cells[x] = wide_head;
                     row.cells[x + 1] = wide_tail;
@@ -387,7 +411,7 @@ pub const Terminal = struct {
                     if (x == cols) {
                         row.touch(cols);
                     } else {
-                        splitWide(row, x);
+                        if (row.has_wide) splitWide(row, x);
                         row.touch(x);
                     }
                     row.dirty = true;
@@ -412,7 +436,7 @@ pub const Terminal = struct {
             } else {
                 t.cur.pos.x = x;
                 t.cur.pending = false;
-                splitWide(row, x);
+                if (row.has_wide) splitWide(row, x);
                 row.touch(x);
             }
             row.dirty = true;
@@ -449,13 +473,16 @@ pub const Terminal = struct {
         if (t.modes.insert) t.insertBlanks(w);
         const row = t.screen().row(t.cur.pos.y);
         const x = t.cur.pos.x;
-        splitWide(row, x);
-        splitWide(row, x + w);
+        if (row.has_wide) {
+            splitWide(row, x);
+            splitWide(row, x + w);
+        }
         var c = t.cur.pen;
         c.cp = cp;
         c.flags.wide = w == 2;
         row.cells[x] = c;
         if (w == 2) {
+            row.has_wide = true;
             c.cp = 0;
             c.flags.wide = false;
             c.flags.tail = true;
@@ -568,8 +595,10 @@ pub const Terminal = struct {
         const row = t.screen().row(y);
         const end = @min(to, row.cells.len);
         if (from >= end) return;
-        splitWide(row, from);
-        splitWide(row, end);
+        if (row.has_wide) {
+            splitWide(row, from);
+            splitWide(row, end);
+        }
         const b = t.blank();
         if (b.isDefault()) {
             if (from < row.used) @memset(row.cells[from..@min(end, row.used)], b);
@@ -586,8 +615,10 @@ pub const Terminal = struct {
         const row = t.screen().row(t.cur.pos.y);
         const x = t.cur.pos.x;
         const n = @min(count, row.cells.len - x);
-        splitWide(row, x);
-        splitWide(row, row.cells.len - n);
+        if (row.has_wide) {
+            splitWide(row, x);
+            splitWide(row, row.cells.len - n);
+        }
         const keep = row.cells.len - x - n;
         std.mem.copyBackwards(Cell, row.cells[x + n ..], row.cells[x..][0..keep]);
         @memset(row.cells[x..][0..n], t.blank());
@@ -601,8 +632,10 @@ pub const Terminal = struct {
         const row = t.screen().row(t.cur.pos.y);
         const x = t.cur.pos.x;
         const n = @min(count, row.cells.len - x);
-        splitWide(row, x);
-        splitWide(row, x + n);
+        if (row.has_wide) {
+            splitWide(row, x);
+            splitWide(row, x + n);
+        }
         const keep = row.cells.len - x - n;
         std.mem.copyForwards(Cell, row.cells[x..][0..keep], row.cells[x + n ..]);
         @memset(row.cells[x + keep ..], t.blank());
@@ -693,6 +726,15 @@ pub const Terminal = struct {
     }
 
     // Parser callbacks
+
+    pub inline fn crlf(t: *Terminal) void {
+        t.cur.pos.x = 0;
+        t.cur.pending = false;
+        t.cur.zwj_pending = false;
+        if (t.cur.pos.y == t.bot) {
+            t.screen().scrollUp(t.top, t.bot, 1, t.blank());
+        } else if (t.cur.pos.y + 1 < t.main.lines) t.cur.pos.y += 1;
+    }
 
     pub fn execute(t: *Terminal, b: u8) void {
         switch (b) {
@@ -1010,7 +1052,8 @@ pub const Terminal = struct {
     fn sgr(t: *Terminal, c: Csi) void {
         const pen = &t.cur.pen;
         const f = &pen.flags;
-        if (c.params.len == 0) return t.resetPen();
+        if (c.params.len == 0 or (c.params.len == 1 and c.params[0] == 0)) return t.resetPen();
+        const has_sub = c.sub != 0;
         var i: usize = 0;
         while (i < c.params.len) : (i += 1) {
             const p = c.params[i];
@@ -1021,7 +1064,7 @@ pub const Terminal = struct {
                 3 => f.italic = true,
                 4 => {
                     f.underline = .single;
-                    if (c.isSub(i + 1)) {
+                    if (has_sub and c.isSub(i + 1)) {
                         i += 1;
                         f.underline = if (c.params[i] <= 5) @enumFromInt(c.params[i]) else .single;
                     }
@@ -1066,7 +1109,9 @@ pub const Terminal = struct {
                 else => {},
             }
             // Skip sub-parameters of attributes that do not take any.
-            while (c.isSub(i + 1)) i += 1;
+            if (has_sub) while (c.isSub(i + 1)) {
+                i += 1;
+            };
         }
     }
 
@@ -1129,6 +1174,7 @@ pub const Terminal = struct {
                         t.send("\x1b]4;{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}\x1b\\", .{ i, v.r, v.r, v.g, v.g, v.b, v.b });
                     } else if (palette.parse(spec)) |v| {
                         t.colors.table[i] = v;
+                        t.palette_gen +%= 1;
                         t.events.colors = true;
                     }
                 }
@@ -1210,11 +1256,21 @@ pub const Terminal = struct {
                     const i = std.fmt.parseInt(u8, idx, 10) catch continue;
                     t.colors.table[i] = t.base_colors.table[i];
                 }
+                t.palette_gen +%= 1;
                 t.events.colors = true;
             },
-            110 => t.colors.fg = t.base_colors.fg,
-            111 => t.colors.bg = t.base_colors.bg,
-            112 => t.colors.cursor = t.base_colors.cursor,
+            110 => {
+                t.colors.fg = t.base_colors.fg;
+                t.palette_gen +%= 1;
+            },
+            111 => {
+                t.colors.bg = t.base_colors.bg;
+                t.palette_gen +%= 1;
+            },
+            112 => {
+                t.colors.cursor = t.base_colors.cursor;
+                t.palette_gen +%= 1;
+            },
             133 => if (t.features.shell_integration and arg.len > 0) {
                 const row = t.screen().row(t.cur.pos.y);
                 switch (arg[0]) {
@@ -1262,6 +1318,7 @@ pub const Terminal = struct {
             12 => t.colors.cursor = v,
             else => return,
         }
+        t.palette_gen +%= 1;
         t.events.colors = true;
     }
 
@@ -1338,6 +1395,26 @@ pub const Terminal = struct {
             const adv = t.graphics.handleSixel(t.gpa, data, row_id, t.cur.pos.x);
             for (0..adv) |_| t.lineFeed();
             if (adv > 0) t.setCol(0);
+            return;
+        }
+        // XTGETTCAP: DCS +q <hex-name>[;<hex-name>...] ST
+        if (std.mem.startsWith(u8, data, "+q")) {
+            var it = std.mem.splitScalar(u8, data[2..], ';');
+            while (it.next()) |hex_name| {
+                if (hex_name.len == 0) continue;
+                if (std.ascii.eqlIgnoreCase(hex_name, "544e")) {
+                    // TN = "zterm"
+                    t.send("\x1bP1+r{s}=7a7465726d\x1b\\", .{hex_name});
+                } else if (std.ascii.eqlIgnoreCase(hex_name, "524742") or std.ascii.eqlIgnoreCase(hex_name, "5463")) {
+                    // RGB / Tc (truecolor supported)
+                    t.send("\x1bP1+r{s}\x1b\\", .{hex_name});
+                } else if (std.ascii.eqlIgnoreCase(hex_name, "696e646e")) {
+                    // indn = "\x1b[%p1%dS"
+                    t.send("\x1bP1+r{s}=1b5b257031256453\x1b\\", .{hex_name});
+                } else {
+                    t.send("\x1bP0+r{s}\x1b\\", .{hex_name});
+                }
+            }
             return;
         }
         // DECRQSS: report the setting named after "$q".

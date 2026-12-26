@@ -446,6 +446,7 @@ const App = struct {
         if (size_changed) a.state.font_size = cfg.font_size;
         a.state.term.base_colors = cfg.colors;
         a.state.term.colors = cfg.colors;
+        a.state.term.palette_gen +%= 1;
         a.unlock();
         a.reloadFont();
         old.deinit();

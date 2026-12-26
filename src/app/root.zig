@@ -158,6 +158,7 @@ pub const State = struct {
         term.is_dark = is_dark;
         term.base_colors = if (is_dark) cfg.colors else light;
         term.colors = term.base_colors;
+        term.palette_gen +%= 1;
         var s: State = .{
             .gpa = gpa,
             .cfg = cfg,
@@ -304,6 +305,7 @@ pub const State = struct {
         const pal = if (dark) s.dark_palette else s.light_palette;
         s.term.base_colors = pal;
         s.term.colors = pal;
+        s.term.palette_gen +%= 1;
         s.term.setColorScheme(dark);
         if (out) |fx| {
             if (s.term.reply.items.len > 0) {
@@ -493,6 +495,9 @@ pub const State = struct {
             .none, .receive_char => {},
             .copy => out.copy = true,
             .paste => out.paste = true,
+            .paste_selection => if (s.cfg.modules.primary_selection.enabled) {
+                out.primary_paste = true;
+            },
             .scroll_page_up => {
                 s.scroll(page);
                 out.redraw = true;

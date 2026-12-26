@@ -15,6 +15,8 @@ pub const Row = struct {
     used: usize = 0,
     /// Shell integration (OSC 133).
     mark: Mark = .none,
+    /// True if any cell in this row is part of a wide character.
+    has_wide: bool = false,
 
     pub inline fn cellAt(r: *const Row, x: usize) Cell {
         return if (x < r.cells.len) r.cells[x] else .{};
@@ -27,8 +29,19 @@ pub const Row = struct {
     /// Resets the row to `blank` cells and clears its attributes.
     fn clear(r: *Row, blank: Cell) void {
         if (blank.isDefault()) {
-            // Measured: clearing a mostly used row whole is faster than clearing a part of it.
-            @memset(if (r.used * 2 > r.cells.len) r.cells else r.cells[0..r.used], blank);
+            if (r.used == 0) {
+                r.wrapped = false;
+                r.dirty = true;
+                r.mark = .none;
+                r.has_wide = false;
+                return;
+            }
+            if (r.used == 1) {
+                r.cells[0] = blank;
+            } else {
+                // Measured: clearing a mostly used row whole is faster than clearing a part of it.
+                @memset(if (r.used * 2 > r.cells.len) r.cells else r.cells[0..r.used], blank);
+            }
             r.* = .{ .cells = r.cells };
         } else {
             @memset(r.cells, blank);
@@ -70,7 +83,7 @@ pub const Grid = struct {
     /// Rows dropped from the top so far: `evicted + index` identifies a row for its lifetime.
     evicted: u64 = 0,
 
-    const chunk_cells: usize = 4096;
+    const chunk_cells: usize = 16384;
 
     pub fn init(gpa: std.mem.Allocator, cols_in: usize, lines_in: usize, max_history: usize) !Grid {
         const cols = @max(cols_in, 2);
@@ -192,12 +205,18 @@ pub const Grid = struct {
     }
 
     fn pushHistory(g: *Grid, r: Row) !void {
-        if (g.hist_len == g.max_history) g.evictOldest();
+        const at_cap = g.hist_len == g.max_history;
+        if (at_cap) g.evictOldest();
         try g.ensureHistRing();
         const n = @min(r.used, r.cells.len);
         var stored: []Cell = &.{};
         if (n > 0) {
-            if (g.chunk_len == 0 or g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)].data.len - g.chunks[(g.chunk_head + g.chunk_len - 1) & (g.chunks.len - 1)].used < n) {
+            const cmask = g.chunks.len -% 1;
+            const need_new = g.chunk_len == 0 or blk: {
+                const t = &g.chunks[(g.chunk_head + g.chunk_len - 1) & cmask];
+                break :blk (t.data.len - t.used) < n;
+            };
+            if (need_new) {
                 try g.ensureChunkRing();
                 const data = try g.allocChunk(@max(g.cols, chunk_cells));
                 const idx = (g.chunk_head + g.chunk_len) & (g.chunks.len - 1);
@@ -217,6 +236,7 @@ pub const Grid = struct {
             .dirty = false,
             .used = n,
             .mark = r.mark,
+            .has_wide = r.has_wide,
         };
         g.hist_len += 1;
         g.len = g.hist_len + g.lines;

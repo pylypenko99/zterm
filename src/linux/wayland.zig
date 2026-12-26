@@ -252,9 +252,10 @@ pub const WaylandApp = struct {
         mutex: std.Io.Mutex = .init,
         reader_thread: ?std.Thread = null,
         pty_closed: std.atomic.Value(bool) = .init(false),
-        dirty: std.atomic.Value(bool) = .init(true),
+        dirty: std.atomic.Value(bool) = .init(false),
         ui_waiting: std.atomic.Value(bool) = .init(false),
         wake_fd: linux.fd_t,
+        stop_fd: linux.fd_t,
         client_fd: linux.fd_t = -1,
 
         fn lock(p: *Pane) void {
@@ -268,9 +269,9 @@ pub const WaylandApp = struct {
         }
 
         fn readerMain(p: *Pane) void {
-            const buf = p.gpa.alloc(u8, 1 << 20) catch return;
+            const buf = p.gpa.alloc(u8, 128 << 10) catch return;
             defer p.gpa.free(buf);
-            while (p.pty.read(buf)) |data| {
+            while (p.pty.readOrStop(buf, p.stop_fd)) |data| {
                 var i: usize = 0;
                 while (i < data.len) {
                     while (p.ui_waiting.load(.acquire)) std.atomic.spinLoopHint();
@@ -325,9 +326,13 @@ pub const WaylandApp = struct {
 
         fn destroy(p: *Pane) void {
             epollDel(p.win.app.epfd, p.wake_fd);
-            const exit_code = p.pty.close();
+            // Signal readerMain to exit FIRST so the last PTY master fd closes cleanly in pty.close().
+            const one: u64 = 1;
+            _ = linux.write(p.stop_fd, std.mem.asBytes(&one).ptr, 8);
             if (p.reader_thread) |th| th.join();
+            const exit_code = p.pty.close();
             if (p.client_fd >= 0) server.sendExit(p.client_fd, exit_code);
+            _ = linux.close(p.stop_fd);
             _ = linux.close(p.wake_fd);
             p.state.deinit();
             p.gpa.destroy(p);
@@ -445,6 +450,7 @@ pub const WaylandApp = struct {
                 .state = state,
                 .pty = pty,
                 .wake_fd = try createEventFd(),
+                .stop_fd = try createEventFd(),
                 .client_fd = client_fd,
             };
             epollAdd(w.app.epfd, p.wake_fd);
@@ -579,6 +585,7 @@ pub const WaylandApp = struct {
 
             if (single) {
                 const p = w.findPane(w.pane_rects.items[0].id) orelse return;
+                p.dirty.store(false, .release);
                 p.lock();
                 if (p.state.syncWait(nowMs())) {
                     p.unlock();
@@ -605,6 +612,7 @@ pub const WaylandApp = struct {
                 const multi_pane = w.pane_rects.items.len > 1;
                 for (w.pane_rects.items) |pr| {
                     const p = w.findPane(pr.id) orelse continue;
+                    p.dirty.store(false, .release);
                     p.lock();
                     w.handlePaneEvents(p, pr.focused);
                     if (pr.focused) bg = p.state.term.colors.bg;
@@ -864,12 +872,7 @@ pub const WaylandApp = struct {
             epollDel(epfd, w.timer_lower);
             epollDel(epfd, w.timer_upper);
             epollDel(epfd, w.blink_fd);
-            for (w.panes.items) |p| p.destroy();
-            w.panes.deinit(w.gpa);
-            w.draw_images.deinit(w.gpa);
-            w.pane_rects.deinit(w.gpa);
-            w.tab_infos.deinit(w.gpa);
-            w.workspace.deinit();
+            // Tear down Wayland surface first so Super+Q closes the window visually in <1 ms.
             if (w.frame_cb) |cb| c.wl_callback_destroy(cb);
             if (w.bg_effect) |be| c.ext_background_effect_surface_v1_destroy(be);
             if (w.frac_scale) |fs| c.wp_fractional_scale_v1_destroy(fs);
@@ -878,6 +881,13 @@ pub const WaylandApp = struct {
             c.xdg_toplevel_destroy(w.toplevel);
             c.xdg_surface_destroy(w.xdg_surface);
             c.wl_surface_destroy(w.surface);
+            _ = c.wl_display_flush(w.app.display);
+            for (w.panes.items) |p| p.destroy();
+            w.panes.deinit(w.gpa);
+            w.draw_images.deinit(w.gpa);
+            w.pane_rects.deinit(w.gpa);
+            w.tab_infos.deinit(w.gpa);
+            w.workspace.deinit();
             _ = linux.close(w.timer_lower);
             _ = linux.close(w.timer_upper);
             _ = linux.close(w.blink_fd);
@@ -1246,7 +1256,9 @@ pub const WaylandApp = struct {
             }
             return server.sendMsgReply(fd, true, out.items);
         } else if (std.mem.eql(u8, cmd, "new-window")) {
-            const wargv: []const []const u8 = if (argv.len > 1) argv[1..] else app.base_cfg.shell;
+            var rest = if (argv.len > 1) argv[1..] else &.{};
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+            const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
             _ = app.createWindow(wargv, app.base_cfg.cwd, null, -1) catch return server.sendMsgReply(fd, false, "spawn failed");
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "reload-config")) {
@@ -1263,7 +1275,9 @@ pub const WaylandApp = struct {
         const p = w.activePane();
 
         if (std.mem.eql(u8, cmd, "new-tab")) {
-            w.newTab(if (argv.len > 1) argv[1..] else null);
+            var rest = if (argv.len > 1) argv[1..] else &.{};
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+            w.newTab(if (rest.len > 0) rest else null);
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "split")) {
             const dir: mux.SplitDir = if (argv.len > 1 and std.mem.eql(u8, argv[1], "vertical")) .vertical else .horizontal;
@@ -1489,11 +1503,8 @@ pub const WaylandApp = struct {
                         for (w.panes.items) |p| {
                             if (fd == p.wake_fd) {
                                 drainFd(fd);
-                                if (p.pty_closed.load(.acquire)) {
-                                    w.scheduleRender();
-                                } else {
-                                    w.scheduleRender();
-                                }
+                                p.dirty.store(false, .release);
+                                w.scheduleRender();
                                 break;
                             }
                         }

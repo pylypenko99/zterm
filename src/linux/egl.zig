@@ -10,17 +10,22 @@ const Quad = render.Quad;
 const atlas_size = render.atlas_size;
 
 const Vertex = extern struct {
-    x: f32,
-    y: f32,
-    u: f32,
-    v: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    kind: f32,
-    period: f32,
+    x: i16,
+    y: i16,
+    u: u16,
+    v: u16,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    kind: u8,
+    period: u8,
+    _pad: u16 = 0,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Vertex) == 16);
+}
 
 const TexEntry = struct {
     tex: c.GLuint,
@@ -41,7 +46,7 @@ const quad_vs =
     \\void main() {
     \\    vec2 ndc = vec2(aPos.x * uInvSize.x * 2.0 - 1.0, 1.0 - aPos.y * uInvSize.y * 2.0);
     \\    gl_Position = vec4(ndc, 0.0, 1.0);
-    \\    vUv = aUv;
+    \\    vUv = aUv / 2048.0;
     \\    vCol = aCol;
     \\    vMeta = aMeta;
     \\    vLocal = aPos;
@@ -284,28 +289,25 @@ pub const EglGpu = struct {
     }
 
     fn appendQuads(g: *EglGpu, list: []const Quad, bg: Rgb, is_back: bool) !void {
-        const inv_atlas: f32 = 1.0 / @as(f32, @floatFromInt(atlas_size));
+        const op_u8: u8 = @intFromFloat(@round(g.opacity * 255.0));
         for (list) |q| {
             if (q.w == 0 or q.h == 0) continue;
-            const x0: f32 = @floatFromInt(q.x);
-            const y0: f32 = @floatFromInt(q.y);
-            const x1: f32 = x0 + @as(f32, @floatFromInt(q.w));
-            const y1: f32 = y0 + @as(f32, @floatFromInt(q.h));
-            const tu0: f32 = @as(f32, @floatFromInt(q.u)) * inv_atlas;
-            const v0: f32 = @as(f32, @floatFromInt(q.v)) * inv_atlas;
-            const tu1: f32 = (@as(f32, @floatFromInt(q.u)) + @as(f32, @floatFromInt(q.w))) * inv_atlas;
-            const v1: f32 = (@as(f32, @floatFromInt(q.v)) + @as(f32, @floatFromInt(q.h))) * inv_atlas;
-            const r: f32 = @as(f32, @floatFromInt(q.color[0])) / 255.0;
-            const gr: f32 = @as(f32, @floatFromInt(q.color[1])) / 255.0;
-            const b: f32 = @as(f32, @floatFromInt(q.color[2])) / 255.0;
+            const x0: i16 = q.x;
+            const y0: i16 = q.y;
+            const x1: i16 = q.x +% @as(i16, @intCast(q.w));
+            const y1: i16 = q.y +% @as(i16, @intCast(q.h));
+            const tu0: u16 = q.u;
+            const v0: u16 = q.v;
+            const tu1: u16 = q.u + q.w;
+            const v1: u16 = q.v + q.h;
             const is_bg_solid = q.kind == .solid and ((is_back and g.opacity_cells) or (q.color[0] == bg.r and q.color[1] == bg.g and q.color[2] == bg.b));
-            const a: f32 = if (is_bg_solid) g.opacity else @as(f32, @floatFromInt(q.color[3])) / 255.0;
-            const k: f32 = @floatFromInt(@intFromEnum(q.kind));
-            const p: f32 = @floatFromInt(q.period);
-            const v_tl: Vertex = .{ .x = x0, .y = y0, .u = tu0, .v = v0, .r = r, .g = gr, .b = b, .a = a, .kind = k, .period = p };
-            const v_tr: Vertex = .{ .x = x1, .y = y0, .u = tu1, .v = v0, .r = r, .g = gr, .b = b, .a = a, .kind = k, .period = p };
-            const v_bl: Vertex = .{ .x = x0, .y = y1, .u = tu0, .v = v1, .r = r, .g = gr, .b = b, .a = a, .kind = k, .period = p };
-            const v_br: Vertex = .{ .x = x1, .y = y1, .u = tu1, .v = v1, .r = r, .g = gr, .b = b, .a = a, .kind = k, .period = p };
+            const a: u8 = if (is_bg_solid) op_u8 else q.color[3];
+            const k: u8 = @intCast(@intFromEnum(q.kind));
+            const p: u8 = @intCast(@min(q.period, 255));
+            const v_tl: Vertex = .{ .x = x0, .y = y0, .u = tu0, .v = v0, .r = q.color[0], .g = q.color[1], .b = q.color[2], .a = a, .kind = k, .period = p };
+            const v_tr: Vertex = .{ .x = x1, .y = y0, .u = tu1, .v = v0, .r = q.color[0], .g = q.color[1], .b = q.color[2], .a = a, .kind = k, .period = p };
+            const v_bl: Vertex = .{ .x = x0, .y = y1, .u = tu0, .v = v1, .r = q.color[0], .g = q.color[1], .b = q.color[2], .a = a, .kind = k, .period = p };
+            const v_br: Vertex = .{ .x = x1, .y = y1, .u = tu1, .v = v1, .r = q.color[0], .g = q.color[1], .b = q.color[2], .a = a, .kind = k, .period = p };
             try g.verts.appendSlice(g.gpa, &.{ v_tl, v_tr, v_bl, v_tr, v_br, v_bl });
         }
     }
@@ -325,10 +327,10 @@ pub const EglGpu = struct {
         c.glEnableVertexAttribArray(@intCast(g.a_uv));
         c.glEnableVertexAttribArray(@intCast(g.a_col));
         c.glEnableVertexAttribArray(@intCast(g.a_meta));
-        c.glVertexAttribPointer(@intCast(g.a_pos), 2, c.GL_FLOAT, c.GL_FALSE, stride, @ptrFromInt(0));
-        c.glVertexAttribPointer(@intCast(g.a_uv), 2, c.GL_FLOAT, c.GL_FALSE, stride, @ptrFromInt(8));
-        c.glVertexAttribPointer(@intCast(g.a_col), 4, c.GL_FLOAT, c.GL_FALSE, stride, @ptrFromInt(16));
-        c.glVertexAttribPointer(@intCast(g.a_meta), 2, c.GL_FLOAT, c.GL_FALSE, stride, @ptrFromInt(32));
+        c.glVertexAttribPointer(@intCast(g.a_pos), 2, c.GL_SHORT, c.GL_FALSE, stride, @ptrFromInt(0));
+        c.glVertexAttribPointer(@intCast(g.a_uv), 2, c.GL_UNSIGNED_SHORT, c.GL_FALSE, stride, @ptrFromInt(4));
+        c.glVertexAttribPointer(@intCast(g.a_col), 4, c.GL_UNSIGNED_BYTE, c.GL_TRUE, stride, @ptrFromInt(8));
+        c.glVertexAttribPointer(@intCast(g.a_meta), 2, c.GL_UNSIGNED_BYTE, c.GL_FALSE, stride, @ptrFromInt(12));
         c.glDrawArrays(c.GL_TRIANGLES, 0, @intCast(g.verts.items.len));
         g.verts.clearRetainingCapacity();
     }
