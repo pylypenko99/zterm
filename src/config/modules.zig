@@ -258,6 +258,10 @@ pub fn parseFromToml(arena: std.mem.Allocator, v: toml.Value, base: Modules) Mod
             for (raw_rules) |rv| {
                 const re = rv.str("regex") orelse continue;
                 if (re.len == 0) continue;
+                _ = core.regex.Regex.compile(re, true) catch |e| {
+                    std.log.warn("[[modules.hints.rules]] is ignored, regex \"{s}\": {s}", .{ re, @errorName(e) });
+                    continue;
+                };
                 const act_s = rv.str("action") orelse "copy";
                 const act: core.hints.RuleAction = std.meta.stringToEnum(core.hints.RuleAction, act_s) orelse .copy;
                 var cmd_items: []const []const u8 = &.{};

@@ -32,7 +32,7 @@ zterm init-config --config=PATH    # записує у довільний шля
 import = ["~/.config/zterm/colors.toml", "keys.toml"]
 live_config_reload = true
 working_directory = "None"
-save_session = false   # авто-збереження/відновлення вкладок, сплітів і робочих тек
+save_session = false   # авто-збереження/відновлення вкладок, сплітів і робочих тек; вікно з командою (`zterm -e ...`) сесію не чіпає
 session_file = ""      # порожній рядок -> $XDG_STATE_HOME/zterm/session.txt
 ```
 
@@ -238,7 +238,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 |---|---|---|
 | `links` | `enabled=true`, `direct_click=true`, `ctrl_click=true`, `underline_on_hover=true`, `osc8=true`, `plain_urls=true` | Клікабельні URL (у т.ч. перенесені на кілька рядків) та OSC 8 |
 | `hints` | `enabled=true`, `urls=true`, `paths=true`, `git_sha=true`, `ips=true`, `uuids=true`, `alphabet="asdfjklewcmpghruioqvbnxyz"`, `[[modules.hints.rules]]` | Клавіатурні підказки URL (`Ctrl+Shift+O`), QuickSelect (`Ctrl+Shift+U`) і власні regex-правила (`regex`, `action = "copy" \| "open" \| "command"`, `command` із плейсхолдером `{}`) |
-| `search` | `enabled=true`, `regex=true`, `smart_case=true` | Пошук по історії (`Ctrl+Shift+F` / `Ctrl+Shift+B`) |
+| `search` | `enabled=true`, `regex=true`, `smart_case=true` | Пошук по історії (`Ctrl+Shift+F` / `Ctrl+Shift+B`). `regex=false` — лише звичайний текст, `smart_case=false` — регістр завжди важливий |
 | `vi_mode` | `enabled=true` | Клавіатурна навігація й виділення (`Ctrl+Shift+Space`) |
 | `command_palette` | `enabled=true`, `max_items=10` | Палітра команд (`Ctrl+Shift+P`) |
 | `mux` | `enabled=true`, `tabs=true`, `splits=true`, `show_tab_bar="auto"`, `split_gap=2` | Вкладки, спліт-панелі та zoom (`auto`/`always`/`never`) |
@@ -333,7 +333,7 @@ zterm [опції] -e <команда> [аргументи...]
 | `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` |
 | `--latency-log` | Логувати затримку від клавіші до кадру (також `ZTERM_LATENCY_LOG=1`) |
 | `--session=<path>` | Власний шлях до файлу сесії |
-| `--restore-session[=<path>]` | Відновити збережену сесію при запуску |
+| `--restore-session[=<path>]` | Відновити збережену сесію при запуску (ігнорується, якщо задано команду) |
 | `-v`, `--version` | Показати версію |
 
 ### IPC-керування (`zterm msg`)

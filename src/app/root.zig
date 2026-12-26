@@ -673,7 +673,7 @@ pub const State = struct {
             },
             .backspace => {
                 s.search.popChar();
-                s.search.update(s.gpa, g, focus_row);
+                s.updateSearch(focus_row);
                 if (s.search.focused()) |m| s.scrollToRow(m.row);
             },
             .char('R') => if (mods.ctrl) {
@@ -695,12 +695,18 @@ pub const State = struct {
         out.redraw = true;
     }
 
+    fn updateSearch(s: *State, focus_row: u64) void {
+        s.search.regex = s.cfg.modules.search.regex;
+        s.search.smart_case = s.cfg.modules.search.smart_case;
+        s.search.update(s.gpa, s.term.screen(), focus_row);
+    }
+
     fn appendSearchChar(s: *State, cp: u21, focus_row: u64) void {
         if (cp < 0x20 or cp == 0x7f) return;
         var buf: [4]u8 = undefined;
         const n = std.unicode.utf8Encode(cp, &buf) catch return;
         for (buf[0..n]) |b| s.search.pushByte(s.gpa, b) catch return;
-        s.search.update(s.gpa, s.term.screen(), focus_row);
+        s.updateSearch(focus_row);
         if (s.search.focused()) |m| s.scrollToRow(m.row);
     }
 
@@ -1364,6 +1370,29 @@ test "app state: quick select, command palette, unsafe paste guard, last output,
     fx = .{};
     s.mouseEvent(.press, 1, 0, 0, 0, 0, 200, 100, 400, .{}, &fx);
     try std.testing.expect(fx.primary_paste);
+}
+
+test "app state: search follows [modules.search] settings" {
+    const gpa = std.testing.allocator;
+    var s = try State.init(gpa, .{ .cols = 40, .lines = 6, .history = 20 });
+    defer s.deinit();
+    s.feed("Привіт світ");
+
+    const typed = struct {
+        fn f(st: *State, q: []const u8) !usize {
+            st.enterSearch(.backward);
+            var it = (try std.unicode.Utf8View.init(q)).iterator();
+            while (it.nextCodepoint()) |cp| st.appendSearchChar(cp, 0);
+            return st.search.matches.items.len;
+        }
+    }.f;
+    try std.testing.expectEqual(1, try typed(&s, "привіт"));
+    try std.testing.expectEqual(1, try typed(&s, "св.т"));
+    // Applies to the next keystroke, so a live config reload works too.
+    s.cfg.modules.search.smart_case = false;
+    try std.testing.expectEqual(0, try typed(&s, "привіт"));
+    s.cfg.modules.search.regex = false;
+    try std.testing.expectEqual(0, try typed(&s, "св.т"));
 }
 
 test "app state: disabled modules suppress all corresponding features" {

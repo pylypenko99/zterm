@@ -3,7 +3,7 @@
 const std = @import("std");
 const Terminal = @import("terminal.zig").Terminal;
 const url = @import("url.zig");
-const search = @import("search.zig");
+const Regex = @import("regex.zig").Regex;
 
 pub const Span = url.Span;
 pub const hint_labels = url.hint_labels;
@@ -346,10 +346,10 @@ pub fn collectWithOptions(
 
         // 2b. Custom regex rules (high priority, before generic paths/SHAs)
         for (opts.rules) |rule| {
-            if (rule.regex.len == 0) continue;
+            const re = Regex.compile(rule.regex, true) catch continue;
             var i: usize = 0;
             while (i < s.len) {
-                if (search.matchRegexAt(s, i, rule.regex, true)) |e| {
+                if (re.matchAt(s, i)) |e| {
                     if (e > i and !overlaps(cands.items, i, e)) {
                         try cands.append(gpa, .{
                             .start = i,

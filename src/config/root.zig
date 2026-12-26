@@ -600,6 +600,8 @@ test "font overrides, font offset, bell, gamma_blending, session, and custom hin
         \\[window]
         \\gamma_blending = true
         \\[[modules.hints.rules]]
+        \\regex = "(JIRA"
+        \\[[modules.hints.rules]]
         \\regex = "JIRA-[0-9]+"
         \\action = "command"
         \\command = { program = "xdg-open", args = ["https://jira/{}"] }

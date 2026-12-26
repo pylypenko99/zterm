@@ -402,7 +402,9 @@ uuids = true               # ідентифікатори UUID
 alphabet = "asdfjklewcmpghruioqvbnxyz"
 
 # Власні regex-правила QuickSelect із дією: "copy" | "open" | "command".
-# Підтримуються класи символів ([a-z], [^ ]), скорочення (\d, \w, \s), *, +, ?, ^, $.
+# Підтримуються класи символів ([a-z], [а-яіїєґ], [^ ]), скорочення (\d, \w, \s та \D, \W, \S),
+# групи й варіанти (JIRA|BUG), повтори *, +, ?, {n}, {n,}, {n,m} (з ? — найкоротший збіг), ^, $.
+# Правило з помилкою в regex пропускається з попередженням у stderr.
 # Для action = "command" плейсхолдер "{}" замінюється на знайдений фрагмент.
 # [[modules.hints.rules]]
 # regex = "JIRA-[0-9]+"
@@ -412,8 +414,8 @@ alphabet = "asdfjklewcmpghruioqvbnxyz"
 # 10.3. Пошук по історії та екрану (Ctrl+Shift+F / Ctrl+Shift+B)
 [modules.search]
 enabled = true
-regex = true               # підтримка регулярних виразів
-smart_case = true          # нечутливий до регістру, якщо немає великих літер
+regex = true               # регулярні вирази; false — запит завжди звичайний текст
+smart_case = true          # ігнорує регістр, якщо немає великих літер; false — регістр завжди важливий
 
 # 10.4. Vi-режим навігації й виділення з клавіатури (Ctrl+Shift+Space)
 [modules.vi_mode]

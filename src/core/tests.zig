@@ -729,6 +729,7 @@ test {
     _ = @import("toml.zig");
     _ = @import("graphics.zig");
     _ = @import("hints.zig");
+    _ = @import("regex.zig");
     _ = @import("search.zig");
     _ = @import("selection.zig");
     _ = @import("url.zig");

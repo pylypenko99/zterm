@@ -1,6 +1,8 @@
 //! Incremental scrollback search with smart-case literal and lightweight regex support.
 const std = @import("std");
 const Grid = @import("grid.zig").Grid;
+const rx = @import("regex.zig");
+const Regex = rx.Regex;
 
 pub const Direction = enum { forward, backward };
 pub const MatchKind = enum { none, match, focused };
@@ -16,6 +18,10 @@ pub const Match = struct {
 pub const Search = struct {
     active: bool = false,
     direction: Direction = .backward,
+    /// Off: the query is always literal text.
+    regex: bool = true,
+    /// Ignore case unless the query has a capital letter. Off: case always matters.
+    smart_case: bool = true,
     query: std.ArrayList(u8) = .empty,
     matches: std.ArrayList(Match) = .empty,
     current: ?usize = null,
@@ -56,6 +62,8 @@ pub const Search = struct {
     }
 
     /// Re-scans the entire grid and picks the match nearest to `focus_row`.
+    /// Groups, `|`, classes and braces are common in code, so a query with only those is first
+    /// searched literally, and as a regex when that finds nothing. An invalid regex is literal text.
     pub fn update(s: *Search, gpa: std.mem.Allocator, g: *const Grid, focus_row: u64) void {
         s.matches.clearRetainingCapacity();
         s.current = null;
@@ -63,16 +71,36 @@ pub const Search = struct {
         const q = s.query.items;
         if (q.len == 0) return;
 
-        var case_sensitive = false;
+        var case_sensitive = !s.smart_case;
         var has_regex = false;
-        for (q) |b| {
-            if (b >= 'A' and b <= 'Z') case_sensitive = true;
-            switch (b) {
-                '^', '$', '.', '*', '+', '?', '\\' => has_regex = true,
+        var maybe_regex = false;
+        var k: usize = 0;
+        while (k < q.len) {
+            const d = rx.decode(q, k);
+            k += d.len;
+            if (rx.lower(d.cp) != d.cp) case_sensitive = true;
+            if (!s.regex) continue;
+            switch (d.cp) {
+                '^', '$', '.', '*', '+', '?' => has_regex = true,
+                '\\' => {
+                    has_regex = true;
+                    // The case of \D, \W and \S says nothing about the case of the text.
+                    if (k < q.len and rx.isShorthand(q[k])) k += 1;
+                },
+                '(', '[', '{', '|' => maybe_regex = true,
                 else => {},
             }
         }
 
+        const regex: ?Regex = if (has_regex or maybe_regex) Regex.compile(q, case_sensitive) catch null else null;
+        const re: ?*const Regex = if (regex) |*r| r else null;
+        s.scan(gpa, g, q, case_sensitive, if (has_regex) re else null);
+        if (s.matches.items.len == 0 and !has_regex and re != null) s.scan(gpa, g, q, case_sensitive, re);
+        s.pickNearest(focus_row);
+    }
+
+    /// Collects matches of the literal `q`, or of `regex` when given.
+    fn scan(s: *Search, gpa: std.mem.Allocator, g: *const Grid, q: []const u8, case_sensitive: bool, regex: ?*const Regex) void {
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(gpa);
         var col_map: std.ArrayList(usize) = .empty;
@@ -101,7 +129,7 @@ pub const Search = struct {
             const text = line_buf.items;
             const row_id = g.evicted + i;
 
-            if (!has_regex) {
+            if (regex == null) {
                 var pos: usize = 0;
                 while (pos + q.len <= text.len and s.matches.items.len < max_matches) {
                     const hit = findLiteral(text[pos..], q, case_sensitive) orelse break;
@@ -113,12 +141,10 @@ pub const Search = struct {
                     s.matches.append(gpa, .{ .row = row_id, .start_x = sx, .end_x = ex }) catch return;
                     pos = s_byte + 1;
                 }
-            } else {
+            } else if (regex.?.contains(text)) {
                 var pos: usize = 0;
-                const anchored_start = q[0] == '^';
                 while (pos <= text.len and s.matches.items.len < max_matches) {
-                    if (anchored_start and pos > 0) break;
-                    if (matchRegexAt(text, pos, q, case_sensitive)) |end_byte| {
+                    if (regex.?.matchAt(text, pos)) |end_byte| {
                         if (end_byte > pos) {
                             const sx = col_map.items[pos];
                             var ex = col_map.items[end_byte - 1] + 1;
@@ -133,7 +159,9 @@ pub const Search = struct {
                 }
             }
         }
+    }
 
+    fn pickNearest(s: *Search, focus_row: u64) void {
         if (s.matches.items.len == 0) return;
         if (s.direction == .backward) {
             var best: usize = s.matches.items.len - 1;
@@ -193,173 +221,29 @@ fn lowerBound(items: []const Match, row_id: u64) usize {
     return lo;
 }
 
-inline fn eqByte(a: u8, b: u8, case_sensitive: bool) bool {
-    if (case_sensitive) return a == b;
-    return std.ascii.toLower(a) == std.ascii.toLower(b);
-}
-
 fn findLiteral(haystack: []const u8, needle: []const u8, case_sensitive: bool) ?usize {
     if (case_sensitive) return std.mem.find(u8, haystack, needle);
     if (needle.len == 0) return 0;
-    if (needle.len > haystack.len) return null;
-    const first = std.ascii.toLower(needle[0]);
+    const first = rx.lower(rx.decode(needle, 0).cp);
     var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.toLower(haystack[i]) != first) continue;
-        var ok = true;
-        for (needle[1..], 1..) |nb, j| {
-            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(nb)) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return i;
+    // Folding keeps the UTF-8 length, so both sides advance together.
+    while (i + needle.len <= haystack.len) {
+        const h = rx.decode(haystack, i);
+        if (rx.lower(h.cp) == first and equalFolded(haystack[i..][0..needle.len], needle)) return i;
+        i += h.len;
     }
     return null;
 }
 
-const Atom = union(enum) {
-    any,
-    byte: u8,
-    class: struct { body: []const u8, negated: bool },
-    shorthand: u8,
-};
-
-fn matchAtom(text: []const u8, pos: usize, atom: Atom, case_sensitive: bool) ?usize {
-    if (pos >= text.len) return null;
-    const b = text[pos];
-    return switch (atom) {
-        .any => blk: {
-            const len = std.unicode.utf8ByteSequenceLength(b) catch 1;
-            break :blk @min(pos + len, text.len);
-        },
-        .byte => |target| if (eqByte(b, target, case_sensitive)) pos + 1 else null,
-        .shorthand => |kind| blk: {
-            const ok = switch (kind) {
-                'd' => std.ascii.isDigit(b),
-                'D' => !std.ascii.isDigit(b),
-                'w' => std.ascii.isAlphanumeric(b) or b == '_',
-                'W' => !(std.ascii.isAlphanumeric(b) or b == '_'),
-                's' => std.ascii.isWhitespace(b),
-                'S' => !std.ascii.isWhitespace(b),
-                else => eqByte(b, kind, case_sensitive),
-            };
-            break :blk if (ok) pos + 1 else null;
-        },
-        .class => |cl| blk: {
-            var matched = false;
-            var i: usize = 0;
-            const body = cl.body;
-            while (i < body.len) {
-                var lo = body[i];
-                if (lo == '\\' and i + 1 < body.len) {
-                    lo = body[i + 1];
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                if (i + 1 < body.len and body[i] == '-') {
-                    var hi = body[i + 1];
-                    if (hi == '\\' and i + 2 < body.len) {
-                        hi = body[i + 2];
-                        i += 3;
-                    } else {
-                        i += 2;
-                    }
-                    const cb = if (case_sensitive) b else std.ascii.toLower(b);
-                    const clo = if (case_sensitive) lo else std.ascii.toLower(lo);
-                    const chi = if (case_sensitive) hi else std.ascii.toLower(hi);
-                    if (cb >= clo and cb <= chi) matched = true;
-                } else {
-                    if (eqByte(b, lo, case_sensitive)) matched = true;
-                }
-            }
-            const ok = if (cl.negated) !matched else matched;
-            break :blk if (ok) pos + 1 else null;
-        },
-    };
-}
-
-pub fn matchRegexAt(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool) ?usize {
-    var p = pat;
-    if (p.len > 0 and p[0] == '^') {
-        if (pos != 0) return null;
-        p = p[1..];
+fn equalFolded(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    while (i < b.len) {
+        const x = rx.decode(a, i);
+        const y = rx.decode(b, i);
+        if (x.len != y.len or rx.lower(x.cp) != rx.lower(y.cp)) return false;
+        i += x.len;
     }
-    return matchHere(text, pos, p, case_sensitive);
-}
-
-fn matchHere(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool) ?usize {
-    if (pat.len == 0) return pos;
-    if (pat.len == 1 and pat[0] == '$') {
-        return if (pos == text.len) pos else null;
-    }
-    var atom: Atom = .{ .byte = pat[0] };
-    var rest_idx: usize = 1;
-    if (pat[0] == '\\' and pat.len >= 2) {
-        const esc = pat[1];
-        atom = switch (esc) {
-            'd', 'D', 'w', 'W', 's', 'S' => .{ .shorthand = esc },
-            else => .{ .byte = esc },
-        };
-        rest_idx = 2;
-    } else if (pat[0] == '.') {
-        atom = .any;
-    } else if (pat[0] == '[') {
-        var j: usize = 1;
-        var negated = false;
-        if (j < pat.len and pat[j] == '^') {
-            negated = true;
-            j += 1;
-        }
-        const body_start = j;
-        while (j < pat.len) : (j += 1) {
-            if (pat[j] == '\\' and j + 1 < pat.len) {
-                j += 1;
-                continue;
-            }
-            if (pat[j] == ']' and j > body_start) break;
-        }
-        if (j < pat.len and pat[j] == ']') {
-            atom = .{ .class = .{ .body = pat[body_start..j], .negated = negated } };
-            rest_idx = j + 1;
-        }
-    }
-
-    if (rest_idx < pat.len) {
-        const q = pat[rest_idx];
-        if (q == '*' or q == '+' or q == '?') {
-            const after = pat[rest_idx + 1 ..];
-            if (q == '?') {
-                if (matchAtom(text, pos, atom, case_sensitive)) |next_pos| {
-                    if (matchHere(text, next_pos, after, case_sensitive)) |end| return end;
-                }
-                return matchHere(text, pos, after, case_sensitive);
-            }
-            var cur = pos;
-            var ends: [256]usize = undefined;
-            var count: usize = 0;
-            if (q == '*') {
-                ends[count] = cur;
-                count += 1;
-            }
-            while (count < ends.len) {
-                const next_pos = matchAtom(text, cur, atom, case_sensitive) orelse break;
-                cur = next_pos;
-                ends[count] = cur;
-                count += 1;
-            }
-            // Greedy: try longest match first.
-            while (count > 0) {
-                count -= 1;
-                if (matchHere(text, ends[count], after, case_sensitive)) |end| return end;
-            }
-            return null;
-        }
-    }
-
-    const next_pos = matchAtom(text, pos, atom, case_sensitive) orelse return null;
-    return matchHere(text, next_pos, pat[rest_idx..], case_sensitive);
+    return true;
 }
 
 test "smart-case literal and regex search" {
@@ -400,9 +284,51 @@ test "smart-case literal and regex search" {
     try std.testing.expectEqual(Match{ .row = 3, .start_x = 7, .end_x = 11 }, s.matches.items[0]);
 
     // Character classes, negation, and shorthand escapes (\d, \w, \s)
-    try std.testing.expectEqual(@as(?usize, 8), matchRegexAt("JIRA-123 ok", 0, "[A-Z]+-[0-9]+", true));
-    try std.testing.expectEqual(@as(?usize, 5), matchRegexAt("hello world", 0, "[^ \t]+", true));
-    try std.testing.expectEqual(@as(?usize, 3), matchRegexAt("429 done", 0, "\\d+", true));
-    try std.testing.expectEqual(@as(?usize, 7), matchRegexAt("foo_bar!", 0, "\\w+", true));
-    try std.testing.expectEqual(@as(?usize, null), matchRegexAt("abc", 0, "\\d+", true));
+    try std.testing.expectEqual(@as(?usize, 8), (try Regex.compile("[A-Z]+-[0-9]+", true)).matchAt("JIRA-123 ok", 0));
+    try std.testing.expectEqual(@as(?usize, 5), (try Regex.compile("[^ \t]+", true)).matchAt("hello world", 0));
+    try std.testing.expectEqual(@as(?usize, 3), (try Regex.compile("\\d+", true)).matchAt("429 done", 0));
+    try std.testing.expectEqual(@as(?usize, 7), (try Regex.compile("\\w+", true)).matchAt("foo_bar!", 0));
+    try std.testing.expectEqual(@as(?usize, null), (try Regex.compile("\\d+", true)).matchAt("abc", 0));
+
+    // Regex over Cyrillic text maps back to the right columns.
+    try s.setQuery(gpa, "[а-яі]+$");
+    s.update(gpa, &t.main, 3);
+    try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
+    try std.testing.expectEqual(Match{ .row = 3, .start_x = 7, .end_x = 11 }, s.matches.items[0]);
+
+    // Alternation without other operators works as a regex when there is no literal match.
+    try s.setQuery(gpa, "(hello|error)");
+    s.update(gpa, &t.main, 3);
+    try std.testing.expectEqual(@as(usize, 2), s.matches.items.len);
+
+    // Brackets in code are found literally, also when the regex is invalid.
+    p.feed(&t, "\r\nf(a[0]) x.y(");
+    try s.setQuery(gpa, "a[0]");
+    s.update(gpa, &t.main, 4);
+    try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
+    try std.testing.expectEqual(@as(usize, 6), s.matches.items[0].end_x);
+    try s.setQuery(gpa, "x.y(");
+    s.update(gpa, &t.main, 4);
+    try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
+
+    // Smart case for Cyrillic, literal and regex.
+    const cases = [_]struct { q: []const u8, regex: bool = true, smart: bool = true, n: usize }{
+        .{ .q = "привіт", .n = 1 },
+        .{ .q = "Привіт", .n = 1 },
+        .{ .q = "ПРИВІТ", .n = 0 },
+        .{ .q = "привіт.світ", .n = 1 },
+        .{ .q = "привіт\\Wсвіт", .n = 1 },
+        .{ .q = "привіт", .smart = false, .n = 0 },
+        .{ .q = "Привіт", .smart = false, .n = 1 },
+        .{ .q = "привіт.світ", .regex = false, .n = 0 },
+        .{ .q = "(hello|error)", .regex = false, .n = 0 },
+        .{ .q = "x.y(", .regex = false, .n = 1 },
+    };
+    for (cases) |k| {
+        s.regex = k.regex;
+        s.smart_case = k.smart;
+        try s.setQuery(gpa, k.q);
+        s.update(gpa, &t.main, 4);
+        try std.testing.expectEqual(k.n, s.matches.items.len);
+    }
 }
