@@ -244,6 +244,22 @@ const App = struct {
         }
         if (fx.quit) _ = c.DestroyWindow(a.hwnd);
         if (fx.openUrl()) |uri| a.openLink(uri);
+        if (fx.hint_cmd) |hcmd| {
+            const arg = fx.hintArg();
+            var expanded: std.ArrayList([]const u8) = .empty;
+            defer expanded.deinit(a.gpa);
+            var used = false;
+            for (hcmd) |tok| {
+                if (std.mem.eql(u8, tok, "{}")) {
+                    expanded.append(a.gpa, arg) catch {};
+                    used = true;
+                } else {
+                    expanded.append(a.gpa, tok) catch {};
+                }
+            }
+            if (!used and arg.len > 0) expanded.append(a.gpa, arg) catch {};
+            if (expanded.items.len > 0) a.launch(expanded.items);
+        }
         if (fx.command) |argv| a.launch(argv);
         if (fx.redraw) a.redraw();
     }
@@ -490,7 +506,8 @@ const App = struct {
     }
 
     fn reloadFont(a: *App) void {
-        const f = Font.init(a.gpa, a.state.cfg.font_family, fontPixels(a.state.font_size, a.dpi)) catch return;
+        const cfg = a.state.cfg;
+        const f = Font.initEx(a.gpa, cfg.font_family, cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, fontPixels(a.state.font_size, a.dpi), cfg.font_offset_x, cfg.font_offset_y) catch return;
         a.font.deinit();
         a.font = f;
         a.renderer.clearAtlas();
@@ -616,7 +633,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const dpi = c.GetDpiForWindow(hwnd);
-    const font = try Font.init(gpa, cfg.font_family, fontPixels(cfg.font_size, dpi));
+    const font = try Font.initEx(gpa, cfg.font_family, cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, fontPixels(cfg.font_size, dpi), cfg.font_offset_x, cfg.font_offset_y);
     const pad_x = @divTrunc(cfg.pad_x * @as(i32, @intCast(dpi)), 96) * 2;
     const pad_y = @divTrunc(cfg.pad_y * @as(i32, @intCast(dpi)), 96) * 2;
     var rect: c.RECT = .{

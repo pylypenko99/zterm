@@ -73,6 +73,7 @@ pub const ShmGpu = struct {
     height: u32,
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
+    gamma_blending: bool = false,
     atlas: []align(std.heap.page_size_min) u8,
     slots: [3]Slot = @splat(.{}),
     last_slot: usize = 0,
@@ -117,6 +118,13 @@ pub const ShmGpu = struct {
         if (@abs(clamped - g.opacity) > 0.001 or opacity_cells != g.opacity_cells) {
             g.opacity = clamped;
             g.opacity_cells = opacity_cells;
+            for (&g.slots) |*s| s.valid = false;
+        }
+    }
+
+    pub fn setGammaBlending(g: *ShmGpu, enabled: bool) void {
+        if (enabled != g.gamma_blending) {
+            g.gamma_blending = enabled;
             for (&g.slots) |*s| s.valid = false;
         }
     }
@@ -336,6 +344,38 @@ pub const ShmGpu = struct {
         return ((dst * (255 - a) + src * a + 128) * 257) >> 16;
     }
 
+    const srgb_to_lin: [256]u16 = blk: {
+        @setEvalBranchQuota(10_000);
+        var t: [256]u16 = undefined;
+        t[0] = 0;
+        for (1..256) |i| {
+            const x: f64 = @as(f64, @floatFromInt(i)) / 255.0;
+            t[i] = @intFromFloat(@round(@exp(@log(x) * 2.2) * 65535.0));
+        }
+        break :blk t;
+    };
+
+    const lin_to_srgb: [4096]u8 = blk: {
+        @setEvalBranchQuota(50_000);
+        var t: [4096]u8 = undefined;
+        t[0] = 0;
+        for (1..4096) |i| {
+            const x: f64 = @as(f64, @floatFromInt(i)) / 4095.0;
+            t[i] = @intFromFloat(@round(@exp(@log(x) * (1.0 / 2.2)) * 255.0));
+        }
+        break :blk t;
+    };
+
+    pub fn blendChanGamma(dst: u32, src: u32, a: u32) u32 {
+        if (a == 0) return dst;
+        if (a >= 255) return src;
+        const dl: u64 = srgb_to_lin[@min(255, dst)];
+        const sl: u64 = srgb_to_lin[@min(255, src)];
+        const mix: u64 = (sl * a + dl * (255 - a) + 127) / 255;
+        const idx: usize = @intCast(@min(4095, (mix * 4095 + 32767) / 65535));
+        return lin_to_srgb[idx];
+    }
+
     fn blitImage(g: *const ShmGpu, pixels: [*]u32, fb_w: u32, sy0: u32, sy1: u32, im: DrawImage) void {
         _ = g;
         if (im.dst_w <= 0 or im.dst_h <= 0 or im.img_w == 0 or im.img_h == 0) return;
@@ -397,6 +437,25 @@ pub const ShmGpu = struct {
 
         switch (q.kind) {
             .solid => {
+                const qa: u32 = q.color[3];
+                if (!is_back and qa < 255) {
+                    if (qa == 0) return;
+                    var y: u32 = @intCast(y0);
+                    while (y < @as(u32, @intCast(y1))) : (y += 1) {
+                        const row_px = pixels[y * fb_w ..];
+                        var x: u32 = ux0;
+                        while (x < ux1) : (x += 1) {
+                            const d = row_px[x];
+                            const da = (d >> 24) & 0xff;
+                            const rr = blendChan((d >> 16) & 0xff, fg_r, qa);
+                            const rg = blendChan((d >> 8) & 0xff, fg_g, qa);
+                            const rb = blendChan(d & 0xff, fg_b, qa);
+                            const oa = if (da == 255) 255 else qa + ((da * (255 - qa) + 127) / 255);
+                            row_px[x] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
+                        }
+                    }
+                    return;
+                }
                 const translucent = bg_a < 255 and ((is_back and g.opacity_cells) or (fg_r == bg_col.r and fg_g == bg_col.g and fg_b == bg_col.b));
                 const fill = if (translucent)
                     (bg_a << 24) | (((fg_r * bg_a + 127) / 255) << 16) | (((fg_g * bg_a + 127) / 255) << 8) | ((fg_b * bg_a + 127) / 255)
@@ -419,7 +478,7 @@ pub const ShmGpu = struct {
                 const uy0_i: usize = @intCast(y0);
                 const au0: usize = @intCast(tu0);
                 const av0: usize = @intCast(v0);
-                if (bg_a == 255) {
+                if (bg_a == 255 and !g.gamma_blending) {
                     for (0..draw_h) |ry| {
                         const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
                         const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
@@ -441,6 +500,7 @@ pub const ShmGpu = struct {
                         }
                     }
                 } else {
+                    const use_gamma = g.gamma_blending;
                     for (0..draw_h) |ry| {
                         const dst = pixels[(uy0_i + ry) * fb_w + ux0_i ..][0..draw_w];
                         const src = g.atlas[((av0 + ry) * atlas_size + au0) * 4 ..][0 .. draw_w * 4];
@@ -456,9 +516,9 @@ pub const ShmGpu = struct {
                                 const d = dst[rx];
                                 const da = (d >> 24) & 0xff;
                                 const amax = @max(ar, @max(ag, ab));
-                                const rr = blendChan((d >> 16) & 0xff, fg_r, ar);
-                                const rg = blendChan((d >> 8) & 0xff, fg_g, ag);
-                                const rb = blendChan(d & 0xff, fg_b, ab);
+                                const rr = if (use_gamma) blendChanGamma((d >> 16) & 0xff, fg_r, ar) else blendChan((d >> 16) & 0xff, fg_r, ar);
+                                const rg = if (use_gamma) blendChanGamma((d >> 8) & 0xff, fg_g, ag) else blendChan((d >> 8) & 0xff, fg_g, ag);
+                                const rb = if (use_gamma) blendChanGamma(d & 0xff, fg_b, ab) else blendChan(d & 0xff, fg_b, ab);
                                 const oa = if (da == 255) 255 else amax + ((da * (255 - amax) + 127) / 255);
                                 dst[rx] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
                             }
@@ -488,9 +548,9 @@ pub const ShmGpu = struct {
                         } else {
                             const d = row_px[ux];
                             const da = (d >> 24) & 0xff;
-                            const rr = blendChan((d >> 16) & 0xff, sr, sa);
-                            const rg = blendChan((d >> 8) & 0xff, sg, sa);
-                            const rb = blendChan(d & 0xff, sb, sa);
+                            const rr = if (g.gamma_blending) blendChanGamma((d >> 16) & 0xff, sr, sa) else blendChan((d >> 16) & 0xff, sr, sa);
+                            const rg = if (g.gamma_blending) blendChanGamma((d >> 8) & 0xff, sg, sa) else blendChan((d >> 8) & 0xff, sg, sa);
+                            const rb = if (g.gamma_blending) blendChanGamma(d & 0xff, sb, sa) else blendChan(d & 0xff, sb, sa);
                             const oa = sa + ((da * (255 - sa) + 127) / 255);
                             row_px[ux] = (oa << 24) | (rr << 16) | (rg << 8) | rb;
                         }
@@ -542,3 +602,34 @@ pub const ShmGpu = struct {
         }
     }
 };
+
+test "gamma-correct blending matches expected sRGB mid-tone" {
+    try std.testing.expectEqual(@as(u32, 0), ShmGpu.blendChanGamma(0, 255, 0));
+    try std.testing.expectEqual(@as(u32, 255), ShmGpu.blendChanGamma(0, 255, 255));
+    const mid = ShmGpu.blendChanGamma(0, 255, 128);
+    try std.testing.expect(mid >= 182 and mid <= 190);
+}
+
+test "translucent solid front quad blends over background" {
+    var pixels: [16]u32 = @splat(0xff181818);
+    const dummy: ShmGpu = .{
+        .gpa = std.testing.allocator,
+        .shm = undefined,
+        .width = 4,
+        .height = 4,
+        .atlas = &.{},
+    };
+    const q: Quad = .{ .x = 0, .y = 0, .w = 4, .h = 4, .kind = .solid, .color = .{ 255, 255, 255, 96 } };
+    dummy.blitQuad(&pixels, 4, 0, 4, q, .{ .r = 0x18, .g = 0x18, .b = 0x18 }, 255, false);
+    for (pixels) |px| {
+        const a = (px >> 24) & 0xff;
+        const r = (px >> 16) & 0xff;
+        const g = (px >> 8) & 0xff;
+        const b = px & 0xff;
+        try std.testing.expectEqual(@as(u32, 0xff), a);
+        try std.testing.expect(r > 0x18 and r < 0xff);
+        try std.testing.expectEqual(r, g);
+        try std.testing.expectEqual(r, b);
+        try std.testing.expect(r >= 105 and r <= 116);
+    }
+}

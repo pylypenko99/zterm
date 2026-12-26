@@ -67,6 +67,13 @@ pub const LinuxGpu = union(enum) {
         }
     }
 
+    pub fn setGammaBlending(g: *LinuxGpu, enabled: bool) void {
+        switch (g.*) {
+            .shm => |*s| s.setGammaBlending(enabled),
+            .egl => |*e| e.setGammaBlending(enabled),
+        }
+    }
+
     pub fn resize(g: *LinuxGpu, w: u32, h: u32) !void {
         switch (g.*) {
             .shm => |*s| try s.resize(w, h),

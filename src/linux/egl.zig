@@ -56,6 +56,7 @@ const quad_vs =
 const quad_fs =
     \\precision mediump float;
     \\uniform sampler2D uAtlas;
+    \\uniform float uGamma;
     \\varying vec2 vUv;
     \\varying vec4 vCol;
     \\varying vec2 vMeta;
@@ -69,6 +70,10 @@ const quad_fs =
     \\        // LCD/gray glyph coverage
     \\        vec3 cov = texture2D(uAtlas, vUv).rgb;
     \\        float a = max(cov.r, max(cov.g, cov.b)) * vCol.a;
+    \\        if (uGamma > 0.5) {
+    \\            float lum = dot(vCol.rgb, vec3(0.299, 0.587, 0.114));
+    \\            a = pow(clamp(a, 0.0, 1.0), mix(0.65, 1.0, lum * 0.5));
+    \\        }
     \\        gl_FragColor = vec4(vCol.rgb * a, a);
     \\    } else if (k < 3.5) {
     \\        // dashed / curly fallback
@@ -148,11 +153,13 @@ pub const EglGpu = struct {
     height: u32,
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
+    gamma_blending: bool = false,
     pending_damage: std.ArrayList(shm.DamageRect) = .empty,
 
     quad_prog: c.GLuint,
     quad_inv: c.GLint,
     quad_atlas_loc: c.GLint,
+    quad_gamma_loc: c.GLint,
     a_pos: c.GLint,
     a_uv: c.GLint,
     a_col: c.GLint,
@@ -237,6 +244,7 @@ pub const EglGpu = struct {
             .quad_prog = qprog,
             .quad_inv = c.glGetUniformLocation(qprog, "uInvSize"),
             .quad_atlas_loc = c.glGetUniformLocation(qprog, "uAtlas"),
+            .quad_gamma_loc = c.glGetUniformLocation(qprog, "uGamma"),
             .a_pos = c.glGetAttribLocation(qprog, "aPos"),
             .a_uv = c.glGetAttribLocation(qprog, "aUv"),
             .a_col = c.glGetAttribLocation(qprog, "aCol"),
@@ -271,6 +279,10 @@ pub const EglGpu = struct {
     pub fn setOpacity(g: *EglGpu, opacity: f32, opacity_cells: bool) void {
         g.opacity = std.math.clamp(opacity, 0.0, 1.0);
         g.opacity_cells = opacity_cells;
+    }
+
+    pub fn setGammaBlending(g: *EglGpu, enabled: bool) void {
+        g.gamma_blending = enabled;
     }
 
     pub fn resize(g: *EglGpu, w: u32, h: u32) !void {
@@ -319,6 +331,7 @@ pub const EglGpu = struct {
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glBindTexture(c.GL_TEXTURE_2D, g.atlas_tex);
         c.glUniform1i(g.quad_atlas_loc, 0);
+        c.glUniform1f(g.quad_gamma_loc, if (g.gamma_blending) 1.0 else 0.0);
         c.glBindBuffer(c.GL_ARRAY_BUFFER, g.vbo);
         const bytes = std.mem.sliceAsBytes(g.verts.items);
         c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(bytes.len), bytes.ptr, c.GL_STREAM_DRAW);

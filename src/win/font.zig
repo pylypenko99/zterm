@@ -24,6 +24,19 @@ pub const Font = struct {
 
     /// `px` is the em size in physical pixels.
     pub fn init(gpa: std.mem.Allocator, name: []const u8, px: f32) !Font {
+        return initEx(gpa, name, null, null, null, px, 0, 0);
+    }
+
+    pub fn initEx(
+        gpa: std.mem.Allocator,
+        name: []const u8,
+        bold: ?[]const u8,
+        italic: ?[]const u8,
+        bold_italic: ?[]const u8,
+        px: f32,
+        offset_x: i32,
+        offset_y: i32,
+    ) !Font {
         const family = try std.unicode.utf8ToUtf16LeAllocZ(gpa, name);
         errdefer gpa.free(family);
         var raw: [*c]c.IUnknown = null;
@@ -32,8 +45,9 @@ pub const Font = struct {
         const v = f.factory.*.lpVtbl;
         try com.check(v.*.GetSystemFontFallback.?(f.factory, &f.fallback));
         try com.check(v.*.GetSystemFontCollection.?(f.factory, &f.collection, 0));
-        for (&f.faces, 0..) |*face, i| face.* = try f.loadFace(@enumFromInt(i));
-        f.measure();
+        const overrides = [4]?[]const u8{ null, bold, italic, bold_italic };
+        for (&f.faces, 0..) |*face, i| face.* = try f.loadFace(@enumFromInt(i), overrides[i]);
+        f.measure(offset_x, offset_y);
         return f;
     }
 
@@ -53,12 +67,23 @@ pub const Font = struct {
         return if (s == .italic or s == .bold_italic) c.DWRITE_FONT_STYLE_ITALIC else c.DWRITE_FONT_STYLE_NORMAL;
     }
 
-    fn loadFace(f: *Font, s: Style) ![*c]c.IDWriteFontFace {
+    fn loadFace(f: *Font, s: Style, override_utf8: ?[]const u8) ![*c]c.IDWriteFontFace {
         var index: c.UINT32 = 0;
         var exists: c.WINBOOL = 0;
         const v = f.collection.*.lpVtbl;
-        const names = [_][*:0]const u16{ f.family.ptr, std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), std.unicode.utf8ToUtf16LeStringLiteral("Courier New") };
-        for (names) |name| {
+        const ov_w: ?[:0]u16 = if (override_utf8) |o|
+            (if (o.len > 0) std.unicode.utf8ToUtf16LeAllocZ(f.gpa, o) catch null else null)
+        else
+            null;
+        defer if (ov_w) |ow| f.gpa.free(ow);
+        const names = [_]?[*:0]const u16{
+            if (ov_w) |ow| ow.ptr else null,
+            f.family.ptr,
+            std.unicode.utf8ToUtf16LeStringLiteral("Consolas"),
+            std.unicode.utf8ToUtf16LeStringLiteral("Courier New"),
+        };
+        for (names) |maybe_name| {
+            const name = maybe_name orelse continue;
             try com.check(v.*.FindFamilyName.?(f.collection, name, &index, &exists));
             if (exists != 0) break;
         }
@@ -74,7 +99,7 @@ pub const Font = struct {
         return face;
     }
 
-    fn measure(f: *Font) void {
+    fn measure(f: *Font, offset_x: i32, offset_y: i32) void {
         const face = f.faces[0];
         var m: c.DWRITE_FONT_METRICS = undefined;
         face.*.lpVtbl.*.GetMetrics.?(face, &m);
@@ -83,9 +108,11 @@ pub const Font = struct {
         const desc = @as(f32, @floatFromInt(m.descent)) * scale;
         const gap = @as(f32, @floatFromInt(m.lineGap)) * scale;
         const adv = f.advance(face, 'M', f.em);
-        f.cell_w = @max(1, @as(u32, @round(adv)));
-        f.cell_h = @max(1, @as(u32, @ceil(asc + desc + gap)));
-        f.baseline = @round(asc + gap / 2);
+        const base_cw: i32 = @max(1, @as(i32, @round(adv)));
+        const base_ch: i32 = @max(1, @as(i32, @ceil(asc + desc + gap)));
+        f.cell_w = @intCast(@max(1, base_cw + offset_x));
+        f.cell_h = @intCast(@max(1, base_ch + offset_y));
+        f.baseline = @max(1, @as(i32, @round(asc + gap / 2)) + @divTrunc(offset_y, 2));
         f.line_h = @max(1, @as(u32, @round(@as(f32, @floatFromInt(m.underlineThickness)) * scale)));
         f.underline_y = f.baseline - @as(i32, @round(@as(f32, @floatFromInt(m.underlinePosition)) * scale));
         f.underline_y = @min(f.underline_y, @as(i32, @intCast(f.cell_h)) - @as(i32, @intCast(f.line_h)));

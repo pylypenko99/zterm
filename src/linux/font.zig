@@ -16,8 +16,22 @@ const CachedBitmap = struct {
     data: []u8,
 };
 
+pub const FontSpec = struct {
+    normal: []const u8,
+    bold: ?[]const u8 = null,
+    italic: ?[]const u8 = null,
+    bold_italic: ?[]const u8 = null,
+    offset_x: i32 = 0,
+    offset_y: i32 = 0,
+};
+
 const CacheKey = struct {
     family: []u8,
+    bold: []const u8,
+    italic: []const u8,
+    bold_italic: []const u8,
+    offset_x: i32,
+    offset_y: i32,
     px_i32: i32,
 };
 
@@ -25,23 +39,42 @@ const CacheKeyCtx = struct {
     pub fn hash(_: CacheKeyCtx, k: CacheKey) u64 {
         var h = std.hash.Wyhash.init(0x517cc1b727220a95);
         h.update(k.family);
+        h.update(&.{0});
+        h.update(k.bold);
+        h.update(&.{0});
+        h.update(k.italic);
+        h.update(&.{0});
+        h.update(k.bold_italic);
+        h.update(std.mem.asBytes(&k.offset_x));
+        h.update(std.mem.asBytes(&k.offset_y));
         h.update(std.mem.asBytes(&k.px_i32));
         return h.final();
     }
     pub fn eql(_: CacheKeyCtx, a: CacheKey, b: CacheKey) bool {
-        return a.px_i32 == b.px_i32 and std.mem.eql(u8, a.family, b.family);
+        return a.px_i32 == b.px_i32 and
+            a.offset_x == b.offset_x and
+            a.offset_y == b.offset_y and
+            std.mem.eql(u8, a.family, b.family) and
+            std.mem.eql(u8, a.bold, b.bold) and
+            std.mem.eql(u8, a.italic, b.italic) and
+            std.mem.eql(u8, a.bold_italic, b.bold_italic);
     }
 };
 
 pub const SharedFont = struct {
     cache: *FontCache,
     family: [:0]u8,
+    style_families: [4]?[:0]u8 = @splat(null),
+    offset_x: i32 = 0,
+    offset_y: i32 = 0,
     px_i32: i32,
     pixel_size: f32,
     faces: [4]c.FT_Face,
     hb_fonts: [4]?*c.hb_font_t = @splat(null),
     hb_buf: ?*c.hb_buffer_t = null,
     fallbacks: std.StringHashMapUnmanaged(c.FT_Face) = .empty,
+    /// Non-owning cached pointer to a color emoji face owned by `fallbacks`.
+    emoji_face: ?c.FT_Face = null,
     ascii_bitmaps: [4][128]?CachedBitmap = @splat(@splat(null)),
     bitmaps: std.AutoHashMapUnmanaged(u64, CachedBitmap) = .empty,
     refcount: usize = 1,
@@ -78,7 +111,8 @@ pub const SharedFont = struct {
         var it = sf.fallbacks.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.* != null) _ = c.FT_Done_Face(e.value_ptr.*);
-            gpa.free(e.key_ptr.*);
+            const k = e.key_ptr.*;
+            gpa.free(k.ptr[0 .. k.len + 1]);
         }
         sf.fallbacks.deinit(gpa);
         for (sf.faces, 0..) |face, i| {
@@ -91,6 +125,9 @@ pub const SharedFont = struct {
             if (!dup) _ = c.FT_Done_Face(face);
         }
         sf.scratch.deinit(gpa);
+        for (sf.style_families) |maybe_sf| {
+            if (maybe_sf) |s| gpa.free(s);
+        }
         gpa.free(sf.family);
         gpa.destroy(sf);
     }
@@ -119,14 +156,18 @@ pub const SharedFont = struct {
         }
     }
 
-    fn matchFont(gpa: std.mem.Allocator, family: [:0]const u8, style: Style, cp: ?u21) ![:0]u8 {
+    fn matchFont(gpa: std.mem.Allocator, family: [:0]const u8, style: Style, cp: ?u21, prefer_color: bool) ![:0]u8 {
         const pat = c.FcPatternCreate() orelse return error.FontConfig;
         defer c.FcPatternDestroy(pat);
         _ = c.FcPatternAddString(pat, c.FC_FAMILY, @ptrCast(family.ptr));
-        const weight: c_int = if (style == .bold or style == .bold_italic) c.FC_WEIGHT_BOLD else c.FC_WEIGHT_REGULAR;
-        const slant: c_int = if (style == .italic or style == .bold_italic) c.FC_SLANT_ITALIC else c.FC_SLANT_ROMAN;
-        _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, weight);
-        _ = c.FcPatternAddInteger(pat, c.FC_SLANT, slant);
+        if (prefer_color) {
+            _ = c.FcPatternAddBool(pat, c.FC_COLOR, c.FcTrue);
+        } else {
+            const weight: c_int = if (style == .bold or style == .bold_italic) c.FC_WEIGHT_BOLD else c.FC_WEIGHT_REGULAR;
+            const slant: c_int = if (style == .italic or style == .bold_italic) c.FC_SLANT_ITALIC else c.FC_SLANT_ROMAN;
+            _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, weight);
+            _ = c.FcPatternAddInteger(pat, c.FC_SLANT, slant);
+        }
         _ = c.FcPatternAddDouble(pat, c.FC_PIXEL_SIZE, 16.0);
         if (cp) |code| {
             const cs = c.FcCharSetCreate() orelse return error.FontConfig;
@@ -144,9 +185,8 @@ pub const SharedFont = struct {
         return gpa.dupeSentinel(u8, std.mem.span(@as([*:0]const u8, @ptrCast(file))), 0);
     }
 
-    fn fallbackFace(sf: *SharedFont, cp: u21, style: Style) ?c.FT_Face {
+    fn openFallbackPath(sf: *SharedFont, path: [:0]u8) ?c.FT_Face {
         const gpa = sf.cache.gpa;
-        const path = matchFont(gpa, sf.family, style, cp) catch return null;
         if (sf.fallbacks.get(path)) |cached| {
             gpa.free(path);
             return cached;
@@ -162,6 +202,23 @@ pub const SharedFont = struct {
             gpa.free(path);
             return null;
         };
+        return face;
+    }
+
+    fn fallbackFace(sf: *SharedFont, cp: u21, style: Style) ?c.FT_Face {
+        const gpa = sf.cache.gpa;
+        const path = matchFont(gpa, sf.family, style, cp, false) catch return null;
+        return sf.openFallbackPath(path);
+    }
+
+    fn colorEmojiFace(sf: *SharedFont, cp: u21) ?c.FT_Face {
+        if (sf.emoji_face) |ef| {
+            if (c.FT_Get_Char_Index(ef, cp) != 0) return ef;
+        }
+        const path = matchFont(sf.cache.gpa, "emoji", .regular, cp, true) catch return null;
+        const face = sf.openFallbackPath(path) orelse return null;
+        if ((face.*.face_flags & c.FT_FACE_FLAG_COLOR) == 0 or c.FT_Get_Char_Index(face, cp) == 0) return null;
+        if (sf.emoji_face == null) sf.emoji_face = face;
         return face;
     }
 
@@ -224,11 +281,21 @@ pub const SharedFont = struct {
                         }
                     }
                     if (cnt == 0) cnt = 1;
+                    var ar = sr / cnt;
+                    var ag = sg / cnt;
+                    var ab = sb / cnt;
+                    const aa = sa / cnt;
+                    // FreeType BGRA bitmaps are premultiplied; shm and egl blend straight RGBA.
+                    if (aa > 0 and aa < 255) {
+                        ar = @min(255, (ar * 255 + aa / 2) / aa);
+                        ag = @min(255, (ag * 255 + aa / 2) / aa);
+                        ab = @min(255, (ab * 255 + aa / 2) / aa);
+                    }
                     const di = (dy * dst_w + dx) * 4;
-                    sf.scratch.items[di] = @intCast(sr / cnt);
-                    sf.scratch.items[di + 1] = @intCast(sg / cnt);
-                    sf.scratch.items[di + 2] = @intCast(sb / cnt);
-                    sf.scratch.items[di + 3] = @intCast(sa / cnt);
+                    sf.scratch.items[di] = @intCast(ar);
+                    sf.scratch.items[di + 1] = @intCast(ag);
+                    sf.scratch.items[di + 2] = @intCast(ab);
+                    sf.scratch.items[di + 3] = @intCast(aa);
                 }
             }
             const x_off: i32 = @divTrunc(@as(i32, @intCast(max_w)) - @as(i32, @intCast(dst_w)), 2);
@@ -280,7 +347,8 @@ pub const SharedFont = struct {
     fn ensureStyleFace(sf: *SharedFont, style: Style) c.FT_Face {
         const i = @backingInt(style);
         if (sf.faces[i] != null) return sf.faces[i];
-        const path = SharedFont.matchFont(sf.cache.gpa, sf.family, style, null) catch null;
+        const fam: [:0]const u8 = sf.style_families[i] orelse sf.family;
+        const path = SharedFont.matchFont(sf.cache.gpa, fam, style, null, false) catch null;
         if (path) |p| {
             defer sf.cache.gpa.free(p);
             var face: c.FT_Face = null;
@@ -310,8 +378,18 @@ pub const SharedFont = struct {
                 return .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h, .color = cb.color, .data = cb.data };
             }
         }
-        var face = sf.ensureStyleFace(style);
-        var gid = c.FT_Get_Char_Index(face, cp);
+        var face: c.FT_Face = null;
+        var gid: u32 = 0;
+        if (color_emoji and isEmojiPresentation(cp)) {
+            if (sf.colorEmojiFace(cp)) |ef| {
+                face = ef;
+                gid = c.FT_Get_Char_Index(ef, cp);
+            }
+        }
+        if (gid == 0) {
+            face = sf.ensureStyleFace(style);
+            gid = c.FT_Get_Char_Index(face, cp);
+        }
         if (gid == 0) {
             if (sf.fallbackFace(cp, style)) |fb| {
                 face = fb;
@@ -442,21 +520,45 @@ pub const FontCache = struct {
     }
 
     pub fn acquire(fc: *FontCache, family: []const u8, pixel_size: f32) !*SharedFont {
+        return fc.acquireSpec(.{ .normal = family }, pixel_size);
+    }
+
+    pub fn acquireSpec(fc: *FontCache, spec: FontSpec, pixel_size: f32) !*SharedFont {
         const px = @max(6.0, pixel_size);
         const px_i32: i32 = @intFromFloat(@round(px * 4.0));
-        const lookup: CacheKey = .{ .family = @constCast(family), .px_i32 = px_i32 };
+        const lookup: CacheKey = .{
+            .family = @constCast(spec.normal),
+            .bold = spec.bold orelse "",
+            .italic = spec.italic orelse "",
+            .bold_italic = spec.bold_italic orelse "",
+            .offset_x = spec.offset_x,
+            .offset_y = spec.offset_y,
+            .px_i32 = px_i32,
+        };
         if (fc.map.get(lookup)) |sf| {
             sf.refcount += 1;
             return sf;
         }
 
-        const fam_z = try fc.gpa.dupeSentinel(u8, family, 0);
+        const fam_z = try fc.gpa.dupeSentinel(u8, spec.normal, 0);
         errdefer fc.gpa.free(fam_z);
+
+        var style_fams: [4]?[:0]u8 = @splat(null);
+        errdefer for (style_fams) |ms| if (ms) |s| fc.gpa.free(s);
+        if (spec.bold) |b| if (b.len > 0) {
+            style_fams[@backingInt(Style.bold)] = try fc.gpa.dupeSentinel(u8, b, 0);
+        };
+        if (spec.italic) |it_f| if (it_f.len > 0) {
+            style_fams[@backingInt(Style.italic)] = try fc.gpa.dupeSentinel(u8, it_f, 0);
+        };
+        if (spec.bold_italic) |bi| if (bi.len > 0) {
+            style_fams[@backingInt(Style.bold_italic)] = try fc.gpa.dupeSentinel(u8, bi, 0);
+        };
 
         var faces: [4]c.FT_Face = @splat(null);
         var hb_fonts: [4]?*c.hb_font_t = @splat(null);
         // Load only Regular face eagerly; Bold/Italic/BoldItalic load lazily on first use (cuts startup FcFontMatch by 75%).
-        const path0 = SharedFont.matchFont(fc.gpa, fam_z, .regular, null) catch null;
+        const path0 = SharedFont.matchFont(fc.gpa, fam_z, .regular, null, false) catch null;
         if (path0) |p| {
             defer fc.gpa.free(p);
             var face: c.FT_Face = null;
@@ -471,19 +573,25 @@ pub const FontCache = struct {
         const base = faces[0].*.size.*.metrics;
         const ascent: i32 = @intCast(@max(1, @divTrunc(base.ascender + 32, 64)));
         const descent: i32 = @intCast(@max(1, @divTrunc(-base.descender + 32, 64)));
-        const cell_h: u32 = @intCast(@max(ascent + descent, @divTrunc(base.height + 32, 64)));
+        const base_ch: i32 = @intCast(@max(ascent + descent, @divTrunc(base.height + 32, 64)));
+        const cell_h: u32 = @intCast(@max(1, base_ch + spec.offset_y));
 
-        var cell_w: u32 = @max(1, @as(u32, @intFromFloat(@round(px * 0.6))));
+        var base_cw: i32 = @max(1, @as(i32, @intFromFloat(@round(px * 0.6))));
         if (c.FT_Load_Char(faces[0], 'M', c.FT_LOAD_DEFAULT) == 0) {
             const adv = @divTrunc(faces[0].*.glyph.*.advance.x + 32, 64);
-            if (adv > 0) cell_w = @intCast(adv);
+            if (adv > 0) base_cw = @intCast(adv);
         }
+        const cell_w: u32 = @intCast(@max(1, base_cw + spec.offset_x));
         const line_h: u32 = @max(1, cell_h / 16);
+        const baseline: i32 = @max(1, ascent + @divTrunc(spec.offset_y, 2));
 
         const sf = try fc.gpa.create(SharedFont);
         sf.* = .{
             .cache = fc,
             .family = fam_z,
+            .style_families = style_fams,
+            .offset_x = spec.offset_x,
+            .offset_y = spec.offset_y,
             .px_i32 = px_i32,
             .pixel_size = px,
             .faces = faces,
@@ -491,13 +599,22 @@ pub const FontCache = struct {
             .hb_buf = c.hb_buffer_create(),
             .cell_w = cell_w,
             .cell_h = cell_h,
-            .baseline = ascent,
-            .underline_y = @min(@as(i32, @intCast(cell_h -| line_h)), ascent + @max(1, @divTrunc(descent, 2))),
-            .strike_y = @divTrunc(ascent * 2, 3),
+            .baseline = baseline,
+            .underline_y = @min(@as(i32, @intCast(cell_h -| line_h)), baseline + @max(1, @divTrunc(descent, 2))),
+            .strike_y = @divTrunc(baseline * 2, 3),
             .line_h = line_h,
             .max_cached_glyphs = if (fc.enabled) fc.max_cached_glyphs else 0,
         };
-        try fc.map.put(fc.gpa, .{ .family = fam_z, .px_i32 = px_i32 }, sf);
+        const key: CacheKey = .{
+            .family = fam_z,
+            .bold = if (style_fams[@backingInt(Style.bold)]) |s| s else "",
+            .italic = if (style_fams[@backingInt(Style.italic)]) |s| s else "",
+            .bold_italic = if (style_fams[@backingInt(Style.bold_italic)]) |s| s else "",
+            .offset_x = spec.offset_x,
+            .offset_y = spec.offset_y,
+            .px_i32 = px_i32,
+        };
+        try fc.map.put(fc.gpa, key, sf);
         return sf;
     }
 
@@ -514,7 +631,15 @@ pub const FontCache = struct {
             if (v.*.refcount == 0) idle += 1;
         }
         if (!fc.enabled or idle > fc.max_idle_fonts) {
-            const key: CacheKey = .{ .family = sf.family, .px_i32 = sf.px_i32 };
+            const key: CacheKey = .{
+                .family = sf.family,
+                .bold = if (sf.style_families[@backingInt(Style.bold)]) |s| s else "",
+                .italic = if (sf.style_families[@backingInt(Style.italic)]) |s| s else "",
+                .bold_italic = if (sf.style_families[@backingInt(Style.bold_italic)]) |s| s else "",
+                .offset_x = sf.offset_x,
+                .offset_y = sf.offset_y,
+                .px_i32 = sf.px_i32,
+            };
             _ = fc.map.remove(key);
             sf.deinit();
         }
@@ -539,7 +664,11 @@ pub const Font = struct {
     }
 
     pub fn acquireEx(cache: *FontCache, family: []const u8, pixel_size: f32, ligatures: bool, color_emoji: bool) !Font {
-        const sf = try cache.acquire(family, pixel_size);
+        return acquireSpec(cache, .{ .normal = family }, pixel_size, ligatures, color_emoji);
+    }
+
+    pub fn acquireSpec(cache: *FontCache, spec: FontSpec, pixel_size: f32, ligatures: bool, color_emoji: bool) !Font {
+        const sf = try cache.acquireSpec(spec, pixel_size);
         return .{
             .cache = cache,
             .shared = sf,
@@ -574,3 +703,110 @@ pub const Font = struct {
         return f.shared.shapeRun(cps, style, col_offset, f.ligatures, out);
     }
 };
+
+/// Returns true for Unicode emoji codepoints that should prefer a color emoji font.
+pub fn isEmojiPresentation(cp: u21) bool {
+    if (cp >= 0x1f000 and cp <= 0x1faff) return true;
+    return switch (cp) {
+        0x231a...0x231b,
+        0x23e9...0x23ec,
+        0x23f0,
+        0x23f3,
+        0x25fd...0x25fe,
+        0x2614...0x2615,
+        0x2648...0x2653,
+        0x267f,
+        0x2693,
+        0x26a1,
+        0x26aa...0x26ab,
+        0x26bd...0x26be,
+        0x26c4...0x26c5,
+        0x26ce,
+        0x26d4,
+        0x26ea,
+        0x26f2...0x26f3,
+        0x26f5,
+        0x26fa,
+        0x26fd,
+        0x2705,
+        0x270a...0x270b,
+        0x2728,
+        0x274c,
+        0x274e,
+        0x2753...0x2755,
+        0x2757,
+        0x2795...0x2797,
+        0x27b0,
+        0x27bf,
+        0x2b1b...0x2b1c,
+        0x2b50,
+        0x2b55,
+        => true,
+        else => false,
+    };
+}
+
+test "isEmojiPresentation distinguishes emoji from text and box drawing" {
+    try std.testing.expect(isEmojiPresentation(0x1f600)); // 😀
+    try std.testing.expect(isEmojiPresentation(0x26a1)); // ⚡
+    try std.testing.expect(isEmojiPresentation(0x2705)); // ✅
+    try std.testing.expect(!isEmojiPresentation('A'));
+    try std.testing.expect(!isEmojiPresentation('Ж'));
+    try std.testing.expect(!isEmojiPresentation(0x2500)); // ─
+    try std.testing.expect(!isEmojiPresentation(0x2192)); // →
+    try std.testing.expect(!isEmojiPresentation('世'));
+}
+
+test "color emoji rasterize from color font when installed" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+
+    var font = try Font.acquireEx(&fc, "monospace", 16.0, true, true);
+    defer font.deinit();
+
+    const a_bm = (try font.rasterize('A', .regular, 1)).?;
+    try std.testing.expect(!a_bm.color);
+    if (try font.rasterize(0x2500, .regular, 1)) |box_bm| {
+        try std.testing.expect(!box_bm.color);
+    }
+
+    if (font.shared.colorEmojiFace(0x1f600) != null) {
+        for ([_]u21{ 0x1f600, 0x26a1, 0x2705 }) |cp| {
+            const bm = (try font.rasterize(cp, .regular, 2)).?;
+            try std.testing.expect(bm.color);
+            try std.testing.expect(bm.w > 0 and bm.h > 0);
+        }
+
+        var mono_font = try Font.acquireEx(&fc, "monospace", 16.0, true, false);
+        defer mono_font.deinit();
+        if (try mono_font.rasterize(0x1f600, .regular, 2)) |mbm| {
+            try std.testing.expect(!mbm.color);
+        }
+    }
+}
+
+test "FontSpec applies bold/italic overrides and cell offset cleanly" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+
+    var base = try Font.acquireSpec(&fc, .{ .normal = "monospace" }, 16.0, true, true);
+    defer base.deinit();
+
+    var off = try Font.acquireSpec(&fc, .{
+        .normal = "monospace",
+        .bold = "sans-serif",
+        .italic = "serif",
+        .bold_italic = "monospace",
+        .offset_x = 2,
+        .offset_y = 4,
+    }, 16.0, true, true);
+    defer off.deinit();
+
+    try std.testing.expectEqual(base.cell_w + 2, off.cell_w);
+    try std.testing.expectEqual(base.cell_h + 4, off.cell_h);
+    try std.testing.expectEqual(base.baseline + 2, off.baseline);
+    try std.testing.expect((try off.rasterize('B', .bold, 1)) != null);
+    try std.testing.expect((try off.rasterize('I', .italic, 1)) != null);
+}

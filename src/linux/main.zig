@@ -20,10 +20,82 @@ fn parseRenderer(s: []const u8) ?config.RendererMode {
     return null;
 }
 
+const usage_text =
+    \\Usage: zterm [OPTIONS] [-- COMMAND...]
+    \\       zterm init-config [--force] [--config=PATH]
+    \\       zterm msg [--socket=PATH] <COMMAND> [ARGS...]
+    \\
+    \\Options:
+    \\  -h, --help                   Show this help message and exit
+    \\  -v, --version                Print version and exit
+    \\      --config=PATH            Use a specific configuration file
+    \\      --init-config[=PATH]     Generate full documented config file and exit
+    \\      --force                  Overwrite existing file with init-config
+    \\      --shell=PATH             Override default shell executable
+    \\      --opacity=FLOAT          Background opacity (0.0..1.0)
+    \\      --opacity-cells          Apply opacity to non-default cell backgrounds
+    \\      --blur                   Enable Wayland background blur
+    \\      --renderer=MODE          Renderer backend: shm, gpu, or auto
+    \\      --theme=THEME            Initial theme: dark or light
+    \\  -W, --window-size-chars=CxL  Initial window size (e.g. 100x30)
+    \\      --history=N              Scrollback history line count
+    \\      --latency-log            Log key-to-screen latency samples to stderr
+    \\      --restore-session[=PATH] Restore tabs/splits/cwds from session file
+    \\      --session=PATH           Override session file path
+    \\      --server[=SOCKET]        Run as background daemon
+    \\      --client[=SOCKET]        Open a new window via running server
+    \\  -e, --                       Execute remaining arguments as command
+    \\
+;
+
+fn printInitConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, sys: config.System, target: ?[]const u8, force: bool) noreturn {
+    const path = config.writeDefaultConfig(arena, sys, target, force) catch |err| {
+        const msg = switch (err) {
+            error.AlreadyExists => std.fmt.allocPrint(
+                gpa,
+                "zterm: config already exists: {s} (use --force to overwrite)\n",
+                .{target orelse (config.userConfigPath(arena, sys) catch "~/.config/zterm/zterm.toml")},
+            ) catch "zterm: config already exists (use --force to overwrite)\n",
+            else => std.fmt.allocPrint(gpa, "zterm: failed to write config: {t}\n", .{err}) catch "zterm: failed to write config\n",
+        };
+        server.writeAll(2, msg) catch {};
+        std.process.exit(1);
+    };
+    const msg = std.fmt.allocPrint(gpa, "Created config: {s}\n", .{path}) catch "Created config\n";
+    server.writeAll(1, msg) catch {};
+    std.process.exit(0);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = std.heap.smp_allocator;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    const sys: config.System = .{ .io = init.io, .env = init.environ_map };
+
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "init-config")) {
+        var target: ?[]const u8 = null;
+        var force = false;
+        var j: usize = 2;
+        while (j < args.len) : (j += 1) {
+            const a = args[j];
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                server.writeAll(1, usage_text) catch {};
+                return;
+            } else if (std.mem.eql(u8, a, "--force") or std.mem.eql(u8, a, "-f")) {
+                force = true;
+            } else if (std.mem.startsWith(u8, a, "--config=")) {
+                target = a["--config=".len..];
+            } else if (std.mem.eql(u8, a, "--config") and j + 1 < args.len) {
+                j += 1;
+                target = args[j];
+            } else {
+                const msg = std.fmt.allocPrint(gpa, "zterm init-config: unknown option: {s}\n", .{a}) catch "zterm init-config: unknown option\n";
+                server.writeAll(2, msg) catch {};
+                std.process.exit(1);
+            }
+        }
+        printInitConfig(gpa, arena, sys, target, force);
+    }
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "msg")) {
         var sock: ?[]const u8 = null;
@@ -50,6 +122,9 @@ pub fn main(init: std.process.Init) !void {
 
     var opts: Options = .{};
     var client_mode = false;
+    var init_config_mode = false;
+    var init_config_target: ?[]const u8 = null;
+    var force_flag = false;
     var cfg_override: ?[]const u8 = null;
     var shell_override: ?[]const u8 = null;
     var opacity_cells_override: ?bool = null;
@@ -62,9 +137,20 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             while (i < args.len) : (i += 1) try cmd.append(arena, args[i]);
             break;
-        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--version")) {
-            std.debug.print("zterm {s}\n", .{core.terminal.version});
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            server.writeAll(1, usage_text) catch {};
             return;
+        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--version")) {
+            const ver_msg = "zterm " ++ core.terminal.version ++ "\n";
+            server.writeAll(1, ver_msg) catch {};
+            return;
+        } else if (std.mem.eql(u8, a, "--init-config")) {
+            init_config_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--init-config=")) {
+            init_config_mode = true;
+            init_config_target = a["--init-config=".len..];
+        } else if (std.mem.eql(u8, a, "--force")) {
+            force_flag = true;
         } else if (std.mem.startsWith(u8, a, "--shell=")) {
             shell_override = a["--shell=".len..];
         } else if (std.mem.eql(u8, a, "--shell")) {
@@ -99,6 +185,15 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.startsWith(u8, a, "--history=")) {
             opts.history = std.fmt.parseInt(usize, a["--history=".len..], 10) catch null;
+        } else if (std.mem.eql(u8, a, "--latency-log")) {
+            opts.log_latency = true;
+        } else if (std.mem.eql(u8, a, "--restore-session")) {
+            opts.restore_session = true;
+        } else if (std.mem.startsWith(u8, a, "--restore-session=")) {
+            opts.restore_session = true;
+            opts.session_path = a["--restore-session=".len..];
+        } else if (std.mem.startsWith(u8, a, "--session=")) {
+            opts.session_path = a["--session=".len..];
         } else if (std.mem.startsWith(u8, a, "--renderer=")) {
             opts.renderer = parseRenderer(a["--renderer=".len..]);
         } else if (std.mem.startsWith(u8, a, "--opacity=")) {
@@ -121,6 +216,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (init_config_mode) {
+        printInitConfig(gpa, arena, sys, init_config_target orelse cfg_override, force_flag);
+    }
+
     if (client_mode) {
         const sp = opts.socket_path orelse try server.defaultSocketPath(gpa, init.environ_map);
         defer if (opts.socket_path == null) gpa.free(sp);
@@ -129,10 +228,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     opts.log_render_timer = if (init.environ_map.get("ZTERM_RENDER_TIMER")) |v| std.mem.eql(u8, v, "1") else false;
+    if (!opts.log_latency) {
+        opts.log_latency = if (init.environ_map.get("ZTERM_LATENCY_LOG")) |v| std.mem.eql(u8, v, "1") else false;
+    }
 
     var cfg_arena = std.heap.ArenaAllocator.init(gpa);
     defer cfg_arena.deinit();
-    const sys: config.System = .{ .io = init.io, .env = init.environ_map };
     const cfg_path = cfg_override orelse try config.defaultPath(gpa, sys);
     defer if (cfg_override == null) gpa.free(cfg_path);
     var cfg = config.loadOrDefault(cfg_arena.allocator(), sys, cfg_path);
@@ -170,7 +271,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (!opts.server_mode) {
         const argv: []const []const u8 = if (cmd.items.len > 0) cmd.items else cfg.shell;
-        _ = try app.createWindow(argv, cfg.cwd, null, -1);
+        const win = try app.createWindow(argv, cfg.cwd, null, -1);
+        if (opts.restore_session or cfg.save_session) {
+            win.restoreSession(opts.session_path) catch {};
+        }
     }
     app.run();
 }
