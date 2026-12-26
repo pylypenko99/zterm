@@ -1,6 +1,6 @@
 pkgbase = zterm-git
 	pkgdesc = Fast, modular Wayland terminal emulator written in Zig
-	pkgver = 0.1.1.r44.g9a5fa17
+	pkgver = 0.1.2.r46.g0923e90
 	pkgrel = 1
 	url = https://github.com/pylypenko99/zterm
 	arch = x86_64
