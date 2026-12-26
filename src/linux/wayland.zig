@@ -250,14 +250,7 @@ pub const WaylandApp = struct {
         if (app.opts.lines) |v| cfg.lines = v;
         if (app.opts.history) |v| cfg.history = v;
 
-        const spec: fontmod.FontSpec = .{
-            .normal = cfg.font_family,
-            .bold = cfg.font_bold,
-            .italic = cfg.font_italic,
-            .bold_italic = cfg.font_bold_italic,
-            .offset_x = cfg.font_offset_x,
-            .offset_y = cfg.font_offset_y,
-        };
+        const spec = wl_window.fontSpec(&cfg);
         const font = try Font.acquireSpec(&app.font_cache, spec, cfg.font_size * 96.0 / 72.0, cfg.modules.ligatures.enabled, cfg.modules.color_emoji.enabled);
         const width: u32 = @intCast(cfg.cols * font.cell_w + @as(usize, @intCast(@max(0, cfg.pad_x * 2))));
         const height: u32 = @intCast(cfg.lines * font.cell_h + @as(usize, @intCast(@max(0, cfg.pad_y * 2))));

@@ -19,6 +19,23 @@ const WaylandApp = wl.WaylandApp;
 const Renderer = render.RendererFor(LinuxGpu, Font);
 const mux = appmod.mux;
 
+/// The font settings of a window, for creation, config reload, and scale or size changes.
+pub fn fontSpec(cfg: *const config.Config) fontmod.FontSpec {
+    return .{
+        .normal = cfg.font_family,
+        .bold = cfg.font_bold,
+        .italic = cfg.font_italic,
+        .bold_italic = cfg.font_bold_italic,
+        .offset_x = cfg.font_offset_x,
+        .offset_y = cfg.font_offset_y,
+        .antialias = switch (cfg.font_antialias) {
+            .lcd => .lcd,
+            .grayscale => .grayscale,
+            .none => .none,
+        },
+    };
+}
+
 pub const Pane = struct {
     id: mux.PaneId,
     win: *Window,
@@ -559,14 +576,7 @@ pub const Window = struct {
     pub fn reloadFontForScale(w: *Window, pt_size: f32) void {
         const clamped = std.math.clamp(pt_size, 6.0, 96.0);
         const scale = if (w.cfg.modules.fractional_scale.enabled) @as(f32, @floatFromInt(w.scale_120)) / 120.0 else 1.0;
-        const spec: fontmod.FontSpec = .{
-            .normal = w.cfg.font_family,
-            .bold = w.cfg.font_bold,
-            .italic = w.cfg.font_italic,
-            .bold_italic = w.cfg.font_bold_italic,
-            .offset_x = w.cfg.font_offset_x,
-            .offset_y = w.cfg.font_offset_y,
-        };
+        const spec = fontSpec(&w.cfg);
         if (Font.acquireSpec(&w.app.font_cache, spec, clamped * 96.0 / 72.0 * scale, w.cfg.modules.ligatures.enabled, w.cfg.modules.color_emoji.enabled)) |nf| {
             w.font.deinit();
             w.font = nf;

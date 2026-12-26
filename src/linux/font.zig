@@ -1,4 +1,4 @@
-//! Shared FreeType + fontconfig + HarfBuzz font cache with LCD subpixel glyphs,
+//! Shared FreeType + fontconfig + HarfBuzz font cache with LCD, grayscale or monochrome glyphs,
 //! BGRA color emoji (`FT_LOAD_COLOR`), and fast ligature shaping.
 const std = @import("std");
 const c = @import("c");
@@ -16,6 +16,23 @@ const CachedBitmap = struct {
     data: []u8,
 };
 
+pub const Antialias = enum(u8) {
+    /// Subpixel masks with separate red, green and blue coverage.
+    lcd,
+    /// One coverage value for all channels, so edges stay neutral.
+    grayscale,
+    /// Every pixel is either on or off.
+    none,
+
+    fn loadFlags(a: Antialias) c.FT_Int32 {
+        return @intCast(c.FT_LOAD_RENDER | switch (a) {
+            .lcd => c.FT_LOAD_TARGET_LCD,
+            .grayscale => c.FT_LOAD_TARGET_NORMAL,
+            .none => c.FT_LOAD_TARGET_MONO,
+        });
+    }
+};
+
 pub const FontSpec = struct {
     normal: []const u8,
     bold: ?[]const u8 = null,
@@ -23,6 +40,7 @@ pub const FontSpec = struct {
     bold_italic: ?[]const u8 = null,
     offset_x: i32 = 0,
     offset_y: i32 = 0,
+    antialias: Antialias = .grayscale,
 };
 
 const CacheKey = struct {
@@ -33,6 +51,7 @@ const CacheKey = struct {
     offset_x: i32,
     offset_y: i32,
     px_i32: i32,
+    antialias: Antialias,
 };
 
 const CacheKeyCtx = struct {
@@ -48,10 +67,12 @@ const CacheKeyCtx = struct {
         h.update(std.mem.asBytes(&k.offset_x));
         h.update(std.mem.asBytes(&k.offset_y));
         h.update(std.mem.asBytes(&k.px_i32));
+        h.update(&.{@backingInt(k.antialias)});
         return h.final();
     }
     pub fn eql(_: CacheKeyCtx, a: CacheKey, b: CacheKey) bool {
         return a.px_i32 == b.px_i32 and
+            a.antialias == b.antialias and
             a.offset_x == b.offset_x and
             a.offset_y == b.offset_y and
             std.mem.eql(u8, a.family, b.family) and
@@ -68,6 +89,7 @@ pub const SharedFont = struct {
     offset_x: i32 = 0,
     offset_y: i32 = 0,
     px_i32: i32,
+    antialias: Antialias,
     pixel_size: f32,
     faces: [4]c.FT_Face,
     hb_fonts: [4]?*c.hb_font_t = @splat(null),
@@ -228,7 +250,7 @@ pub const SharedFont = struct {
         const flags: c.FT_Int32 = if (has_color)
             c.FT_LOAD_COLOR | c.FT_LOAD_RENDER
         else
-            c.FT_LOAD_RENDER | c.FT_LOAD_TARGET_LCD;
+            sf.antialias.loadFlags();
 
         if (c.FT_Load_Glyph(face, gid, flags) != 0) {
             if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_RENDER) != 0) return null;
@@ -320,18 +342,7 @@ pub const SharedFont = struct {
         for (0..h) |y| {
             const src_row = bm.buffer + y * pitch;
             const dst_row = sf.scratch.items[y * w * 3 ..][0 .. w * 3];
-            if (is_lcd) {
-                @memcpy(dst_row, src_row[0 .. w * 3]);
-            } else if (bm.pixel_mode == c.FT_PIXEL_MODE_GRAY) {
-                for (0..w) |x| {
-                    const v = src_row[x];
-                    dst_row[x * 3] = v;
-                    dst_row[x * 3 + 1] = v;
-                    dst_row[x * 3 + 2] = v;
-                }
-            } else {
-                @memset(dst_row, 0);
-            }
+            expandMaskRow(dst_row, src_row[0..pitch], bm.pixel_mode, sf.antialias);
         }
 
         return .{
@@ -496,6 +507,25 @@ pub const SharedFont = struct {
     }
 };
 
+/// Converts one row of a FreeType mask to RGB coverage. `src` may have padding at the end.
+fn expandMaskRow(dst: []u8, src: []const u8, pixel_mode: anytype, antialias: Antialias) void {
+    const w = dst.len / 3;
+    switch (pixel_mode) {
+        c.FT_PIXEL_MODE_LCD => @memcpy(dst, src[0..dst.len]),
+        c.FT_PIXEL_MODE_GRAY => for (0..w) |x| {
+            // Some faces ignore the monochrome target and still give a gray mask.
+            const v: u8 = if (antialias != .none) src[x] else if (src[x] >= 128) 255 else 0;
+            @memset(dst[x * 3 ..][0..3], v);
+        },
+        // One bit per pixel, the most significant bit first.
+        c.FT_PIXEL_MODE_MONO => for (0..w) |x| {
+            const on = src[x / 8] & (@as(u8, 0x80) >> @intCast(x % 8)) != 0;
+            @memset(dst[x * 3 ..][0..3], if (on) 255 else 0);
+        },
+        else => @memset(dst, 0),
+    }
+}
+
 pub const FontCache = struct {
     gpa: std.mem.Allocator,
     ft: c.FT_Library,
@@ -534,6 +564,7 @@ pub const FontCache = struct {
             .offset_x = spec.offset_x,
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
+            .antialias = spec.antialias,
         };
         if (fc.map.get(lookup)) |sf| {
             sf.refcount += 1;
@@ -593,6 +624,7 @@ pub const FontCache = struct {
             .offset_x = spec.offset_x,
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
+            .antialias = spec.antialias,
             .pixel_size = px,
             .faces = faces,
             .hb_fonts = hb_fonts,
@@ -613,6 +645,7 @@ pub const FontCache = struct {
             .offset_x = spec.offset_x,
             .offset_y = spec.offset_y,
             .px_i32 = px_i32,
+            .antialias = spec.antialias,
         };
         try fc.map.put(fc.gpa, key, sf);
         return sf;
@@ -639,6 +672,7 @@ pub const FontCache = struct {
                 .offset_x = sf.offset_x,
                 .offset_y = sf.offset_y,
                 .px_i32 = sf.px_i32,
+                .antialias = sf.antialias,
             };
             _ = fc.map.remove(key);
             sf.deinit();
@@ -809,4 +843,87 @@ test "FontSpec applies bold/italic overrides and cell offset cleanly" {
     try std.testing.expectEqual(base.baseline + 2, off.baseline);
     try std.testing.expect((try off.rasterize('B', .bold, 1)) != null);
     try std.testing.expect((try off.rasterize('I', .italic, 1)) != null);
+}
+
+test "expandMaskRow unpacks monochrome rows with padding and thresholds gray" {
+    // 9 pixels: 1010 0101 1, then unused bits and padding bytes that must be ignored.
+    const mono = [_]u8{ 0b1010_0101, 0b1111_1111, 0xff, 0xff };
+    var row: [9 * 3]u8 = undefined;
+    expandMaskRow(&row, &mono, c.FT_PIXEL_MODE_MONO, .none);
+    for ([_]u8{ 1, 0, 1, 0, 0, 1, 0, 1, 1 }, 0..) |on, x| {
+        for (row[x * 3 ..][0..3]) |v| try std.testing.expectEqual(on * 255, v);
+    }
+    expandMaskRow(&row, &.{ 0, 0b0111_1111, 0xff, 0xff }, c.FT_PIXEL_MODE_MONO, .none);
+    for (row) |v| try std.testing.expectEqual(0, v);
+
+    var gray: [4 * 3]u8 = undefined;
+    const levels = [_]u8{ 0, 127, 128, 255, 99 };
+    expandMaskRow(&gray, &levels, c.FT_PIXEL_MODE_GRAY, .none);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255 }, &gray);
+    expandMaskRow(&gray, &levels, c.FT_PIXEL_MODE_GRAY, .grayscale);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 127, 127, 127, 128, 128, 128, 255, 255, 255 }, &gray);
+}
+
+test "antialias modes: masks for every style, Cyrillic and fallback fonts" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+
+    var cell: ?[2]u32 = null;
+    for ([_]Antialias{ .lcd, .grayscale, .none }) |mode| {
+        var font = try Font.acquireSpec(&fc, .{ .normal = "monospace", .antialias = mode }, 18.33, true, true);
+        defer font.deinit();
+        // The mode must not change the layout.
+        if (cell) |k| try std.testing.expectEqual(k, .{ font.cell_w, font.cell_h }) else cell = .{ font.cell_w, font.cell_h };
+
+        var partial = false;
+        var visible = false;
+        for ([_]Style{ .regular, .bold, .italic, .bold_italic }) |style| {
+            for ([_]u21{ 'S', 'W', '/', 'ж', 'Ї', '世' }) |cp| {
+                const bm = (try font.rasterize(cp, style, 1)) orelse continue;
+                if (bm.color) continue;
+                try std.testing.expectEqual(bm.w * bm.h * 3, bm.data.len);
+                var i: usize = 0;
+                while (i < bm.data.len) : (i += 3) {
+                    const px = bm.data[i..][0..3];
+                    if (mode != .lcd) try std.testing.expect(px[0] == px[1] and px[1] == px[2]);
+                    if (px[1] != 0) visible = true;
+                    if (px[1] != 0 and px[1] != 255) partial = true;
+                }
+            }
+        }
+        try std.testing.expect(visible);
+        try std.testing.expectEqual(mode != .none, partial);
+
+        // Colour emoji do not depend on the mode.
+        if (font.shared.colorEmojiFace(0x1f600) != null) {
+            try std.testing.expect((try font.rasterize(0x1f600, .regular, 2)).?.color);
+        }
+    }
+}
+
+test "font cache reuses a mode and keeps modes apart" {
+    const gpa = std.testing.allocator;
+    var fc = try FontCache.init(gpa);
+    defer fc.deinit();
+    fc.max_idle_fonts = 0;
+
+    const spec: FontSpec = .{ .normal = "monospace", .antialias = .grayscale };
+    const gray = try fc.acquireSpec(spec, 16.0);
+    try std.testing.expectEqual(gray, try fc.acquireSpec(spec, 16.0));
+    const lcd = try fc.acquireSpec(.{ .normal = "monospace", .antialias = .lcd }, 16.0);
+    const none = try fc.acquireSpec(.{ .normal = "monospace", .antialias = .none }, 16.0);
+    try std.testing.expect(gray != lcd and gray != none and lcd != none);
+    try std.testing.expectEqual(3, fc.map.count());
+
+    // Eviction removes exactly the entry of the released mode.
+    fc.release(gray);
+    try std.testing.expectEqual(3, fc.map.count());
+    fc.release(gray);
+    try std.testing.expectEqual(2, fc.map.count());
+    try std.testing.expectEqual(lcd, try fc.acquireSpec(.{ .normal = "monospace", .antialias = .lcd }, 16.0));
+    fc.release(lcd);
+    fc.release(lcd);
+    fc.release(none);
+    try std.testing.expectEqual(0, fc.map.count());
 }

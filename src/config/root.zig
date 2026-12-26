@@ -26,6 +26,8 @@ pub fn userConfigPath(arena: Allocator, sys: System) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ base, "/zterm/zterm.toml" });
 }
 
+pub const FontAntialias = enum { lcd, grayscale, none };
+
 pub const Config = struct {
     font_family: []const u8 = if (windows) "Consolas" else "monospace",
     font_bold: ?[]const u8 = null,
@@ -33,6 +35,8 @@ pub const Config = struct {
     font_bold_italic: ?[]const u8 = null,
     font_offset_x: i32 = 0,
     font_offset_y: i32 = 0,
+    /// Glyph smoothing on Linux. Windows uses the DirectWrite settings.
+    font_antialias: FontAntialias = .grayscale,
     /// Points.
     font_size: f32 = 11.25,
     ligatures: bool = true,
@@ -233,6 +237,13 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     };
     if (int(i32, v, "font.offset.x", -64, 64)) |n| cfg.font_offset_x = n;
     if (int(i32, v, "font.offset.y", -64, 64)) |n| cfg.font_offset_y = n;
+    if (v.get("font.antialias")) |x| {
+        if (if (x == .string) std.meta.stringToEnum(FontAntialias, x.string) else null) |mode| {
+            cfg.font_antialias = mode;
+        } else {
+            std.log.warn("font.antialias must be \"lcd\", \"grayscale\" or \"none\", using \"{s}\"", .{@tagName(cfg.font_antialias)});
+        }
+    }
     if (v.num("font.size")) |n| if (n >= 1 and n <= 200) {
         cfg.font_size = @floatCast(n);
     };
@@ -577,6 +588,30 @@ test "embedded default config template parses cleanly" {
     try std.testing.expect(cfg.modules.kitty_keyboard.enabled);
     try std.testing.expect(cfg.colors_light != null);
     try std.testing.expectEqualStrings(core.selection.default_separators, cfg.separators);
+}
+
+test "font.antialias: all values, missing and invalid keys" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { text: []const u8, want: FontAntialias }{
+        .{ .text = "[font]\nantialias = \"lcd\"\n", .want = .lcd },
+        .{ .text = "[font]\nantialias = \"grayscale\"\n", .want = .grayscale },
+        .{ .text = "[font]\nantialias = \"none\"\n", .want = .none },
+        .{ .text = "[font]\nsize = 12\n", .want = .grayscale },
+        .{ .text = "", .want = .grayscale },
+        .{ .text = "[font]\nantialias = \"subpixel\"\n", .want = .grayscale },
+        .{ .text = "[font]\nantialias = true\n", .want = .grayscale },
+    };
+    for (cases) |k| {
+        var p: toml.Parser = .{ .arena = arena, .s = k.text };
+        const cfg = try fromToml(arena, try p.parse());
+        try std.testing.expectEqual(k.want, cfg.font_antialias);
+        // Blending is a separate setting.
+        try std.testing.expect(!cfg.gamma_blending);
+    }
+    // The template written by `zterm init-config` states the real default.
+    try std.testing.expect(std.mem.find(u8, template_toml, "\nantialias = \"grayscale\"\n") != null);
 }
 
 test "font overrides, font offset, bell, gamma_blending, session, and custom hint rules" {
