@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            wayland-protocols \
+            libegl-dev \
+            libgles-dev \
+            libxkbcommon-dev \
+            libfreetype-dev \
+            libfontconfig-dev \
+            libharfbuzz-dev \
+            desktop-file-utils \
+            fonts-noto-color-emoji
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit, split, fuzz, and Linux font/shm tests
+        run: zig build test
+
+      - name: Build Linux Wayland binary
+        run: zig build
+
+      - name: Build and run static musl test binaries
+        run: |
+          zig build linux
+          for t in test-core test-input test-config test-render test-app; do
+            echo "--- $t ---"
+            ./zig-out/bin/"$t"
+          done
+
+      - name: Validate desktop entry and shell scripts
+        run: |
+          desktop-file-validate extra/zterm.desktop
+          bash -n extra/completions/zterm.bash scripts/bench-vs-foot.sh scripts/bench-latency.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run shared tests
+        run: zig build test
+
+      - name: Build Windows binary
+        run: zig build
