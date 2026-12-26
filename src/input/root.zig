@@ -108,6 +108,14 @@ pub const Action = union(enum) {
     focus_pane_right,
     focus_pane_up,
     focus_pane_down,
+    resize_pane_left,
+    resize_pane_right,
+    resize_pane_up,
+    resize_pane_down,
+    rename_tab,
+    toggle_pin_tab,
+    move_tab_left,
+    move_tab_right,
     toggle_pane_zoom,
     toggle_theme,
     reload_config,
@@ -191,6 +199,15 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "FocusPaneRight", .focus_pane_right },
     .{ "FocusPaneUp", .focus_pane_up },
     .{ "FocusPaneDown", .focus_pane_down },
+    .{ "ResizePaneLeft", .resize_pane_left },
+    .{ "ResizePaneRight", .resize_pane_right },
+    .{ "ResizePaneUp", .resize_pane_up },
+    .{ "ResizePaneDown", .resize_pane_down },
+    .{ "RenameTab", .rename_tab },
+    .{ "TogglePinTab", .toggle_pin_tab },
+    .{ "PinTab", .toggle_pin_tab },
+    .{ "MoveTabLeft", .move_tab_left },
+    .{ "MoveTabRight", .move_tab_right },
     .{ "TogglePaneZoom", .toggle_pane_zoom },
     .{ "ToggleTheme", .toggle_theme },
     .{ "ReloadConfig", .reload_config },
@@ -278,6 +295,14 @@ pub const default_bindings = [_]Binding{
     .{ .key = .right, .mods = .{ .alt = true, .shift = true }, .action = .focus_pane_right },
     .{ .key = .up, .mods = .{ .alt = true, .shift = true }, .action = .focus_pane_up },
     .{ .key = .down, .mods = .{ .alt = true, .shift = true }, .action = .focus_pane_down },
+    .{ .key = .left, .mods = .{ .ctrl = true, .alt = true, .shift = true }, .action = .resize_pane_left },
+    .{ .key = .right, .mods = .{ .ctrl = true, .alt = true, .shift = true }, .action = .resize_pane_right },
+    .{ .key = .up, .mods = .{ .ctrl = true, .alt = true, .shift = true }, .action = .resize_pane_up },
+    .{ .key = .down, .mods = .{ .ctrl = true, .alt = true, .shift = true }, .action = .resize_pane_down },
+    .{ .key = .char('A'), .mods = cs, .action = .rename_tab },
+    .{ .key = .char('I'), .mods = cs, .action = .toggle_pin_tab },
+    .{ .key = .page_up, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_left },
+    .{ .key = .page_down, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_right },
     .{ .key = .char('L'), .mods = cs, .action = .toggle_theme },
     .{ .key = .page_up, .mods = cs, .action = .opacity_up },
     .{ .key = .page_down, .mods = cs, .action = .opacity_down },
@@ -640,4 +665,13 @@ test "key names" {
     try std.testing.expectEqual(Key.char('n'), keyFromName("N").?);
     try std.testing.expectEqual(Key.char('='), keyFromName("+").?);
     try std.testing.expectEqual(null, keyFromName("Bogus"));
+    try std.testing.expectEqual(.resize_pane_left, std.meta.activeTag(actions.get("ResizePaneLeft").?));
+    try std.testing.expectEqual(.resize_pane_right, std.meta.activeTag(actions.get("ResizePaneRight").?));
+    try std.testing.expectEqual(.resize_pane_up, std.meta.activeTag(actions.get("ResizePaneUp").?));
+    try std.testing.expectEqual(.resize_pane_down, std.meta.activeTag(actions.get("ResizePaneDown").?));
+    try std.testing.expectEqual(.rename_tab, std.meta.activeTag(actions.get("RenameTab").?));
+    try std.testing.expectEqual(.toggle_pin_tab, std.meta.activeTag(actions.get("TogglePinTab").?));
+    try std.testing.expectEqual(.toggle_pin_tab, std.meta.activeTag(actions.get("PinTab").?));
+    try std.testing.expectEqual(.move_tab_left, std.meta.activeTag(actions.get("MoveTabLeft").?));
+    try std.testing.expectEqual(.move_tab_right, std.meta.activeTag(actions.get("MoveTabRight").?));
 }

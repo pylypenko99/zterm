@@ -177,6 +177,10 @@ pub const Window = struct {
     draw_images: std.ArrayList(DrawImage) = .empty,
     pane_rects: std.ArrayList(mux.PaneRect) = .empty,
     tab_infos: std.ArrayList(render.TabInfo) = .empty,
+    drag_divider: ?mux.DividerHit = null,
+    drag_tab: ?usize = null,
+    last_tab_click_idx: ?usize = null,
+    last_tab_click_ms: u64 = 0,
 
     scale_120: u32 = 120,
     logical_w: u32 = 640,
@@ -467,7 +471,8 @@ pub const Window = struct {
 
         w.draw_images.clearRetainingCapacity();
         const preedit: ?[]const u8 = if (w.cfg.modules.ime.enabled and w.app.ime_preedit.items.len > 0) w.app.ime_preedit.items else null;
-        const single = w.workspace.tabs.items.len == 1 and w.pane_rects.items.len == 1;
+        const show_bar = w.workspace.tabBarVisible(w.tabBarH());
+        const single = !show_bar and w.pane_rects.items.len == 1;
         var bg = w.cfg.colors.bg;
         var active_colors = w.cfg.colors;
 
@@ -517,18 +522,19 @@ pub const Window = struct {
                 w.collectPaneImages(p, pr.rect, fr.offset);
                 p.unlock();
             }
-            if (w.workspace.tabs.items.len > 1) {
+            if (show_bar) {
                 w.tab_infos.clearRetainingCapacity();
                 for (w.workspace.tabs.items, 0..) |tab, ti| {
                     const tp = w.findPane(tab.active_pane);
-                    const title = if (tp) |p|
+                    const pane_title = if (tp) |p|
                         (if (p.state.term.title.items.len > 0) p.state.term.title.items else "shell")
                     else
                         "shell";
                     w.tab_infos.append(w.gpa, .{
-                        .title = title,
+                        .title = tab.title orelse pane_title,
                         .active = ti == w.workspace.active_tab,
                         .zoomed = tab.zoomed,
+                        .pinned = tab.pinned,
                     }) catch {};
                 }
                 w.renderer.addTabBar(&w.font, w.tab_infos.items, gw, w.tabBarH(), active_colors) catch {};
@@ -633,7 +639,13 @@ pub const Window = struct {
         }
     }
 
+    pub fn clearDrags(w: *Window) void {
+        w.drag_divider = null;
+        w.drag_tab = null;
+    }
+
     pub fn newTab(w: *Window, argv: ?[]const []const u8) void {
+        w.clearDrags();
         const cmd = argv orelse w.cfg.shell;
         const ap = w.activePane();
         const p = w.spawnPane(cmd, w.cfg.cwd, null, -1, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
@@ -642,6 +654,7 @@ pub const Window = struct {
     }
 
     pub fn splitPane(w: *Window, dir: mux.SplitDir) void {
+        w.clearDrags();
         const ap = w.activePane();
         const cols = if (dir == .horizontal) @max(2, ap.state.term.main.cols / 2) else ap.state.term.main.cols;
         const lines = if (dir == .vertical) @max(1, ap.state.term.main.lines / 2) else ap.state.term.main.lines;
@@ -650,7 +663,12 @@ pub const Window = struct {
         w.relayout();
     }
 
-    pub fn closePane(w: *Window, p: *Pane) void {
+    pub fn closePane(w: *Window, p: *Pane, force: bool) void {
+        if (!force) {
+            const tab = &w.workspace.tabs.items[w.workspace.active_tab];
+            if (tab.pinned and tab.root.* == .leaf and tab.root.leaf == p.id) return;
+        }
+        w.clearDrags();
         const next = w.workspace.closePane(p.id);
         for (w.panes.items, 0..) |item, idx| {
             if (item == p) {
@@ -770,7 +788,7 @@ pub const Window = struct {
         defer new_panes.deinit(w.gpa);
         var new_tabs: std.ArrayList(mux.Tab) = .empty;
         errdefer {
-            for (new_tabs.items) |*t| t.root.destroy(w.gpa);
+            for (new_tabs.items) |*t| t.deinit(w.gpa);
             new_tabs.deinit(w.gpa);
         }
         defer new_tabs.deinit(w.gpa);
@@ -778,14 +796,18 @@ pub const Window = struct {
         for (sess.tabs.items) |st| {
             var active_id: ?mux.PaneId = null;
             const root = try w.instantiateSavedNode(st.root, &new_panes, st.active_pane_idx, &active_id);
+            const title_dup: ?[]u8 = if (st.title) |t| (if (t.len > 0) try w.gpa.dupe(u8, t) else null) else null;
             try new_tabs.append(w.gpa, .{
                 .root = root,
                 .active_pane = active_id orelse 1,
                 .zoomed = st.zoomed,
+                .pinned = st.pinned,
+                .title = title_dup,
             });
         }
 
         // Swap workspace tabs to restored ones and destroy old panes.
+        w.clearDrags();
         w.workspace.replaceTabs(new_tabs.items, sess.active_tab);
         var old_panes: std.ArrayList(*Pane) = .empty;
         defer old_panes.deinit(w.gpa);
@@ -872,12 +894,14 @@ pub const Window = struct {
         }
         if (fx.reload_config) _ = w.app.reloadConfig();
         if (fx.new_tab) w.newTab(null);
-        if (fx.close_pane) w.closePane(p);
+        if (fx.close_pane) w.closePane(p, false);
         if (fx.next_tab) {
+            w.clearDrags();
             w.workspace.nextTab();
             w.relayout();
         }
         if (fx.prev_tab) {
+            w.clearDrags();
             w.workspace.prevTab();
             w.relayout();
         }
@@ -886,6 +910,27 @@ pub const Window = struct {
         if (fx.focus_pane) |dir| {
             const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
             if (w.workspace.focusDir(dir, vp, w.tabBarH(), w.splitGap()) != null) w.scheduleRender();
+        }
+        if (fx.resize_pane) |dir| {
+            if (w.workspace.resizeActivePane(dir, 0.05)) w.relayout();
+        }
+        if (fx.rename_tab_open) {
+            const cur_title = w.workspace.tabs.items[w.workspace.active_tab].title;
+            p.lock();
+            p.state.openRenameTab(cur_title);
+            p.unlock();
+            w.scheduleRender();
+        }
+        if (fx.rename_tab_commit) {
+            w.workspace.renameTab(w.workspace.active_tab, fx.renameTabText()) catch {};
+            w.relayout();
+        }
+        if (fx.toggle_pin_tab) {
+            _ = w.workspace.togglePinTab(w.workspace.active_tab);
+            w.relayout();
+        }
+        if (fx.move_tab_delta != 0) {
+            if (w.workspace.moveActiveTab(fx.move_tab_delta)) w.scheduleRender();
         }
         if (fx.toggle_pane_zoom) {
             w.workspace.toggleZoom();

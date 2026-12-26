@@ -60,6 +60,7 @@ pub const TabInfo = struct {
     title: []const u8,
     active: bool = false,
     zoomed: bool = false,
+    pinned: bool = false,
 };
 
 /// GPU instance layout, shared with the shaders.
@@ -579,9 +580,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
         }
 
-        /// Draws a compact tab bar at the top of the window when multiple tabs exist.
+        /// Draws a compact tab bar at the top of the window.
         pub fn addTabBar(r: *Renderer, font: *Font, tabs: []const TabInfo, width: i32, bar_h: i32, colors: palette.Palette) !void {
-            if (tabs.len <= 1) return;
+            if (tabs.len == 0 or bar_h <= 0) return;
             const cw: i32 = @intCast(font.cell_w);
             const ch: i32 = @intCast(font.cell_h);
             const bg_bar = colors.tabs.bg;
@@ -598,11 +599,15 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                     try r.front.append(r.gpa, solid(tx, 0, w, bar_h, bg_act));
                     try r.front.append(r.gpa, solid(tx, bar_h - 2, w, 2, accent));
                 }
+                if (tab.pinned) {
+                    try r.front.append(r.gpa, solid(tx, 0, w, 2, accent));
+                }
                 if (i > 0) try r.front.append(r.gpa, solid(tx, 2, 1, bar_h - 4, sep));
                 const ty = @divTrunc(bar_h - ch, 2);
                 const max_chars: usize = @intCast(@max(0, @divTrunc(w - cw, cw)));
                 var buf: [128]u8 = undefined;
-                const txt = std.fmt.bufPrint(&buf, "{d}: {s}{s}", .{
+                const txt = std.fmt.bufPrint(&buf, "{s}{d}: {s}{s}", .{
+                    if (tab.pinned) "[P] " else "",
                     i + 1,
                     tab.title,
                     if (tab.zoomed) " [Z]" else "",
@@ -1297,10 +1302,16 @@ test "selection colors and dark/light theme UI colors" {
 
     r.beginMulti();
     try r.addTabBar(&font, &.{
-        .{ .title = "a", .active = true },
-        .{ .title = "b", .active = false },
+        .{ .title = "a", .active = true, .pinned = true },
     }, 320, 20, light);
     try std.testing.expectEqual([4]u8{ light.tabs.bg.r, light.tabs.bg.g, light.tabs.bg.b, 255 }, r.front.items[0].color);
+    var saw_pin_bar = false;
+    for (r.front.items) |q| {
+        if (q.kind == .solid and q.y == 0 and q.h == 2 and std.meta.eql(q.color, [4]u8{ light.tabs.accent.r, light.tabs.accent.g, light.tabs.accent.b, 255 })) {
+            saw_pin_bar = true;
+        }
+    }
+    try std.testing.expect(saw_pin_bar);
 
     r.beginMulti();
     const ov_items = [_]OverlayItem{.{ .label = "Item", .shortcut = "Ctrl+X", .selected = true }};

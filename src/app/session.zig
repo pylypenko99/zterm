@@ -32,6 +32,13 @@ pub const SavedTab = struct {
     root: *SavedNode,
     active_pane_idx: usize,
     zoomed: bool,
+    pinned: bool = false,
+    title: ?[]u8 = null,
+
+    pub fn deinit(t: *SavedTab, gpa: std.mem.Allocator) void {
+        t.root.deinit(gpa);
+        if (t.title) |s| gpa.free(s);
+    }
 };
 
 pub const SavedSession = struct {
@@ -39,7 +46,7 @@ pub const SavedSession = struct {
     tabs: std.ArrayList(SavedTab) = .empty,
 
     pub fn deinit(s: *SavedSession, gpa: std.mem.Allocator) void {
-        for (s.tabs.items) |t| t.root.deinit(gpa);
+        for (s.tabs.items) |*t| t.deinit(gpa);
         s.tabs.deinit(gpa);
     }
 };
@@ -170,9 +177,14 @@ pub fn serialize(
     for (ws.tabs.items) |tab| {
         var scan_idx: usize = 0;
         const active_idx = indexActivePane(tab.root, tab.active_pane, &scan_idx) orelse 0;
-        const thdr = try std.fmt.allocPrint(gpa, "tab active={d} zoomed={d}\n", .{ active_idx, @intFromBool(tab.zoomed) });
+        const thdr = try std.fmt.allocPrint(gpa, "tab active={d} zoomed={d} pinned={d}", .{ active_idx, @intFromBool(tab.zoomed), @intFromBool(tab.pinned) });
         defer gpa.free(thdr);
         try out.appendSlice(gpa, thdr);
+        if (tab.title) |t| if (t.len > 0) {
+            try out.appendSlice(gpa, " title=");
+            try writeEscaped(gpa, out, t);
+        };
+        try out.append(gpa, '\n');
         var next_idx: usize = 0;
         try writeNode(gpa, tab.root, ctx, getCwd, &id_map, &next_idx, out);
         try out.appendSlice(gpa, "end\n");
@@ -236,12 +248,23 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!SavedSession {
         if (!std.mem.startsWith(u8, line, "tab ")) return error.InvalidSession;
         var active_idx: usize = 0;
         var zoomed = false;
-        var it = std.mem.tokenizeScalar(u8, line["tab ".len..], ' ');
+        var pinned = false;
+        var title: ?[]u8 = null;
+        errdefer if (title) |t| gpa.free(t);
+        const body = line["tab ".len..];
+        const attrs = if (std.mem.find(u8, body, " title=")) |ti| blk: {
+            const raw_title = body[ti + " title=".len ..];
+            if (raw_title.len > 0) title = try unescape(gpa, raw_title);
+            break :blk body[0..ti];
+        } else body;
+        var it = std.mem.tokenizeScalar(u8, attrs, ' ');
         while (it.next()) |tok| {
             if (std.mem.startsWith(u8, tok, "active=")) {
                 active_idx = std.fmt.parseInt(usize, tok["active=".len..], 10) catch return error.InvalidSession;
             } else if (std.mem.startsWith(u8, tok, "zoomed=")) {
                 zoomed = std.mem.eql(u8, tok["zoomed=".len..], "1");
+            } else if (std.mem.startsWith(u8, tok, "pinned=")) {
+                pinned = std.mem.eql(u8, tok["pinned=".len..], "1");
             }
         }
         const root = try parseNode(gpa, &lines);
@@ -252,6 +275,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!SavedSession {
             .root = root,
             .active_pane_idx = active_idx,
             .zoomed = zoomed,
+            .pinned = pinned,
+            .title = title,
         });
     }
     if (sess.tabs.items.len == 0) return error.InvalidSession;
@@ -308,4 +333,44 @@ test "session serialize and parse round-trip with nested splits, ratios, zoom, a
     try std.testing.expectError(error.InvalidSession, parse(gpa, "zterm-session 1\nactive_tab 0\ntab active=0 zoomed=0\nsplit x 0.5\n"));
     try std.testing.expectError(error.InvalidSession, parse(gpa, "zterm-session 1\nactive_tab 0\ntab active=0 zoomed=0\nleaf id=0 cwd=/tmp\n"));
     try std.testing.expectError(error.InvalidSession, parse(gpa, "zterm-session 1\nactive_tab 0\ntab active=0 zoomed=0\nsplit h 9.9\nleaf id=0 cwd=/a\nleaf id=1 cwd=/b\nend\n"));
+}
+
+test "session round-trip preserves tab order, pinned flags, UTF-8 titles, and legacy v1 compat" {
+    const gpa = std.testing.allocator;
+    var ws = try mux.Workspace.init(gpa, 1);
+    defer ws.deinit();
+    try ws.split(.horizontal, 2);
+    ws.tabs.items[0].root.split.ratio = 0.25;
+    try ws.split(.vertical, 3);
+    ws.tabs.items[0].root.split.b.split.ratio = 0.72;
+    try ws.newTab(4);
+    try ws.renameTab(0, "Work \\ Тест");
+    try ws.renameTab(1, "Pinned Logs");
+    _ = ws.togglePinTab(1); // Moves to index 0
+
+    const noCwd = struct {
+        fn f(_: ?*anyopaque, _: mux.PaneId, _: std.mem.Allocator) ?[]u8 {
+            return null;
+        }
+    }.f;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try serialize(gpa, &ws, null, noCwd, &buf);
+
+    var parsed = try parse(gpa, buf.items);
+    defer parsed.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), parsed.tabs.items.len);
+    try std.testing.expect(parsed.tabs.items[0].pinned);
+    try std.testing.expectEqualStrings("Pinned Logs", parsed.tabs.items[0].title.?);
+    try std.testing.expect(!parsed.tabs.items[1].pinned);
+    try std.testing.expectEqualStrings("Work \\ Тест", parsed.tabs.items[1].title.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), parsed.tabs.items[1].root.split.ratio, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.72), parsed.tabs.items[1].root.split.b.split.ratio, 0.001);
+
+    // Legacy v1 session without pinned= or title= parses cleanly
+    var legacy = try parse(gpa, "zterm-session 1\nactive_tab 0\ntab active=0 zoomed=0\nleaf id=0 cwd=/tmp\nend\n");
+    defer legacy.deinit(gpa);
+    try std.testing.expect(!legacy.tabs.items[0].pinned);
+    try std.testing.expectEqual(@as(?[]u8, null), legacy.tabs.items[0].title);
 }

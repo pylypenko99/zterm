@@ -38,6 +38,8 @@ pub const Options = struct {
     session_path: ?[]const u8 = null,
 };
 
+pub const PointerShape = enum { text, hand, resize_ew, resize_ns, grab };
+
 pub const WaylandApp = struct {
     pub const Pane = wl_window.Pane;
     pub const Window = wl_window.Window;
@@ -94,7 +96,10 @@ pub const WaylandApp = struct {
     cursor_surface: ?*c.wl_surface = null,
     cursor_text: ?*c.wl_cursor = null,
     cursor_hand: ?*c.wl_cursor = null,
-    pointer_is_hand: bool = false,
+    cursor_ew: ?*c.wl_cursor = null,
+    cursor_ns: ?*c.wl_cursor = null,
+    cursor_grab: ?*c.wl_cursor = null,
+    pointer_shape: PointerShape = .text,
     xkb_ctx: *c.xkb_context,
     xkb_keymap: ?*c.xkb_keymap = null,
     xkb_state: ?*c.xkb_state = null,
@@ -174,6 +179,9 @@ pub const WaylandApp = struct {
         if (app.cursor_theme) |ct| {
             app.cursor_text = c.wl_cursor_theme_get_cursor(ct, "xterm") orelse c.wl_cursor_theme_get_cursor(ct, "left_ptr");
             app.cursor_hand = c.wl_cursor_theme_get_cursor(ct, "hand2") orelse c.wl_cursor_theme_get_cursor(ct, "pointer") orelse app.cursor_text;
+            app.cursor_ew = c.wl_cursor_theme_get_cursor(ct, "ew-resize") orelse c.wl_cursor_theme_get_cursor(ct, "col-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_h_double_arrow") orelse app.cursor_text;
+            app.cursor_ns = c.wl_cursor_theme_get_cursor(ct, "ns-resize") orelse c.wl_cursor_theme_get_cursor(ct, "row-resize") orelse c.wl_cursor_theme_get_cursor(ct, "sb_v_double_arrow") orelse app.cursor_text;
+            app.cursor_grab = c.wl_cursor_theme_get_cursor(ct, "grabbing") orelse c.wl_cursor_theme_get_cursor(ct, "grab") orelse c.wl_cursor_theme_get_cursor(ct, "fleur") orelse app.cursor_hand;
         }
         app.cursor_surface = c.wl_compositor_create_surface(app.compositor.?);
 
@@ -297,6 +305,7 @@ pub const WaylandApp = struct {
         };
 
         const p = try w.spawnPane(argv, cwd, raw_env, client_fd, cfg.cols, cfg.lines);
+        w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
         w.workspace.tabs.items[0].root.leaf = p.id;
         w.workspace.tabs.items[0].active_pane = p.id;
         p.rect = .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
@@ -410,6 +419,7 @@ pub const WaylandApp = struct {
             const size_changed = cfg.font_size != old_font_size;
 
             w.cfg = cfg;
+            w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
             w.opacity = cfg.opacity;
             w.blur = cfg.blur;
             w.renderer.gpu.setGammaBlending(cfg.modules.renderer.gamma_blending);
@@ -469,17 +479,23 @@ pub const WaylandApp = struct {
         return true;
     }
 
-    pub fn setPointerShape(app: *WaylandApp, hand: bool, force: bool) void {
-        if (!force and app.pointer_is_hand == hand) return;
+    pub fn setPointerShape(app: *WaylandApp, shape: PointerShape, force: bool) void {
+        if (!force and app.pointer_shape == shape) return;
         const ptr = app.pointer orelse return;
-        const cur = (if (hand) app.cursor_hand else app.cursor_text) orelse return;
+        const cur = (switch (shape) {
+            .text => app.cursor_text,
+            .hand => app.cursor_hand,
+            .resize_ew => app.cursor_ew,
+            .resize_ns => app.cursor_ns,
+            .grab => app.cursor_grab,
+        }) orelse return;
         const cs = app.cursor_surface orelse return;
         const img = cur.*.images[0];
         c.wl_pointer_set_cursor(ptr, app.pointer_serial, cs, @intCast(img.*.hotspot_x), @intCast(img.*.hotspot_y));
         c.wl_surface_attach(cs, c.wl_cursor_image_get_buffer(img), 0, 0);
         c.wl_surface_damage_buffer(cs, 0, 0, @intCast(img.*.width), @intCast(img.*.height));
         c.wl_surface_commit(cs);
-        app.pointer_is_hand = hand;
+        app.pointer_shape = shape;
     }
 
     pub fn openLink(app: *WaylandApp, uri: []const u8) void {
@@ -563,8 +579,69 @@ pub const WaylandApp = struct {
             const dir: mux.SplitDir = if (argv.len > 1 and std.mem.eql(u8, argv[1], "vertical")) .vertical else .horizontal;
             w.splitPane(dir);
             return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "resize-pane")) {
+            if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: resize-pane <left|right|up|down> [step]");
+            const dir: mux.FocusDir = if (std.mem.eql(u8, argv[1], "left"))
+                .left
+            else if (std.mem.eql(u8, argv[1], "right"))
+                .right
+            else if (std.mem.eql(u8, argv[1], "up"))
+                .up
+            else if (std.mem.eql(u8, argv[1], "down"))
+                .down
+            else
+                return server.sendMsgReply(fd, false, "expected left|right|up|down");
+            const step: f32 = if (argv.len >= 3) (std.fmt.parseFloat(f32, argv[2]) catch return server.sendMsgReply(fd, false, "bad step")) else 0.05;
+            if (w.workspace.resizeActivePane(dir, std.math.clamp(step, 0.01, 0.45))) w.relayout();
+            return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "tabs")) {
+            for (w.workspace.tabs.items, 0..) |tab, ti| {
+                const tp = w.findPane(tab.active_pane);
+                const title = tab.title orelse if (tp) |pane| (if (pane.state.term.title.items.len > 0) pane.state.term.title.items else "shell") else "shell";
+                const line = std.fmt.allocPrint(app.gpa, "{d}: active={d} pinned={d} title={s}\n", .{
+                    ti, @intFromBool(ti == w.workspace.active_tab), @intFromBool(tab.pinned), title,
+                }) catch break;
+                defer app.gpa.free(line);
+                out.appendSlice(app.gpa, line) catch {};
+            }
+            return server.sendMsgReply(fd, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "rename-tab")) {
+            var title_buf: std.ArrayList(u8) = .empty;
+            defer title_buf.deinit(app.gpa);
+            for (argv[1..], 0..) |part, idx| {
+                if (idx > 0) title_buf.append(app.gpa, ' ') catch {};
+                title_buf.appendSlice(app.gpa, part) catch {};
+            }
+            w.workspace.renameTab(w.workspace.active_tab, title_buf.items) catch return server.sendMsgReply(fd, false, "rename failed");
+            w.relayout();
+            return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "pin-tab")) {
+            const idx = w.workspace.active_tab;
+            if (argv.len < 2 or std.mem.eql(u8, argv[1], "toggle")) {
+                _ = w.workspace.togglePinTab(idx);
+            } else if (std.mem.eql(u8, argv[1], "on")) {
+                _ = w.workspace.setTabPinned(idx, true);
+            } else if (std.mem.eql(u8, argv[1], "off")) {
+                _ = w.workspace.setTabPinned(idx, false);
+            } else {
+                return server.sendMsgReply(fd, false, "expected on|off|toggle");
+            }
+            w.relayout();
+            return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "move-tab")) {
+            if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: move-tab <left|right|index>");
+            if (std.mem.eql(u8, argv[1], "left")) {
+                _ = w.workspace.moveActiveTab(-1);
+            } else if (std.mem.eql(u8, argv[1], "right")) {
+                _ = w.workspace.moveActiveTab(1);
+            } else {
+                const target = std.fmt.parseInt(usize, argv[1], 10) catch return server.sendMsgReply(fd, false, "expected left|right|index");
+                _ = w.workspace.moveTab(w.workspace.active_tab, target);
+            }
+            w.scheduleRender();
+            return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "close-pane")) {
-            w.closePane(p);
+            w.closePane(p, true);
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "set-theme")) {
             const want_dark = !(argv.len > 1 and std.mem.eql(u8, argv[1], "light"));
@@ -696,7 +773,7 @@ pub const WaylandApp = struct {
                 while (pi < w.panes.items.len) {
                     const p = w.panes.items[pi];
                     if (p.pty_closed.load(.acquire)) {
-                        w.closePane(p);
+                        w.closePane(p, true);
                         continue;
                     }
                     pi += 1;

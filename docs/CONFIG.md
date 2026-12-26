@@ -318,6 +318,10 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `Ctrl+Shift+D` / `Ctrl+Shift+R` | Спліт горизонтальний / вертикальний |
 | `Ctrl+Shift+M` | Zoom поточної панелі |
 | `Alt+Shift+Стрілки` | Перехід між спліт-панелями |
+| `Ctrl+Alt+Shift+Стрілки` | Змінити розмір активної панелі (або перетягнути межу мишею) |
+| `Ctrl+Shift+A` / подвійний клік по вкладці | Перейменувати вкладку (порожній рядок скидає назву) |
+| `Ctrl+Shift+I` | Закріпити / відкріпити вкладку (закріплені не закриваються `Ctrl+Shift+W`) |
+| `Alt+Shift+PageUp` / `Alt+Shift+PageDown` | Перемістити вкладку ліворуч / праворуч (або перетягнути мишею) |
 | `Ctrl+Shift+L` | Перемкнути тему dark / light |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Збільшити / зменшити непрозорість |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Більший / менший / стандартний шрифт |
@@ -341,7 +345,7 @@ action = "Paste"
 
 - `mods`: `Shift`, `Alt` (`Option`), `Control`, `Super` (`Command`), розділені `|`.
 - `mode`: `AppCursor`, `AppKeypad`, `Alt`, `Vi`, `Search` (префікс `~` — заперечення).
-- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
+- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
 - Також замість `action` можна вказати `chars = "..."` або `command = { program = "...", args = [...] }`.
 
 ---
@@ -383,9 +387,14 @@ zterm msg ls
 zterm msg modules
 zterm msg module ligatures off
 zterm msg module links toggle
+zterm msg tabs
 zterm msg new-window [cmd...]
 zterm msg new-tab [cmd...]
+zterm msg rename-tab [title...]
+zterm msg pin-tab [on|off|toggle]
+zterm msg move-tab left|right|<index>
 zterm msg split horizontal|vertical
+zterm msg resize-pane left|right|up|down [step]
 zterm msg close-pane
 zterm msg set-theme dark|light
 zterm msg set-opacity 0.82

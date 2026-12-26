@@ -40,6 +40,13 @@ pub const Effects = struct {
     split_horizontal: bool = false,
     split_vertical: bool = false,
     focus_pane: ?mux.FocusDir = null,
+    resize_pane: ?mux.FocusDir = null,
+    rename_tab_open: bool = false,
+    rename_tab_commit: bool = false,
+    rename_tab_buf: [128]u8 = undefined,
+    rename_tab_len: usize = 0,
+    toggle_pin_tab: bool = false,
+    move_tab_delta: i8 = 0,
     toggle_pane_zoom: bool = false,
     opacity_delta: f32 = 0,
     opacity_reset: bool = false,
@@ -104,6 +111,16 @@ pub const Effects = struct {
         e.hint_cmd = cmd;
         @memcpy(e.hint_arg_buf[0..arg.len], arg);
         e.hint_arg_len = arg.len;
+    }
+
+    pub fn renameTabText(e: *const Effects) []const u8 {
+        return e.rename_tab_buf[0..e.rename_tab_len];
+    }
+
+    pub fn setRenameTab(e: *Effects, txt: []const u8) void {
+        const n = @min(txt.len, e.rename_tab_buf.len);
+        @memcpy(e.rename_tab_buf[0..n], txt[0..n]);
+        e.rename_tab_len = n;
     }
 
     pub fn writeSlice(e: *Effects) []const u8 {
@@ -205,6 +222,8 @@ pub const State = struct {
     visible_hits: std.ArrayList(core.hints.Hit) = .empty,
     render_hints: std.ArrayList(core.url.Hint) = .empty,
     palette: palette_ui.Palette = .{},
+    rename_tab_active: bool = false,
+    rename_tab_input: std.ArrayList(u8) = .empty,
     pending_paste_active: bool = false,
     pending_paste: std.ArrayList(u8) = .empty,
     pending_paste_lines: usize = 0,
@@ -264,6 +283,7 @@ pub const State = struct {
             s.vi_select = false;
         }
         if (!m.command_palette.enabled and s.palette.active) s.palette.close();
+        if ((!m.mux.enabled or !m.mux.tabs) and s.rename_tab_active) s.closeRenameTab();
         if (!m.paste_guard.enabled and s.pending_paste_active) {
             s.pending_paste.clearRetainingCapacity();
             s.pending_paste_active = false;
@@ -275,6 +295,7 @@ pub const State = struct {
         s.visible_hits.deinit(s.gpa);
         s.render_hints.deinit(s.gpa);
         s.palette.deinit(s.gpa);
+        s.rename_tab_input.deinit(s.gpa);
         s.pending_paste.deinit(s.gpa);
         s.hovered_uri.deinit(s.gpa);
         s.search.deinit(s.gpa);
@@ -506,6 +527,23 @@ pub const State = struct {
         s.scrollToRow(target_id);
     }
 
+    pub fn openRenameTab(s: *State, initial: ?[]const u8) void {
+        s.rename_tab_active = true;
+        s.rename_tab_input.clearRetainingCapacity();
+        if (initial) |txt| {
+            const n = @min(txt.len, 120);
+            s.rename_tab_input.appendSlice(s.gpa, txt[0..n]) catch {};
+        }
+        s.overlay_gen +%= 1;
+    }
+
+    pub fn closeRenameTab(s: *State) void {
+        if (!s.rename_tab_active and s.rename_tab_input.items.len == 0) return;
+        s.rename_tab_active = false;
+        s.rename_tab_input.clearRetainingCapacity();
+        s.overlay_gen +%= 1;
+    }
+
     pub fn toggleVi(s: *State) void {
         s.vi_mode = !s.vi_mode;
         s.vi_select = false;
@@ -675,6 +713,30 @@ pub const State = struct {
             },
             .focus_pane_down => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
                 out.focus_pane = .down;
+            },
+            .resize_pane_left => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.resize_pane = .left;
+            },
+            .resize_pane_right => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.resize_pane = .right;
+            },
+            .resize_pane_up => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.resize_pane = .up;
+            },
+            .resize_pane_down => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
+                out.resize_pane = .down;
+            },
+            .rename_tab => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.rename_tab_open = true;
+            },
+            .toggle_pin_tab => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.toggle_pin_tab = true;
+            },
+            .move_tab_left => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.move_tab_delta = -1;
+            },
+            .move_tab_right => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.move_tab_delta = 1;
             },
             .toggle_pane_zoom => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.splits) {
                 out.toggle_pane_zoom = true;
@@ -865,6 +927,38 @@ pub const State = struct {
                 .enter, .char('Y') => out.confirm_paste_raw = true,
                 .char('S') => out.confirm_paste_flat = true,
                 else => {},
+            }
+            out.redraw = true;
+            return;
+        }
+
+        if (s.rename_tab_active) {
+            if (kind == .release) return;
+            switch (key) {
+                .escape => s.closeRenameTab(),
+                .enter => {
+                    out.rename_tab_commit = true;
+                    out.setRenameTab(s.rename_tab_input.items);
+                    s.closeRenameTab();
+                },
+                .backspace => {
+                    if (s.rename_tab_input.items.len > 0) {
+                        var i = s.rename_tab_input.items.len - 1;
+                        while (i > 0 and (s.rename_tab_input.items[i] & 0xc0) == 0x80) i -= 1;
+                        s.rename_tab_input.items.len = i;
+                        s.overlay_gen +%= 1;
+                    }
+                },
+                else => if (!mods.ctrl and !mods.alt and !mods.super) {
+                    if (text_cp) |cp| if (cp >= 0x20 and cp != 0x7f) {
+                        var buf: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(cp, &buf) catch return;
+                        if (s.rename_tab_input.items.len + n <= 120) {
+                            s.rename_tab_input.appendSlice(s.gpa, buf[0..n]) catch {};
+                            s.overlay_gen +%= 1;
+                        }
+                    };
+                },
             }
             out.redraw = true;
             return;
@@ -1215,6 +1309,15 @@ pub const State = struct {
                 .footer = "Bracketed paste is OFF for this program",
             };
             ov = &s.overlay_buf;
+        } else if (s.rename_tab_active) {
+            const prompt = std.fmt.bufPrint(&s.overlay_prompt_buf, "> {s}", .{s.rename_tab_input.items}) catch "> ";
+            s.overlay_buf = .{
+                .title = "Rename Tab",
+                .prompt = prompt,
+                .items = &.{},
+                .footer = "Enter apply  Empty resets title  Esc cancel",
+            };
+            ov = &s.overlay_buf;
         } else if (s.palette.active) {
             const prompt = std.fmt.bufPrint(&s.overlay_prompt_buf, "> {s}", .{s.palette.query.items}) catch "> ";
             const max_items = @min(s.overlay_items_buf.len, s.cfg.modules.command_palette.max_items);
@@ -1519,6 +1622,47 @@ test "dynamic padding and mouse hit-testing at 100% and 125% scale" {
     try eq(@as(i32, 17), fixedToPhys(fx_1360, 150));
     try eq([2]usize{ 0, 0 }, cellAtPixel(fixedToPhys(fx_1359, 150), 10, 0, 0, 7, 4, 10, 20, 10, 5));
     try eq([2]usize{ 1, 0 }, cellAtPixel(fixedToPhys(fx_1360, 150), 10, 0, 0, 7, 4, 10, 20, 10, 5));
+}
+
+test "rename tab modal and pane resize / tab pin / reorder actions" {
+    const gpa = std.testing.allocator;
+    var s = try State.init(gpa, .{ .cols = 40, .lines = 10, .history = 20 });
+    defer s.deinit();
+
+    // Open rename tab modal, type UTF-8, backspace, commit
+    var fx: Effects = .{};
+    s.keyEvent(.char('A'), 'A', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(fx.rename_tab_open);
+    s.openRenameTab("Old");
+    try std.testing.expect(s.frame(0, 0).overlay != null);
+    s.keyEvent(.backspace, null, .{}, .press, &fx);
+    s.keyEvent(.char('ї'), 'ї', .{}, .press, &fx);
+    fx = .{};
+    s.keyEvent(.enter, null, .{}, .press, &fx);
+    try std.testing.expect(!s.rename_tab_active);
+    try std.testing.expect(fx.rename_tab_commit);
+    try std.testing.expectEqualStrings("Olї", fx.renameTabText());
+
+    // Escape cancels without committing
+    s.openRenameTab("Keep");
+    fx = .{};
+    s.keyEvent(.escape, null, .{}, .press, &fx);
+    try std.testing.expect(!s.rename_tab_active);
+    try std.testing.expect(!fx.rename_tab_commit);
+
+    // Resize / pin / move actions
+    fx = .{};
+    s.keyEvent(.left, null, .{ .ctrl = true, .alt = true, .shift = true }, .press, &fx);
+    try std.testing.expectEqual(@as(?mux.FocusDir, .left), fx.resize_pane);
+    fx = .{};
+    s.keyEvent(.char('I'), 'I', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(fx.toggle_pin_tab);
+    fx = .{};
+    s.keyEvent(.page_up, null, .{ .alt = true, .shift = true }, .press, &fx);
+    try std.testing.expectEqual(@as(i8, -1), fx.move_tab_delta);
+    fx = .{};
+    s.keyEvent(.page_down, null, .{ .alt = true, .shift = true }, .press, &fx);
+    try std.testing.expectEqual(@as(i8, 1), fx.move_tab_delta);
 }
 
 test {

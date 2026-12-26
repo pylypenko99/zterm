@@ -28,6 +28,12 @@ pub const HitResult = union(enum) {
     pane: PaneId,
 };
 
+pub const DividerHit = struct {
+    node: *Node,
+    dir: SplitDir,
+    container: Rect,
+};
+
 pub const Node = union(enum) {
     leaf: PaneId,
     split: struct {
@@ -113,6 +119,48 @@ pub const Node = union(enum) {
         }
     }
 
+    fn findNearestAncestorSplit(n: *Node, target: PaneId, want_dir: SplitDir) ?*Node {
+        switch (n.*) {
+            .leaf => return null,
+            .split => |s| {
+                const branch = if (s.a.contains(target)) s.a else if (s.b.contains(target)) s.b else return null;
+                if (branch.findNearestAncestorSplit(target, want_dir)) |deeper| return deeper;
+                return if (s.dir == want_dir) n else null;
+            },
+        }
+    }
+
+    fn hitTestDivider(n: *Node, px: i32, py: i32, rect: Rect, gap: i32, half_grab: i32) ?DividerHit {
+        switch (n.*) {
+            .leaf => return null,
+            .split => |s| {
+                if (s.dir == .horizontal) {
+                    const avail = @max(0, rect.w - gap);
+                    const aw: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(avail)) * s.ratio));
+                    const bw = @max(0, avail - aw);
+                    const gx0 = rect.x + aw - half_grab;
+                    const gx1 = rect.x + aw + gap + half_grab;
+                    if (px >= gx0 and px < gx1 and py >= rect.y and py < rect.y + rect.h) {
+                        return .{ .node = n, .dir = s.dir, .container = rect };
+                    }
+                    if (s.a.hitTestDivider(px, py, .{ .x = rect.x, .y = rect.y, .w = aw, .h = rect.h }, gap, half_grab)) |hit| return hit;
+                    return s.b.hitTestDivider(px, py, .{ .x = rect.x + aw + gap, .y = rect.y, .w = bw, .h = rect.h }, gap, half_grab);
+                } else {
+                    const avail = @max(0, rect.h - gap);
+                    const ah: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(avail)) * s.ratio));
+                    const bh = @max(0, avail - ah);
+                    const gy0 = rect.y + ah - half_grab;
+                    const gy1 = rect.y + ah + gap + half_grab;
+                    if (py >= gy0 and py < gy1 and px >= rect.x and px < rect.x + rect.w) {
+                        return .{ .node = n, .dir = s.dir, .container = rect };
+                    }
+                    if (s.a.hitTestDivider(px, py, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = ah }, gap, half_grab)) |hit| return hit;
+                    return s.b.hitTestDivider(px, py, .{ .x = rect.x, .y = rect.y + ah + gap, .w = rect.w, .h = bh }, gap, half_grab);
+                }
+            },
+        }
+    }
+
     fn collectLayout(n: *const Node, gpa: std.mem.Allocator, rect: Rect, gap: i32, active: PaneId, out: *std.ArrayList(PaneRect)) !void {
         switch (n.*) {
             .leaf => |pid| try out.append(gpa, .{ .id = pid, .rect = rect, .focused = pid == active }),
@@ -139,8 +187,11 @@ pub const Tab = struct {
     root: *Node,
     active_pane: PaneId,
     zoomed: bool = false,
+    pinned: bool = false,
+    title: ?[]u8 = null,
 
-    fn deinit(t: *Tab, gpa: std.mem.Allocator) void {
+    pub fn deinit(t: *Tab, gpa: std.mem.Allocator) void {
+        if (t.title) |s| gpa.free(s);
         t.root.destroy(gpa);
     }
 };
@@ -149,6 +200,7 @@ pub const Workspace = struct {
     gpa: std.mem.Allocator,
     tabs: std.ArrayList(Tab) = .empty,
     active_tab: usize = 0,
+    show_single_tab_bar: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, initial_pane: PaneId) !Workspace {
         var ws: Workspace = .{ .gpa = gpa };
@@ -170,14 +222,138 @@ pub const Workspace = struct {
         return ws.tabs.items[ws.active_tab].zoomed;
     }
 
+    pub fn tabBarVisible(ws: *const Workspace, tab_bar_h: i32) bool {
+        if (tab_bar_h <= 0 or ws.tabs.items.len == 0) return false;
+        if (ws.show_single_tab_bar or ws.tabs.items.len > 1) return true;
+        return ws.tabs.items[0].pinned or ws.tabs.items[0].title != null;
+    }
+
     pub fn paneArea(ws: *const Workspace, viewport: Rect, tab_bar_h: i32) Rect {
-        const bar = if (ws.tabs.items.len > 1) tab_bar_h else 0;
+        const bar = if (ws.tabBarVisible(tab_bar_h)) tab_bar_h else 0;
         return .{
             .x = viewport.x,
             .y = viewport.y + bar,
             .w = viewport.w,
             .h = @max(1, viewport.h - bar),
         };
+    }
+
+    pub fn pinnedCount(ws: *const Workspace) usize {
+        var n: usize = 0;
+        for (ws.tabs.items) |t| {
+            if (t.pinned) n += 1;
+        }
+        return n;
+    }
+
+    pub fn renameTab(ws: *Workspace, idx: usize, new_title: []const u8) !void {
+        if (idx >= ws.tabs.items.len) return;
+        const tab = &ws.tabs.items[idx];
+        const next: ?[]u8 = if (new_title.len == 0) null else try ws.gpa.dupe(u8, new_title);
+        if (tab.title) |old| ws.gpa.free(old);
+        tab.title = next;
+    }
+
+    pub fn setTabPinned(ws: *Workspace, idx: usize, pinned: bool) usize {
+        if (idx >= ws.tabs.items.len) return idx;
+        if (ws.tabs.items[idx].pinned == pinned) return idx;
+        const pc_before = ws.pinnedCount();
+        const active_was_idx = ws.active_tab == idx;
+        var tab = ws.tabs.orderedRemove(idx);
+        tab.pinned = pinned;
+        // Keep pinned tabs contiguous at [0 .. pinnedCount).
+        const dest: usize = if (pinned)
+            @min(pc_before, ws.tabs.items.len)
+        else
+            @min(pc_before -| 1, ws.tabs.items.len);
+        ws.tabs.insert(ws.gpa, dest, tab) catch unreachable;
+        if (active_was_idx) {
+            ws.active_tab = dest;
+        } else {
+            if (idx < ws.active_tab) ws.active_tab -= 1;
+            if (dest <= ws.active_tab) ws.active_tab += 1;
+        }
+        return dest;
+    }
+
+    pub fn togglePinTab(ws: *Workspace, idx: usize) usize {
+        if (idx >= ws.tabs.items.len) return idx;
+        return ws.setTabPinned(idx, !ws.tabs.items[idx].pinned);
+    }
+
+    pub fn moveTab(ws: *Workspace, from: usize, to_raw: usize) usize {
+        const len = ws.tabs.items.len;
+        if (from >= len or len <= 1) return from;
+        const pc = ws.pinnedCount();
+        const is_pinned = ws.tabs.items[from].pinned;
+        const min_idx: usize = if (is_pinned) 0 else pc;
+        const max_idx: usize = if (is_pinned) (if (pc > 0) pc - 1 else 0) else len - 1;
+        const dest = std.math.clamp(to_raw, min_idx, max_idx);
+        if (dest == from) return from;
+
+        const active_was_from = ws.active_tab == from;
+        const tab = ws.tabs.orderedRemove(from);
+        ws.tabs.insert(ws.gpa, dest, tab) catch unreachable;
+        if (active_was_from) {
+            ws.active_tab = dest;
+        } else if (from < ws.active_tab and dest >= ws.active_tab) {
+            ws.active_tab -= 1;
+        } else if (from > ws.active_tab and dest <= ws.active_tab) {
+            ws.active_tab += 1;
+        }
+        return dest;
+    }
+
+    pub fn moveActiveTab(ws: *Workspace, delta: i32) bool {
+        if (ws.tabs.items.len <= 1 or delta == 0) return false;
+        const cur: i32 = @intCast(ws.active_tab);
+        const target = std.math.clamp(cur + delta, 0, @as(i32, @intCast(ws.tabs.items.len - 1)));
+        const moved = ws.moveTab(ws.active_tab, @intCast(target));
+        return moved != @as(usize, @intCast(cur));
+    }
+
+    pub fn tabIndexAt(ws: *const Workspace, px: i32, viewport: Rect) ?usize {
+        if (ws.tabs.items.len == 0 or viewport.w <= 0) return null;
+        const tw = @max(1, @divTrunc(viewport.w, @as(i32, @intCast(ws.tabs.items.len))));
+        const rel = @max(0, px - viewport.x);
+        return @min(ws.tabs.items.len - 1, @as(usize, @intCast(@divTrunc(rel, tw))));
+    }
+
+    pub fn resizeActivePane(ws: *Workspace, dir: FocusDir, step: f32) bool {
+        if (ws.tabs.items.len == 0) return false;
+        const tab = &ws.tabs.items[ws.active_tab];
+        if (tab.zoomed) return false;
+        const want_dir: SplitDir = if (dir == .left or dir == .right) .horizontal else .vertical;
+        const delta: f32 = if (dir == .left or dir == .up) -step else step;
+        const node = tab.root.findNearestAncestorSplit(tab.active_pane, want_dir) orelse return false;
+        const next = std.math.clamp(node.split.ratio + delta, 0.1, 0.9);
+        if (@abs(next - node.split.ratio) < 0.0001) return false;
+        node.split.ratio = next;
+        return true;
+    }
+
+    pub fn hitTestDivider(ws: *Workspace, px: i32, py: i32, viewport: Rect, tab_bar_h: i32, gap: i32, half_grab: i32) ?DividerHit {
+        if (ws.tabs.items.len == 0) return null;
+        const tab = &ws.tabs.items[ws.active_tab];
+        if (tab.zoomed) return null;
+        const area = ws.paneArea(viewport, tab_bar_h);
+        if (!area.contains(px, py)) return null;
+        return tab.root.hitTestDivider(px, py, area, gap, half_grab);
+    }
+
+    pub fn dragDivider(hit: DividerHit, px: i32, py: i32, gap: i32) bool {
+        const next: f32 = if (hit.dir == .horizontal) blk: {
+            const avail = @max(1, hit.container.w - gap);
+            const raw = @as(f32, @floatFromInt(px - hit.container.x)) - @as(f32, @floatFromInt(gap)) * 0.5;
+            break :blk std.math.clamp(raw / @as(f32, @floatFromInt(avail)), 0.1, 0.9);
+        } else blk: {
+            const avail = @max(1, hit.container.h - gap);
+            const raw = @as(f32, @floatFromInt(py - hit.container.y)) - @as(f32, @floatFromInt(gap)) * 0.5;
+            break :blk std.math.clamp(raw / @as(f32, @floatFromInt(avail)), 0.1, 0.9);
+        };
+        if (@abs(next - hit.node.split.ratio) < 0.0005) return false;
+        hit.node.split.ratio = next;
+        return true;
     }
 
     pub fn newTab(ws: *Workspace, pane_id: PaneId) !void {
@@ -314,10 +490,8 @@ pub const Workspace = struct {
     }
 
     pub fn hitTest(ws: *const Workspace, px: i32, py: i32, viewport: Rect, tab_bar_h: i32, gap: i32) HitResult {
-        if (ws.tabs.items.len > 1 and py >= viewport.y and py < viewport.y + tab_bar_h and px >= viewport.x and px < viewport.x + viewport.w) {
-            const tw = @max(1, @divTrunc(viewport.w, @as(i32, @intCast(ws.tabs.items.len))));
-            const idx: usize = @min(ws.tabs.items.len - 1, @as(usize, @intCast(@divTrunc(px - viewport.x, tw))));
-            return .{ .tab = idx };
+        if (ws.tabBarVisible(tab_bar_h) and py >= viewport.y and py < viewport.y + tab_bar_h and px >= viewport.x and px < viewport.x + viewport.w) {
+            if (ws.tabIndexAt(px, viewport)) |idx| return .{ .tab = idx };
         }
         var rects: std.ArrayList(PaneRect) = .empty;
         defer rects.deinit(ws.gpa);
@@ -371,4 +545,82 @@ test "mux workspace: splits, directional focus, zoom, close collapse, tabs, hitT
     try std.testing.expect(ws.closePane(1) != null);
     try std.testing.expectEqual(@as(usize, 1), ws.tabs.items.len);
     try std.testing.expectEqual(@as(?PaneId, null), ws.closePane(4));
+}
+
+test "mux resize (nested splits + divider drag) and tab rename/pin/reorder" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.init(gpa, 1);
+    defer ws.deinit();
+    ws.show_single_tab_bar = true;
+    const vp: Rect = .{ .x = 0, .y = 0, .w = 1002, .h = 624 };
+
+    // 3-level nested split: H(1, V(2, H(3, 4)))
+    try ws.split(.horizontal, 2);
+    try ws.split(.vertical, 3);
+    try ws.split(.horizontal, 4);
+    try std.testing.expectEqual(@as(PaneId, 4), ws.activePane());
+
+    // Keyboard resize targets nearest matching ancestor split (inner H for left/right, V for up/down)
+    try std.testing.expect(ws.resizeActivePane(.left, 0.15));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), ws.tabs.items[0].root.split.b.split.b.split.ratio, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), ws.tabs.items[0].root.split.ratio, 0.001);
+    try std.testing.expect(ws.resizeActivePane(.down, 0.20));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.70), ws.tabs.items[0].root.split.b.split.ratio, 0.001);
+
+    // Clamp at [0.1, 0.9]
+    for (0..10) |_| _ = ws.resizeActivePane(.left, 0.20);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), ws.tabs.items[0].root.split.b.split.b.split.ratio, 0.001);
+
+    // Zoomed resize is a no-op
+    ws.toggleZoom();
+    try std.testing.expect(!ws.resizeActivePane(.right, 0.10));
+    try std.testing.expectEqual(@as(?DividerHit, null), ws.hitTestDivider(500, 300, vp, 24, 2, 4));
+    ws.toggleZoom();
+
+    // Divider drag on outer horizontal divider (x ~ 500)
+    const outer_hit = ws.hitTestDivider(500, 100, vp, 24, 2, 4).?;
+    try std.testing.expectEqual(SplitDir.horizontal, outer_hit.dir);
+    try std.testing.expect(Workspace.dragDivider(outer_hit, 301, 100, 2));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), ws.tabs.items[0].root.split.ratio, 0.005);
+
+    // Divider drag on inner vertical divider inside right half (x > 302, y = 24 + round(598 * 0.70) = 443)
+    const inner_hit = ws.hitTestDivider(600, 443, vp, 24, 2, 4).?;
+    try std.testing.expectEqual(SplitDir.vertical, inner_hit.dir);
+    try std.testing.expect(Workspace.dragDivider(inner_hit, 600, 324, 2));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), ws.tabs.items[0].root.split.b.split.ratio, 0.01);
+
+    // Tabs: rename, pin (stays contiguous on left), reorder (respects pinned partition)
+    try ws.newTab(10);
+    try ws.newTab(20);
+    try ws.renameTab(0, "Main");
+    try ws.renameTab(1, "Build");
+    try ws.renameTab(2, "Logs");
+    try std.testing.expectEqualStrings("Build", ws.tabs.items[1].title.?);
+
+    // Pin tab 2 ("Logs") -> moves to index 0, active_tab follows to 0
+    ws.selectTab(2);
+    const pinned_idx = ws.togglePinTab(2);
+    try std.testing.expectEqual(@as(usize, 0), pinned_idx);
+    try std.testing.expectEqual(@as(usize, 0), ws.active_tab);
+    try std.testing.expect(ws.tabs.items[0].pinned);
+    try std.testing.expectEqualStrings("Logs", ws.tabs.items[0].title.?);
+
+    // Pinned tab cannot be moved into unpinned partition
+    try std.testing.expect(!ws.moveActiveTab(1));
+    try std.testing.expectEqual(@as(usize, 0), ws.active_tab);
+
+    // Unpinned tabs can reorder among themselves but cannot cross before pinned tab
+    ws.selectTab(2); // "Build"
+    try std.testing.expect(ws.moveActiveTab(-1));
+    try std.testing.expectEqual(@as(usize, 1), ws.active_tab);
+    try std.testing.expectEqualStrings("Build", ws.tabs.items[1].title.?);
+    try std.testing.expect(!ws.moveActiveTab(-1)); // blocked by pinned tab at 0
+
+    // Empty rename clears custom title
+    try ws.renameTab(1, "");
+    try std.testing.expectEqual(@as(?[]u8, null), ws.tabs.items[1].title);
+
+    // Unpin tab 0
+    _ = ws.togglePinTab(0);
+    try std.testing.expectEqual(@as(usize, 0), ws.pinnedCount());
 }

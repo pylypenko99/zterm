@@ -14,7 +14,7 @@ pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, 
     const p = w.activePane();
     var fx: appmod.Effects = .{};
     p.lock();
-    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.pending_paste_active or p.state.hints_active;
+    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.rename_tab_active or p.state.pending_paste_active or p.state.hints_active;
     p.state.keyEvent(key, text_cp, app.kb_mods, kind, &fx);
     if (fx.unhandled and !modal and kind != .release) {
         p.state.resetToBottom();
@@ -242,12 +242,13 @@ fn onPtrEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, surface: ?*c.wl
         app.pointer_win = w;
         break;
     };
-    app.setPointerShape(false, true);
+    app.setPointerShape(.text, true);
 }
 
 fn onPtrLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) callconv(.c) void {
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
     if (app.pointer_win) |w| {
+        w.clearDrags();
         const p = w.activePane();
         p.lock();
         const had = p.state.hovered_url != null;
@@ -256,7 +257,7 @@ fn onPtrLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) c
         if (had) w.scheduleRender();
     }
     app.pointer_win = null;
-    app.pointer_is_hand = false;
+    app.pointer_shape = .text;
 }
 
 fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
@@ -265,6 +266,31 @@ fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t
     app.pointer_pos_fixed = .{ sx, sy };
     const px = w.physFixed(app.pointer_pos_fixed[0]);
     const py = w.physFixed(app.pointer_pos_fixed[1]);
+    const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
+
+    if (w.drag_divider) |hit| {
+        if (mux.Workspace.dragDivider(hit, px, py, w.splitGap())) w.relayout();
+        app.setPointerShape(if (hit.dir == .horizontal) .resize_ew else .resize_ns, false);
+        return;
+    }
+    if (w.drag_tab) |from| {
+        if (w.workspace.tabIndexAt(px, vp)) |target| {
+            if (target != from) {
+                const moved = w.workspace.moveTab(from, target);
+                w.drag_tab = moved;
+                w.scheduleRender();
+            }
+        }
+        app.setPointerShape(.grab, false);
+        return;
+    }
+    if (w.cfg.modules.mux.enabled and w.cfg.modules.mux.splits) {
+        if (w.workspace.hitTestDivider(px, py, vp, w.tabBarH(), w.splitGap(), @max(4, w.physX(4)))) |hit| {
+            app.setPointerShape(if (hit.dir == .horizontal) .resize_ew else .resize_ns, false);
+            return;
+        }
+    }
+
     const p = w.activePane();
     const at = p.cellAt(&w.font, px, py);
     var fx: appmod.Effects = .{};
@@ -272,7 +298,7 @@ fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx: c.wl_fixed_t
     p.state.mouseEvent(.motion, 3, at[0], at[1], px - p.rect.x, py - p.rect.y, @intCast(p.rect.h), time, 400, app.kb_mods, &fx);
     const over_url = p.state.hovered_url != null;
     p.unlock();
-    app.setPointerShape(over_url, false);
+    app.setPointerShape(if (over_url) .hand else .text, false);
     w.applyEffects(p, &fx);
 }
 
@@ -282,13 +308,44 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
     const w = app.pointer_win orelse return;
     const px = w.physFixed(app.pointer_pos_fixed[0]);
     const py = w.physFixed(app.pointer_pos_fixed[1]);
+    const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
+
+    if (state == c.WL_POINTER_BUTTON_STATE_RELEASED and button == 0x110) {
+        if (w.drag_divider != null or w.drag_tab != null) {
+            w.clearDrags();
+            app.setPointerShape(.text, false);
+            return;
+        }
+    }
 
     if (state == c.WL_POINTER_BUTTON_STATE_PRESSED and button == 0x110) {
-        const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(w.renderer.gpu.getWidth()), .h = @intCast(w.renderer.gpu.getHeight()) };
+        if (w.cfg.modules.mux.enabled and w.cfg.modules.mux.splits) {
+            if (w.workspace.hitTestDivider(px, py, vp, w.tabBarH(), w.splitGap(), @max(4, w.physX(4)))) |hit| {
+                w.drag_divider = hit;
+                app.setPointerShape(if (hit.dir == .horizontal) .resize_ew else .resize_ns, false);
+                return;
+            }
+        }
         switch (w.workspace.hitTest(px, py, vp, w.tabBarH(), w.splitGap())) {
             .tab => |ti| {
+                const is_double = w.last_tab_click_idx == ti and (time -% w.last_tab_click_ms) < 400;
                 w.workspace.selectTab(ti);
-                w.relayout();
+                if (is_double) {
+                    w.last_tab_click_idx = null;
+                    w.drag_tab = null;
+                    const ap = w.activePane();
+                    const cur_title = w.workspace.tabs.items[ti].title;
+                    ap.lock();
+                    ap.state.openRenameTab(cur_title);
+                    ap.unlock();
+                    w.relayout();
+                } else {
+                    w.last_tab_click_idx = ti;
+                    w.last_tab_click_ms = time;
+                    w.drag_tab = ti;
+                    app.setPointerShape(.grab, false);
+                    w.relayout();
+                }
                 return;
             },
             .pane => |pid| {

@@ -649,8 +649,10 @@ enabled = true
 #                 CommandPalette/ToggleCommandPalette
 #    Вивід:       CopyLastOutput, PipeLastOutput, PipeScrollback
 #    Вкладки:     NewTab/CreateNewTab, ClosePane/CloseTab, NextTab,
-#                 PrevTab/PreviousTab, SplitHorizontal, SplitVertical,
+#                 PrevTab/PreviousTab, RenameTab, TogglePinTab/PinTab,
+#                 MoveTabLeft, MoveTabRight, SplitHorizontal, SplitVertical,
 #                 FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
+#                 ResizePaneLeft, ResizePaneRight, ResizePaneUp, ResizePaneDown,
 #                 TogglePaneZoom
 #    Вигляд:      ToggleTheme, IncreaseOpacity, DecreaseOpacity, ResetOpacity,
 #                 IncreaseFontSize, DecreaseFontSize, ResetFontSize
@@ -669,6 +671,9 @@ enabled = true
 #    Ctrl+Tab / Ctrl+Shift+Tab — наступна / попередня вкладка
 #    Ctrl+Shift+D / R / M      — спліт гориз. / вертик. / zoom панелі
 #    Alt+Shift+Стрілки         — перехід між панелями
+#    Ctrl+Alt+Shift+Стрілки    — зміна розміру панелі (або перетягування межі мишею)
+#    Ctrl+Shift+A / I          — перейменувати / закріпити вкладку (подвійний клік теж перейменовує)
+#    Alt+Shift+PgUp / PgDn     — перемістити вкладку (або перетягування мишею)
 #    Ctrl+Shift+L              — перемкнути тему dark/light
 #    Ctrl+Shift+PgUp / PgDn    — змінити прозорість
 #    Ctrl+= / Ctrl+- / Ctrl+0  — розмір шрифту
