@@ -1,7 +1,7 @@
 # Maintainer: pylypenko99 <pylypenko99@users.noreply.github.com>
 
 pkgname=zterm-git
-pkgver=0.1.0.r14.g09b845e
+pkgver=0.1.0.r29.g88ec600
 pkgrel=1
 pkgdesc="Fast, modular Wayland terminal emulator written in Zig"
 arch=('x86_64' 'aarch64')
@@ -61,6 +61,7 @@ check() {
 package() {
   cd "$pkgname"
   install -Dm755 "$srcdir/zig-out/bin/zterm" "$pkgdir/usr/bin/zterm"
+  install -Dm755 "$srcdir/zig-out/bin/zterm-client" "$pkgdir/usr/bin/zterm-client"
   install -Dm644 docs/zterm.example.toml "$pkgdir/etc/xdg/zterm/zterm.toml"
   install -Dm644 extra/zterm.desktop "$pkgdir/usr/share/applications/zterm.desktop"
   install -Dm644 extra/zterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/zterm.svg"
