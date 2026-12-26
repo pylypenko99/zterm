@@ -2,7 +2,8 @@
 
 layout(push_constant) uniform Globals {
     vec2 inv_size;
-    vec2 pad;
+    float gamma;
+    float contrast;
 } pc;
 
 layout(location = 0) in ivec2 a_pos;

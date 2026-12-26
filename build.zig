@@ -247,7 +247,7 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     });
     mod.addImport("c", c_mod);
     Shared.init(b, target, optimize).addTo(mod);
-    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "opengl32", "dwrite" }) |lib| {
+    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "advapi32", "opengl32", "dwrite" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 
@@ -259,8 +259,12 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     const shaders_step = b.step("shaders", "Recompile Vulkan SPIR-V shaders using glslc");
     const compile_vs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.vert", "-o", "src/win/shader.vert.spv" });
     const compile_fs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.frag", "-o", "src/win/shader.frag.spv" });
+    const compile_ivs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/img.vert", "-o", "src/win/img.vert.spv" });
+    const compile_ifs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/img.frag", "-o", "src/win/img.frag.spv" });
     shaders_step.dependOn(&compile_vs.step);
     shaders_step.dependOn(&compile_fs.step);
+    shaders_step.dependOn(&compile_ivs.step);
+    shaders_step.dependOn(&compile_ifs.step);
 
     const oc_step = b.step("openconsole", "Download latest Microsoft OpenConsole (conpty.dll + OpenConsole.exe) into zig-out/bin");
     const fetch_oc = b.addSystemCommand(&.{
@@ -290,4 +294,15 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     vk_test_mod.addImport("c", c_mod);
     const vk_tests = b.addTest(.{ .name = "test-win-vk", .root_module = vk_test_mod });
     test_step.dependOn(&b.addRunArtifact(vk_tests).step);
+
+    const font_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/font.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    font_test_mod.addImport("c", c_mod);
+    font_test_mod.addImport("render", Shared.init(b, target, .safe).render);
+    font_test_mod.linkSystemLibrary("dwrite", .{});
+    const font_tests = b.addTest(.{ .name = "test-win-font", .root_module = font_test_mod });
+    test_step.dependOn(&b.addRunArtifact(font_tests).step);
 }

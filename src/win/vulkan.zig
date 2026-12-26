@@ -1,14 +1,18 @@
-//! Vulkan 1.0 renderer backend for Windows: one instanced draw call per frame
-//! with dual-source ClearType blending (and standard alpha fallback).
+//! Vulkan 1.0 renderer backend for Windows: instanced quad draw calls with
+//! dual-source ClearType blending, gamma/contrast tuning, and cached image
+//! textures for Kitty Graphics / Sixel.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
 const render = @import("render");
+const gpu_mod = @import("gpu.zig");
 const Quad = render.Quad;
+const DrawImage = gpu_mod.DrawImage;
 const Rgb = @import("core").palette.Rgb;
 const atlas_size = render.atlas_size;
 
 const max_frames_in_flight = 2;
+const max_img_sets = 64;
 
 const UploadRect = struct {
     x: u32,
@@ -16,6 +20,24 @@ const UploadRect = struct {
     w: u32,
     h: u32,
     offset: usize,
+};
+
+const ImgUpload = struct {
+    image: vk.Image,
+    w: u32,
+    h: u32,
+    offset: usize,
+};
+
+const VkTexEntry = struct {
+    image: vk.Image,
+    mem: vk.DeviceMemory,
+    view: vk.ImageView,
+    desc_set: vk.DescriptorSet,
+    gen: u64,
+    w: u32,
+    h: u32,
+    last_use: u64,
 };
 
 const FrameData = struct {
@@ -32,8 +54,23 @@ const FrameData = struct {
     stage_cap: usize = 0,
 };
 
+const ImgPushConstants = extern struct {
+    inv_w: f32,
+    inv_h: f32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+};
+
 const vert_spv align(4) = @embedFile("shader.vert.spv").*;
 const frag_spv align(4) = @embedFile("shader.frag.spv").*;
+const img_vert_spv align(4) = @embedFile("img.vert.spv").*;
+const img_frag_spv align(4) = @embedFile("img.frag.spv").*;
 
 fn check(res: vk.Result) !void {
     if (res != vk.SUCCESS) {
@@ -54,6 +91,9 @@ pub const VulkanGpu = struct {
     width: u32,
     height: u32,
     opacity: f32 = 1.0,
+    opacity_cells: bool = false,
+    gamma_blending: bool = false,
+    text_contrast: f32 = 1.0,
 
     vk_loader: vk.Loader,
     instance: vk.Instance = null,
@@ -82,6 +122,13 @@ pub const VulkanGpu = struct {
     pipe_layout: vk.PipelineLayout = .null_handle,
     pipeline: vk.Pipeline = .null_handle,
 
+    img_sampler: vk.Sampler = .null_handle,
+    img_desc_pool: vk.DescriptorPool = .null_handle,
+    img_pipe_layout: vk.PipelineLayout = .null_handle,
+    img_pipeline: vk.Pipeline = .null_handle,
+    img_texs: std.AutoHashMapUnmanaged(u32, VkTexEntry) = .empty,
+    frame_seq: u64 = 0,
+
     atlas_image: vk.Image = .null_handle,
     atlas_mem: vk.DeviceMemory = .null_handle,
     atlas_view: vk.ImageView = .null_handle,
@@ -95,6 +142,7 @@ pub const VulkanGpu = struct {
 
     pending_uploads: std.ArrayList(UploadRect) = .empty,
     pending_pixels: std.ArrayList(u8) = .empty,
+    back_scratch: std.ArrayList(Quad) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, hwnd: c.HWND, width: u32, height: u32) !VulkanGpu {
         var loader = try vk.Loader.load();
@@ -119,6 +167,7 @@ pub const VulkanGpu = struct {
         if (!try r.createSwapchain(false)) return error.ZeroExtent;
         try r.createRenderPass();
         try r.createPipeline();
+        try r.createImagePipeline();
         try r.createFramebuffers();
         try r.createSyncObjects();
         return r;
@@ -127,6 +176,16 @@ pub const VulkanGpu = struct {
     pub fn deinit(r: *VulkanGpu) void {
         r.destroyObjects();
         r.vk_loader.unload();
+    }
+
+    fn destroyTexEntry(r: *VulkanGpu, e: VkTexEntry) void {
+        const l = &r.vk_loader;
+        if (e.desc_set != .null_handle and r.img_desc_pool != .null_handle) {
+            _ = l.freeDescriptorSets(r.device, r.img_desc_pool, 1, @ptrCast(&e.desc_set));
+        }
+        if (e.view != .null_handle) l.destroyImageView(r.device, e.view, null);
+        if (e.image != .null_handle) l.destroyImage(r.device, e.image, null);
+        if (e.mem != .null_handle) l.freeMemory(r.device, e.mem, null);
     }
 
     fn destroySwapchainResources(r: *VulkanGpu) void {
@@ -146,6 +205,10 @@ pub const VulkanGpu = struct {
         const l = &r.vk_loader;
         if (r.device != null) {
             _ = l.deviceWaitIdle(r.device);
+            var it = r.img_texs.valueIterator();
+            while (it.next()) |e| r.destroyTexEntry(e.*);
+            r.img_texs.clearRetainingCapacity();
+
             for (&r.frames) |*f| {
                 if (f.inst_mapped != null and f.inst_mem != .null_handle) l.unmapMemory(r.device, f.inst_mem);
                 if (f.inst_buf != .null_handle) l.destroyBuffer(r.device, f.inst_buf, null);
@@ -162,6 +225,10 @@ pub const VulkanGpu = struct {
                 l.destroySwapchainKHR(r.device, r.swapchain, null);
                 r.swapchain = .null_handle;
             }
+            if (r.img_pipeline != .null_handle) l.destroyPipeline(r.device, r.img_pipeline, null);
+            if (r.img_pipe_layout != .null_handle) l.destroyPipelineLayout(r.device, r.img_pipe_layout, null);
+            if (r.img_desc_pool != .null_handle) l.destroyDescriptorPool(r.device, r.img_desc_pool, null);
+            if (r.img_sampler != .null_handle) l.destroySampler(r.device, r.img_sampler, null);
             if (r.pipeline != .null_handle) l.destroyPipeline(r.device, r.pipeline, null);
             if (r.pipe_layout != .null_handle) l.destroyPipelineLayout(r.device, r.pipe_layout, null);
             if (r.render_pass != .null_handle) l.destroyRenderPass(r.device, r.render_pass, null);
@@ -175,12 +242,14 @@ pub const VulkanGpu = struct {
             l.destroyDevice(r.device, null);
             r.device = null;
         }
+        r.img_texs.deinit(r.gpa);
         r.swapchain_images.deinit(r.gpa);
         r.swapchain_views.deinit(r.gpa);
         r.framebuffers.deinit(r.gpa);
         r.render_finished.deinit(r.gpa);
         r.pending_uploads.deinit(r.gpa);
         r.pending_pixels.deinit(r.gpa);
+        r.back_scratch.deinit(r.gpa);
         if (r.instance != null) {
             if (r.surface != .null_handle) {
                 l.destroySurfaceKHR(r.instance, r.surface, null);
@@ -630,7 +699,7 @@ pub const VulkanGpu = struct {
     fn createPipeline(r: *VulkanGpu) !void {
         const l = &r.vk_loader;
         const pcr: vk.PushConstantRange = .{
-            .stage_flags = vk.SHADER_STAGE_VERTEX_BIT,
+            .stage_flags = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT,
             .offset = 0,
             .size = 16,
         };
@@ -748,6 +817,102 @@ pub const VulkanGpu = struct {
         try check(l.createGraphicsPipelines(r.device, 0, 1, @ptrCast(&gpci), null, @ptrCast(&r.pipeline)));
     }
 
+    fn createImagePipeline(r: *VulkanGpu) !void {
+        const l = &r.vk_loader;
+        const sci: vk.SamplerCreateInfo = .{
+            .mag_filter = vk.FILTER_LINEAR,
+            .min_filter = vk.FILTER_LINEAR,
+            .mipmap_mode = vk.SAMPLER_MIPMAP_MODE_NEAREST,
+            .address_mode_u = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .address_mode_v = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .address_mode_w = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        };
+        try check(l.createSampler(r.device, &sci, null, &r.img_sampler));
+
+        const pool_size: vk.DescriptorPoolSize = .{
+            .type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptor_count = max_img_sets,
+        };
+        const dpci: vk.DescriptorPoolCreateInfo = .{
+            .flags = vk.DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .max_sets = max_img_sets,
+            .pool_size_count = 1,
+            .p_pool_sizes = @ptrCast(&pool_size),
+        };
+        try check(l.createDescriptorPool(r.device, &dpci, null, &r.img_desc_pool));
+
+        const pcr: vk.PushConstantRange = .{
+            .stage_flags = vk.SHADER_STAGE_VERTEX_BIT,
+            .offset = 0,
+            .size = @sizeOf(ImgPushConstants),
+        };
+        const plci: vk.PipelineLayoutCreateInfo = .{
+            .set_layout_count = 1,
+            .p_set_layouts = @ptrCast(&r.desc_set_layout),
+            .push_constant_range_count = 1,
+            .p_push_constant_ranges = @ptrCast(&pcr),
+        };
+        try check(l.createPipelineLayout(r.device, &plci, null, &r.img_pipe_layout));
+
+        const vs_words: [*]const u32 = @ptrCast(@alignCast(&img_vert_spv));
+        const fs_words: [*]const u32 = @ptrCast(@alignCast(&img_frag_spv));
+        var vs_mod: vk.ShaderModule = .null_handle;
+        try check(l.createShaderModule(r.device, &.{ .code_size = img_vert_spv.len, .p_code = vs_words }, null, &vs_mod));
+        defer l.destroyShaderModule(r.device, vs_mod, null);
+        var fs_mod: vk.ShaderModule = .null_handle;
+        try check(l.createShaderModule(r.device, &.{ .code_size = img_frag_spv.len, .p_code = fs_words }, null, &fs_mod));
+        defer l.destroyShaderModule(r.device, fs_mod, null);
+
+        const stages = [_]vk.PipelineShaderStageCreateInfo{
+            .{ .stage = vk.SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .p_name = "main" },
+            .{ .stage = vk.SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .p_name = "main" },
+        };
+        const vis: vk.PipelineVertexInputStateCreateInfo = .{};
+        const ias: vk.PipelineInputAssemblyStateCreateInfo = .{ .topology = vk.PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
+        const vps: vk.PipelineViewportStateCreateInfo = .{ .viewport_count = 1, .scissor_count = 1 };
+        const ras: vk.PipelineRasterizationStateCreateInfo = .{
+            .polygon_mode = vk.POLYGON_MODE_FILL,
+            .cull_mode = vk.CULL_MODE_NONE,
+            .front_face = vk.FRONT_FACE_COUNTER_CLOCKWISE,
+            .line_width = 1.0,
+        };
+        const ms: vk.PipelineMultisampleStateCreateInfo = .{ .rasterization_samples = vk.SAMPLE_COUNT_1_BIT };
+        const blend_att: vk.PipelineColorBlendAttachmentState = .{
+            .blend_enable = vk.TRUE,
+            .src_color_blend_factor = vk.BLEND_FACTOR_SRC_ALPHA,
+            .dst_color_blend_factor = vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .color_blend_op = vk.BLEND_OP_ADD,
+            .src_alpha_blend_factor = vk.BLEND_FACTOR_ONE,
+            .dst_alpha_blend_factor = vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .alpha_blend_op = vk.BLEND_OP_ADD,
+            .color_write_mask = vk.COLOR_COMPONENT_ALL,
+        };
+        const cbs: vk.PipelineColorBlendStateCreateInfo = .{
+            .attachment_count = 1,
+            .p_attachments = @ptrCast(&blend_att),
+        };
+        const dyn_states = [_]i32{ vk.DYNAMIC_STATE_VIEWPORT, vk.DYNAMIC_STATE_SCISSOR };
+        const dyn: vk.PipelineDynamicStateCreateInfo = .{
+            .dynamic_state_count = dyn_states.len,
+            .p_dynamic_states = &dyn_states,
+        };
+        const gpci: vk.GraphicsPipelineCreateInfo = .{
+            .stage_count = stages.len,
+            .p_stages = &stages,
+            .p_vertex_input_state = &vis,
+            .p_input_assembly_state = &ias,
+            .p_viewport_state = &vps,
+            .p_rasterization_state = &ras,
+            .p_multisample_state = &ms,
+            .p_color_blend_state = &cbs,
+            .p_dynamic_state = &dyn,
+            .layout = r.img_pipe_layout,
+            .render_pass = r.render_pass,
+            .subpass = 0,
+        };
+        try check(l.createGraphicsPipelines(r.device, 0, 1, @ptrCast(&gpci), null, @ptrCast(&r.img_pipeline)));
+    }
+
     fn createSyncObjects(r: *VulkanGpu) !void {
         const l = &r.vk_loader;
         for (&r.frames) |*f| {
@@ -756,6 +921,72 @@ pub const VulkanGpu = struct {
             const fence_ci: vk.FenceCreateInfo = .{ .flags = vk.FENCE_CREATE_SIGNALED_BIT };
             try check(l.createFence(r.device, &fence_ci, null, &f.in_flight));
         }
+    }
+
+    fn createTexEntry(r: *VulkanGpu, w: u32, h: u32, gen: u64) !VkTexEntry {
+        const l = &r.vk_loader;
+        var e: VkTexEntry = .{
+            .image = .null_handle,
+            .mem = .null_handle,
+            .view = .null_handle,
+            .desc_set = .null_handle,
+            .gen = gen,
+            .w = w,
+            .h = h,
+            .last_use = r.frame_seq,
+        };
+        errdefer r.destroyTexEntry(e);
+
+        const ici: vk.ImageCreateInfo = .{
+            .image_type = vk.IMAGE_TYPE_2D,
+            .format = vk.FORMAT_R8G8B8A8_UNORM,
+            .extent = .{ .width = w, .height = h, .depth = 1 },
+            .mip_levels = 1,
+            .array_layers = 1,
+            .samples = vk.SAMPLE_COUNT_1_BIT,
+            .tiling = vk.IMAGE_TILING_OPTIMAL,
+            .usage = vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT,
+            .sharing_mode = vk.SHARING_MODE_EXCLUSIVE,
+            .initial_layout = vk.IMAGE_LAYOUT_UNDEFINED,
+        };
+        try check(l.createImage(r.device, &ici, null, &e.image));
+        var req: vk.MemoryRequirements = .{};
+        l.getImageMemoryRequirements(r.device, e.image, &req);
+        const mai: vk.MemoryAllocateInfo = .{
+            .allocation_size = req.size,
+            .memory_type_index = try r.findMemType(req.memory_type_bits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        };
+        try check(l.allocateMemory(r.device, &mai, null, &e.mem));
+        try check(l.bindImageMemory(r.device, e.image, e.mem, 0));
+
+        const ivci: vk.ImageViewCreateInfo = .{
+            .image = e.image,
+            .view_type = vk.IMAGE_VIEW_TYPE_2D,
+            .format = vk.FORMAT_R8G8B8A8_UNORM,
+        };
+        try check(l.createImageView(r.device, &ivci, null, &e.view));
+
+        const dsai: vk.DescriptorSetAllocateInfo = .{
+            .descriptor_pool = r.img_desc_pool,
+            .descriptor_set_count = 1,
+            .p_set_layouts = @ptrCast(&r.desc_set_layout),
+        };
+        try check(l.allocateDescriptorSets(r.device, &dsai, @ptrCast(&e.desc_set)));
+
+        const img_info: vk.DescriptorImageInfo = .{
+            .sampler = r.img_sampler,
+            .image_view = e.view,
+            .image_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        const wds: vk.WriteDescriptorSet = .{
+            .dst_set = e.desc_set,
+            .dst_binding = 0,
+            .descriptor_count = 1,
+            .descriptor_type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .p_image_info = @ptrCast(&img_info),
+        };
+        l.updateDescriptorSets(r.device, 1, @ptrCast(&wds), 0, null);
+        return e;
     }
 
     fn recreateSwapchain(r: *VulkanGpu) !bool {
@@ -781,8 +1012,37 @@ pub const VulkanGpu = struct {
         };
     }
 
+    fn drawImageCmd(r: *VulkanGpu, cmd: vk.CommandBuffer, im: DrawImage) void {
+        if (im.dst_w <= 0 or im.dst_h <= 0 or im.img_w == 0 or im.img_h == 0) return;
+        const entry = r.img_texs.getPtr(im.id) orelse return;
+        const sw: f32 = @floatFromInt(if (im.src_w > 0) im.src_w else im.img_w -| im.src_x);
+        const sh: f32 = @floatFromInt(if (im.src_h > 0) im.src_h else im.img_h -| im.src_y);
+        const tu0: f32 = @as(f32, @floatFromInt(im.src_x)) / @as(f32, @floatFromInt(im.img_w));
+        const tv0: f32 = @as(f32, @floatFromInt(im.src_y)) / @as(f32, @floatFromInt(im.img_h));
+        const pc: ImgPushConstants = .{
+            .inv_w = 1.0 / @as(f32, @floatFromInt(r.swapchain_extent.width)),
+            .inv_h = 1.0 / @as(f32, @floatFromInt(r.swapchain_extent.height)),
+            .dst_x = @floatFromInt(im.dst_x),
+            .dst_y = @floatFromInt(im.dst_y),
+            .dst_w = @floatFromInt(im.dst_w),
+            .dst_h = @floatFromInt(im.dst_h),
+            .u0 = tu0,
+            .v0 = tv0,
+            .u1 = tu0 + sw / @as(f32, @floatFromInt(im.img_w)),
+            .v1 = tv0 + sh / @as(f32, @floatFromInt(im.img_h)),
+        };
+        r.vk_loader.cmdBindDescriptorSets(cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.img_pipe_layout, 0, 1, @ptrCast(&entry.desc_set), 0, null);
+        r.vk_loader.cmdPushConstants(cmd, r.img_pipe_layout, vk.SHADER_STAGE_VERTEX_BIT, 0, @sizeOf(ImgPushConstants), &pc);
+        r.vk_loader.cmdDraw(cmd, 4, 1, 0, 0);
+    }
+
     pub fn present(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
+        return r.presentWithImages(bg, back, front, &.{});
+    }
+
+    pub fn presentWithImages(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
         const l = &r.vk_loader;
+        r.frame_seq +%= 1;
         if (r.need_recreate) {
             if (!try r.recreateSwapchain()) return;
         }
@@ -803,7 +1063,83 @@ pub const VulkanGpu = struct {
 
         try check(l.resetFences(r.device, 1, @ptrCast(&f.in_flight)));
 
-        const n = back.len + front.len;
+        var eff_back = back;
+        if (r.opacity_cells and r.opacity < 0.999 and back.len > 0) {
+            r.back_scratch.clearRetainingCapacity();
+            try r.back_scratch.ensureTotalCapacity(r.gpa, back.len);
+            const op_u8: u8 = @intFromFloat(@round(r.opacity * 255.0));
+            for (back) |q| {
+                var mq = q;
+                if (mq.kind == .solid) {
+                    mq.color[3] = @intCast((@as(u16, mq.color[3]) * @as(u16, op_u8)) / 255);
+                }
+                r.back_scratch.appendAssumeCapacity(mq);
+            }
+            eff_back = r.back_scratch.items;
+        }
+
+        // Prepare any new or updated Kitty/Sixel image textures.
+        var img_uploads: std.ArrayList(ImgUpload) = .empty;
+        defer img_uploads.deinit(r.gpa);
+        var stage_extra: std.ArrayList(u8) = .empty;
+        defer stage_extra.deinit(r.gpa);
+        var waited_idle = false;
+
+        if (images.len > 0) {
+            const atlas_base = r.pending_pixels.items.len;
+            for (images) |im| {
+                if (im.dst_w <= 0 or im.dst_h <= 0 or im.img_w == 0 or im.img_h == 0) continue;
+                const need = @as(usize, im.img_w) * @as(usize, im.img_h) * 4;
+                if (im.rgba.len < need) continue;
+
+                if (r.img_texs.getPtr(im.id)) |existing| {
+                    existing.last_use = r.frame_seq;
+                    if (existing.gen == im.gen and existing.w == im.img_w and existing.h == im.img_h) continue;
+                    if (!waited_idle) {
+                        _ = l.deviceWaitIdle(r.device);
+                        waited_idle = true;
+                    }
+                    const old = existing.*;
+                    r.destroyTexEntry(old);
+                    const fresh = try r.createTexEntry(im.img_w, im.img_h, im.gen);
+                    existing.* = fresh;
+                    const off = atlas_base + stage_extra.items.len;
+                    try stage_extra.appendSlice(r.gpa, im.rgba[0..need]);
+                    try img_uploads.append(r.gpa, .{ .image = fresh.image, .w = im.img_w, .h = im.img_h, .offset = off });
+                } else {
+                    if (r.img_texs.count() >= max_img_sets) {
+                        var oldest_key: ?u32 = null;
+                        var oldest_use: u64 = std.math.maxInt(u64);
+                        var it = r.img_texs.iterator();
+                        while (it.next()) |kv| {
+                            if (kv.value_ptr.last_use < r.frame_seq and kv.value_ptr.last_use < oldest_use) {
+                                oldest_use = kv.value_ptr.last_use;
+                                oldest_key = kv.key_ptr.*;
+                            }
+                        }
+                        if (oldest_key) |ok| {
+                            if (!waited_idle) {
+                                _ = l.deviceWaitIdle(r.device);
+                                waited_idle = true;
+                            }
+                            if (r.img_texs.fetchRemove(ok)) |rm| r.destroyTexEntry(rm.value);
+                        } else {
+                            continue;
+                        }
+                    }
+                    const fresh = r.createTexEntry(im.img_w, im.img_h, im.gen) catch continue;
+                    r.img_texs.put(r.gpa, im.id, fresh) catch {
+                        r.destroyTexEntry(fresh);
+                        continue;
+                    };
+                    const off = atlas_base + stage_extra.items.len;
+                    try stage_extra.appendSlice(r.gpa, im.rgba[0..need]);
+                    try img_uploads.append(r.gpa, .{ .image = fresh.image, .w = im.img_w, .h = im.img_h, .offset = off });
+                }
+            }
+        }
+
+        const n = eff_back.len + front.len;
         if (n > f.inst_cap) {
             if (f.inst_mapped != null and f.inst_mem != .null_handle) l.unmapMemory(r.device, f.inst_mem);
             if (f.inst_buf != .null_handle) l.destroyBuffer(r.device, f.inst_buf, null);
@@ -825,7 +1161,7 @@ pub const VulkanGpu = struct {
         }
         if (n > 0) {
             const dst = f.inst_mapped.?;
-            const a = std.mem.sliceAsBytes(back);
+            const a = std.mem.sliceAsBytes(eff_back);
             const b = std.mem.sliceAsBytes(front);
             if (a.len > 0) @memcpy(dst[0..a.len], a);
             if (b.len > 0) @memcpy(dst[a.len..][0..b.len], b);
@@ -835,9 +1171,9 @@ pub const VulkanGpu = struct {
         const cbbi: vk.CommandBufferBeginInfo = .{ .flags = vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
         try check(l.beginCommandBuffer(f.cmd, &cbbi));
 
-        if (r.pending_uploads.items.len > 0) {
-            const px_bytes = r.pending_pixels.items;
-            if (px_bytes.len > f.stage_cap) {
+        const total_stage = r.pending_pixels.items.len + stage_extra.items.len;
+        if (total_stage > 0) {
+            if (total_stage > f.stage_cap) {
                 if (f.stage_mapped != null and f.stage_mem != .null_handle) l.unmapMemory(r.device, f.stage_mem);
                 if (f.stage_buf != .null_handle) l.destroyBuffer(r.device, f.stage_buf, null);
                 if (f.stage_mem != .null_handle) l.freeMemory(r.device, f.stage_mem, null);
@@ -845,7 +1181,7 @@ pub const VulkanGpu = struct {
                 f.stage_buf = .null_handle;
                 f.stage_mem = .null_handle;
                 f.stage_cap = 0;
-                const cap = try std.math.ceilPowerOfTwo(usize, @max(px_bytes.len, 65536));
+                const cap = try std.math.ceilPowerOfTwo(usize, @max(total_stage, 65536));
                 try r.createBuffer(
                     cap,
                     vk.BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -856,8 +1192,12 @@ pub const VulkanGpu = struct {
                 );
                 f.stage_cap = cap;
             }
-            @memcpy(f.stage_mapped.?[0..px_bytes.len], px_bytes);
+            const atlas_px = r.pending_pixels.items;
+            if (atlas_px.len > 0) @memcpy(f.stage_mapped.?[0..atlas_px.len], atlas_px);
+            if (stage_extra.items.len > 0) @memcpy(f.stage_mapped.?[atlas_px.len..][0..stage_extra.items.len], stage_extra.items);
+        }
 
+        if (r.pending_uploads.items.len > 0) {
             const to_dst: vk.ImageMemoryBarrier = .{
                 .src_access_mask = if (r.atlas_layout == vk.IMAGE_LAYOUT_UNDEFINED) 0 else vk.ACCESS_SHADER_READ_BIT,
                 .dst_access_mask = vk.ACCESS_TRANSFER_WRITE_BIT,
@@ -902,6 +1242,31 @@ pub const VulkanGpu = struct {
             r.atlas_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
 
+        for (img_uploads.items) |iu| {
+            const to_dst: vk.ImageMemoryBarrier = .{
+                .src_access_mask = 0,
+                .dst_access_mask = vk.ACCESS_TRANSFER_WRITE_BIT,
+                .old_layout = vk.IMAGE_LAYOUT_UNDEFINED,
+                .new_layout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .image = iu.image,
+            };
+            l.cmdPipelineBarrier(f.cmd, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, @ptrCast(&to_dst));
+            const bic: vk.BufferImageCopy = .{
+                .buffer_offset = iu.offset,
+                .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+                .image_extent = .{ .width = iu.w, .height = iu.h, .depth = 1 },
+            };
+            l.cmdCopyBufferToImage(f.cmd, f.stage_buf, iu.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @ptrCast(&bic));
+            const to_read: vk.ImageMemoryBarrier = .{
+                .src_access_mask = vk.ACCESS_TRANSFER_WRITE_BIT,
+                .dst_access_mask = vk.ACCESS_SHADER_READ_BIT,
+                .old_layout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .new_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .image = iu.image,
+            };
+            l.cmdPipelineBarrier(f.cmd, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, @ptrCast(&to_read));
+        }
+
         const clear: vk.ClearValue = .{ .color = .{
             @as(f32, @floatFromInt(bg.r)) / 255.0,
             @as(f32, @floatFromInt(bg.g)) / 255.0,
@@ -928,22 +1293,59 @@ pub const VulkanGpu = struct {
         const sc: vk.Rect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = r.swapchain_extent };
         l.cmdSetViewport(f.cmd, 0, 1, @ptrCast(&vp));
         l.cmdSetScissor(f.cmd, 0, 1, @ptrCast(&sc));
-        l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
-        l.cmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipe_layout, 0, 1, @ptrCast(&r.desc_set), 0, null);
 
         const inv = [4]f32{
             1.0 / @as(f32, @floatFromInt(r.swapchain_extent.width)),
             1.0 / @as(f32, @floatFromInt(r.swapchain_extent.height)),
-            0,
-            0,
+            if (r.gamma_blending) 1.0 else 0.0,
+            r.text_contrast,
         };
-        l.cmdPushConstants(f.cmd, r.pipe_layout, vk.SHADER_STAGE_VERTEX_BIT, 0, 16, &inv);
+        const pc_stages = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT;
+        const off: vk.DeviceSize = 0;
 
-        if (n > 0) {
-            const off: vk.DeviceSize = 0;
-            l.cmdBindVertexBuffers(f.cmd, 0, 1, @ptrCast(&f.inst_buf), @ptrCast(&off));
-            l.cmdDraw(f.cmd, 4, @intCast(n), 0, 0);
+        if (images.len == 0) {
+            if (n > 0) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+                l.cmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipe_layout, 0, 1, @ptrCast(&r.desc_set), 0, null);
+                l.cmdPushConstants(f.cmd, r.pipe_layout, pc_stages, 0, 16, &inv);
+                l.cmdBindVertexBuffers(f.cmd, 0, 1, @ptrCast(&f.inst_buf), @ptrCast(&off));
+                l.cmdDraw(f.cmd, 4, @intCast(n), 0, 0);
+            }
+        } else {
+            if (eff_back.len > 0) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+                l.cmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipe_layout, 0, 1, @ptrCast(&r.desc_set), 0, null);
+                l.cmdPushConstants(f.cmd, r.pipe_layout, pc_stages, 0, 16, &inv);
+                l.cmdBindVertexBuffers(f.cmd, 0, 1, @ptrCast(&f.inst_buf), @ptrCast(&off));
+                l.cmdDraw(f.cmd, 4, @intCast(eff_back.len), 0, 0);
+            }
+            var has_below = false;
+            for (images) |im| if (im.z_index < 0) {
+                has_below = true;
+                break;
+            };
+            if (has_below) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.img_pipeline);
+                for (images) |im| if (im.z_index < 0) r.drawImageCmd(f.cmd, im);
+            }
+            if (front.len > 0) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+                l.cmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.pipe_layout, 0, 1, @ptrCast(&r.desc_set), 0, null);
+                l.cmdPushConstants(f.cmd, r.pipe_layout, pc_stages, 0, 16, &inv);
+                l.cmdBindVertexBuffers(f.cmd, 0, 1, @ptrCast(&f.inst_buf), @ptrCast(&off));
+                l.cmdDraw(f.cmd, 4, @intCast(front.len), 0, @intCast(eff_back.len));
+            }
+            var has_above = false;
+            for (images) |im| if (im.z_index >= 0) {
+                has_above = true;
+                break;
+            };
+            if (has_above) {
+                l.cmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, r.img_pipeline);
+                for (images) |im| if (im.z_index >= 0) r.drawImageCmd(f.cmd, im);
+            }
         }
+
         l.cmdEndRenderPass(f.cmd);
         try check(l.endCommandBuffer(f.cmd));
 

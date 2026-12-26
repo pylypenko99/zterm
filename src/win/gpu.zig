@@ -8,6 +8,23 @@ const opengl = @import("opengl.zig");
 const Quad = render.Quad;
 const Rgb = @import("core").palette.Rgb;
 
+pub const DrawImage = struct {
+    id: u32,
+    gen: u64,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+    rgba: []const u8,
+    z_index: i32 = 0,
+};
+
 pub const Gpu = union(enum) {
     vulkan: vulkan.VulkanGpu,
     opengl: opengl.OpenGlGpu,
@@ -54,10 +71,30 @@ pub const Gpu = union(enum) {
         };
     }
 
-    pub fn setOpacity(g: *Gpu, opacity: f32) void {
+    pub fn setOpacity(g: *Gpu, opacity: f32, opacity_cells: bool) void {
         switch (g.*) {
-            .vulkan => |*v| v.opacity = opacity,
-            .opengl => |*o| o.opacity = opacity,
+            .vulkan => |*v| {
+                v.opacity = opacity;
+                v.opacity_cells = opacity_cells;
+            },
+            .opengl => |*o| {
+                o.opacity = opacity;
+                o.opacity_cells = opacity_cells;
+            },
+        }
+    }
+
+    pub fn setGammaBlending(g: *Gpu, enabled: bool) void {
+        switch (g.*) {
+            .vulkan => |*v| v.gamma_blending = enabled,
+            .opengl => |*o| o.gamma_blending = enabled,
+        }
+    }
+
+    pub fn setTextContrast(g: *Gpu, contrast: f32) void {
+        switch (g.*) {
+            .vulkan => |*v| v.text_contrast = std.math.clamp(contrast, 0.1, 4.0),
+            .opengl => |*o| o.text_contrast = std.math.clamp(contrast, 0.1, 4.0),
         }
     }
 
@@ -76,9 +113,13 @@ pub const Gpu = union(enum) {
     }
 
     pub fn present(g: *Gpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
+        return g.presentWithImages(bg, back, front, &.{});
+    }
+
+    pub fn presentWithImages(g: *Gpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
         switch (g.*) {
-            .vulkan => |*v| try v.present(bg, back, front),
-            .opengl => |*o| try o.present(bg, back, front),
+            .vulkan => |*v| try v.presentWithImages(bg, back, front, images),
+            .opengl => |*o| try o.presentWithImages(bg, back, front, images),
         }
     }
 };

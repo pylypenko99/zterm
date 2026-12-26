@@ -65,7 +65,7 @@ max_memory_mb = 32
 - [x] VT-парсер із SIMD, UTF-8, широкі та комбіновані символи
 - [x] Екран та історія в кільцевому буфері, перенесення рядків при зміні розміру
 - [x] SGR, 24-бітні кольори, стилі підкреслення, OSC 8 і 52, синхронізований вивід
-- [x] Windows: OpenConsole (`zig build openconsole`, із fallback на ConHost), OpenGL 3.3 Core (за замовчуванням) + Vulkan, DirectWrite, запасні шрифти
+- [x] Windows: OpenConsole (`zig build openconsole`, із fallback на ConHost), OpenGL 3.3 Core (за замовчуванням) + Vulkan, Kitty Graphics & Sixel, DirectWrite (кольорові емодзі, лігатури, запасні шрифти), IME, авто-тема (`AppsUseLightTheme`), повний CLI-паритет
 - [x] `zterm.toml` / `alacritty.toml` з імпортом, автовизначення оболонки (`$SHELL` / `ZTERM_SHELL` / `pwsh.exe`), прив'язки клавіш, автоматичне перезавантаження конфігу на Linux (`inotify`) і Windows та `zterm --check-config`
 - [x] Виділення: просте, слово, рядок, блок
 - [x] Повністю модульна архітектура (`[modules]` / `preset = "full" | "minimal"` / живе `zterm msg module`)

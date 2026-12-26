@@ -172,9 +172,12 @@ pub const SUBPASS_CONTENTS_INLINE: i32 = 0;
 pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: i32 = 1;
 
 pub const FILTER_NEAREST: i32 = 0;
+pub const FILTER_LINEAR: i32 = 1;
 pub const SAMPLER_MIPMAP_MODE_NEAREST: i32 = 0;
 pub const SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: i32 = 2;
 pub const BORDER_COLOR_FLOAT_TRANSPARENT_BLACK: i32 = 0;
+
+pub const DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: Flags = 0x01;
 
 pub const COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: Flags = 0x02;
 pub const COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
@@ -936,6 +939,7 @@ pub const PFN_vkDestroyDescriptorSetLayout = *const fn (Device, DescriptorSetLay
 pub const PFN_vkCreateDescriptorPool = *const fn (Device, *const DescriptorPoolCreateInfo, ?*const anyopaque, *DescriptorPool) callconv(.winapi) Result;
 pub const PFN_vkDestroyDescriptorPool = *const fn (Device, DescriptorPool, ?*const anyopaque) callconv(.winapi) void;
 pub const PFN_vkAllocateDescriptorSets = *const fn (Device, *const DescriptorSetAllocateInfo, [*]DescriptorSet) callconv(.winapi) Result;
+pub const PFN_vkFreeDescriptorSets = *const fn (Device, DescriptorPool, u32, [*]const DescriptorSet) callconv(.winapi) Result;
 pub const PFN_vkUpdateDescriptorSets = *const fn (Device, u32, [*]const WriteDescriptorSet, u32, ?*const anyopaque) callconv(.winapi) void;
 
 pub const PFN_vkCreateShaderModule = *const fn (Device, *const ShaderModuleCreateInfo, ?*const anyopaque, *ShaderModule) callconv(.winapi) Result;
@@ -1030,6 +1034,7 @@ pub const Loader = struct {
     createDescriptorPool: PFN_vkCreateDescriptorPool = undefined,
     destroyDescriptorPool: PFN_vkDestroyDescriptorPool = undefined,
     allocateDescriptorSets: PFN_vkAllocateDescriptorSets = undefined,
+    freeDescriptorSets: PFN_vkFreeDescriptorSets = undefined,
     updateDescriptorSets: PFN_vkUpdateDescriptorSets = undefined,
     createShaderModule: PFN_vkCreateShaderModule = undefined,
     destroyShaderModule: PFN_vkDestroyShaderModule = undefined,
@@ -1147,6 +1152,7 @@ pub const Loader = struct {
         l.createDescriptorPool = try l.loadDevFn(dev, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");
         l.destroyDescriptorPool = try l.loadDevFn(dev, PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool");
         l.allocateDescriptorSets = try l.loadDevFn(dev, PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets");
+        l.freeDescriptorSets = try l.loadDevFn(dev, PFN_vkFreeDescriptorSets, "vkFreeDescriptorSets");
         l.updateDescriptorSets = try l.loadDevFn(dev, PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets");
         l.createShaderModule = try l.loadDevFn(dev, PFN_vkCreateShaderModule, "vkCreateShaderModule");
         l.destroyShaderModule = try l.loadDevFn(dev, PFN_vkDestroyShaderModule, "vkDestroyShaderModule");

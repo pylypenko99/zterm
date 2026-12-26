@@ -2,6 +2,12 @@
 
 layout(constant_id = 0) const uint USE_DUAL_SRC = 1u;
 
+layout(push_constant) uniform Globals {
+    vec2 inv_size;
+    float gamma;
+    float contrast;
+} pc;
+
 layout(set = 0, binding = 0) uniform sampler2D u_atlas;
 
 layout(location = 0) in vec2 v_uv;
@@ -20,7 +26,15 @@ void main() {
 
     if (v_kind.x == 1u) { // subpixel glyph
         ivec2 tc = clamp(ivec2(v_uv), ivec2(0), ivec2(2047));
-        vec3 t = texelFetch(u_atlas, tc, 0).rgb * a;
+        vec3 cov3 = texelFetch(u_atlas, tc, 0).rgb;
+        if (pc.contrast != 1.0) {
+            cov3 = pow(max(cov3, vec3(0.0)), vec3(1.0 / max(0.1, pc.contrast)));
+        }
+        if (pc.gamma > 0.5) {
+            float lum = dot(v_color.rgb, vec3(0.299, 0.587, 0.114));
+            cov3 = pow(max(cov3, vec3(0.0)), vec3(mix(0.65, 1.0, lum * 0.5)));
+        }
+        vec3 t = cov3 * a;
         cov = vec4(t, max(t.r, max(t.g, t.b)));
     } else if (v_kind.x == 4u) { // color RGBA glyph (emoji)
         ivec2 tc = clamp(ivec2(v_uv), ivec2(0), ivec2(2047));

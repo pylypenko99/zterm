@@ -7,7 +7,9 @@ const core = @import("core");
 const rendermod = @import("render");
 const Pty = @import("win/pty.zig").Pty;
 const Font = @import("win/font.zig").Font;
-const Gpu = @import("win/gpu.zig").Gpu;
+const gpu_mod = @import("win/gpu.zig");
+const Gpu = gpu_mod.Gpu;
+const DrawImage = gpu_mod.DrawImage;
 const Renderer = rendermod.RendererFor(Gpu, Font);
 const commandLine = @import("win/pty.zig").commandLine;
 const input = @import("input");
@@ -18,6 +20,157 @@ const mux = appmod.mux;
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 extern "user32" fn LoadCursorW(?*anyopaque, usize) callconv(.winapi) c.HCURSOR;
 extern "user32" fn SetLayeredWindowAttributes(c.HWND, c.COLORREF, c.BYTE, c.DWORD) callconv(.winapi) c.WINBOOL;
+extern "advapi32" fn RegGetValueW(usize, [*:0]const u16, [*:0]const u16, c.DWORD, ?*c.DWORD, ?*anyopaque, ?*c.DWORD) callconv(.winapi) c.LONG;
+
+const usage_text =
+    \\Usage: zterm [OPTIONS] [-- COMMAND...]
+    \\       zterm init-config [--force] [--config=PATH]
+    \\       zterm settings [--config=PATH]
+    \\       zterm theme <list|install FILE [--name=NAME]|remove NAME>
+    \\
+    \\Options:
+    \\  -h, --help                   Show this help message and exit
+    \\  -v, --version                Print version and exit
+    \\      --config=PATH            Use a specific configuration file
+    \\      --config-editor          Open graphical config editor on launch
+    \\      --check-config[=PATH]    Validate config and imports, then exit
+    \\      --init-config[=PATH]     Generate full documented config file and exit
+    \\      --force                  Overwrite existing file with init-config
+    \\      --shell=PATH             Override default shell executable
+    \\      --opacity=FLOAT          Background opacity (0.0..1.0)
+    \\      --opacity-cells          Apply opacity to non-default cell backgrounds
+    \\      --blur                   Enable Windows backdrop blur
+    \\      --renderer=MODE          Renderer backend: opengl, vulkan, gpu, or auto (default: opengl)
+    \\      --theme=THEME            Initial theme: dark, light, or auto
+    \\  -d, --working-directory=DIR  Initial working directory
+    \\  -W, --window-size-chars=CxL  Initial window size (e.g. 100x30)
+    \\      --history=N              Scrollback history line count
+    \\      --latency-log            Log key-to-screen latency samples to stderr
+    \\      --restore-session[=PATH] Restore tabs/splits/cwds from session file
+    \\      --session=PATH           Override session file path
+    \\      --profile=NAME           Launch using named [profiles.NAME]
+    \\      --list-profiles          List configured profiles and exit
+    \\  -e, --                       Execute remaining arguments as command
+    \\
+;
+
+fn parseSize(s: []const u8) ?[2]usize {
+    const sep = std.mem.findAny(u8, s, "xX") orelse return null;
+    const cols = std.fmt.parseInt(usize, s[0..sep], 10) catch return null;
+    const lines = std.fmt.parseInt(usize, s[sep + 1 ..], 10) catch return null;
+    return .{ @max(2, cols), @max(1, lines) };
+}
+
+fn writeConsole(is_err: bool, bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    const std_id: c.DWORD = if (is_err) c.STD_ERROR_HANDLE else c.STD_OUTPUT_HANDLE;
+    var h = c.GetStdHandle(std_id);
+    if (h == null or h == c.INVALID_HANDLE_VALUE) {
+        if (c.AttachConsole(0xFFFFFFFF) != 0) {
+            h = c.GetStdHandle(std_id);
+        }
+    }
+    if (h == null or h == c.INVALID_HANDLE_VALUE) return;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        var written: c.DWORD = 0;
+        const chunk: c.DWORD = @intCast(@min(bytes.len - off, 65536));
+        if (c.WriteFile(h, bytes[off..].ptr, chunk, &written, null) == 0 or written == 0) break;
+        off += written;
+    }
+}
+
+fn printInitConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, sys: config.System, target: ?[]const u8, force: bool) noreturn {
+    const path = config.writeDefaultConfig(arena, sys, target, force) catch |err| {
+        const msg = switch (err) {
+            error.AlreadyExists => std.fmt.allocPrint(
+                gpa,
+                "zterm: config already exists: {s} (use --force to overwrite)\n",
+                .{target orelse (config.userConfigPath(arena, sys) catch "zterm.toml")},
+            ) catch "zterm: config already exists (use --force to overwrite)\n",
+            else => std.fmt.allocPrint(gpa, "zterm: failed to write config: {t}\n", .{err}) catch "zterm: failed to write config\n",
+        };
+        writeConsole(true, msg);
+        c.ExitProcess(1);
+    };
+    const msg = std.fmt.allocPrint(gpa, "Created config: {s}\n", .{path}) catch "Created config\n";
+    writeConsole(false, msg);
+    c.ExitProcess(0);
+}
+
+fn detectWindowsDarkTheme() bool {
+    var value: c.DWORD = 1;
+    var size: c.DWORD = @sizeOf(c.DWORD);
+    const subkey = L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    const name = L("AppsUseLightTheme");
+    const rc = RegGetValueW(0xFFFFFFFF80000001, subkey, name, c.RRF_RT_REG_DWORD, null, &value, &size);
+    if (rc != 0) return true;
+    return value == 0;
+}
+
+fn applyDwmDarkMode(hwnd: c.HWND, is_dark: bool) void {
+    var dark: c.WINBOOL = if (is_dark) 1 else 0;
+    _ = c.DwmSetWindowAttribute(hwnd, 20, &dark, @sizeOf(c.WINBOOL));
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn kittyFileLoader(_: ?*anyopaque, path: []const u8, is_temp: bool, gpa: std.mem.Allocator) ?[]u8 {
+    if (path.len == 0 or path.len > 4096) return null;
+    // Security: restrict reads to %TEMP% / %TMP% directories.
+    var allowed = false;
+    var tbuf: [1024]u16 = undefined;
+    const tlen = c.GetTempPathW(tbuf.len, &tbuf);
+    if (tlen > 0 and tlen < tbuf.len) {
+        if (std.unicode.utf16LeToUtf8Alloc(gpa, tbuf[0..tlen]) catch null) |tdir| {
+            defer gpa.free(tdir);
+            if (startsWithIgnoreCase(path, tdir)) allowed = true;
+        }
+    }
+    if (!allowed) {
+        var norm_buf: [1024]u8 = undefined;
+        if (path.len < norm_buf.len) {
+            for (path, 0..) |b, i| norm_buf[i] = if (b == '/') '\\' else b;
+            const norm = norm_buf[0..path.len];
+            if (tlen > 0 and tlen < tbuf.len) {
+                if (std.unicode.utf16LeToUtf8Alloc(gpa, tbuf[0..tlen]) catch null) |tdir| {
+                    defer gpa.free(tdir);
+                    if (startsWithIgnoreCase(norm, tdir)) allowed = true;
+                }
+            }
+        }
+    }
+    if (!allowed) return null;
+
+    const path_w = std.unicode.utf8ToUtf16LeAllocZ(gpa, path) catch return null;
+    defer gpa.free(path_w);
+    const h = c.CreateFileW(path_w.ptr, c.GENERIC_READ, c.FILE_SHARE_READ, null, c.OPEN_EXISTING, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (h == c.INVALID_HANDLE_VALUE or h == null) return null;
+    defer {
+        _ = c.CloseHandle(h);
+        if (is_temp and std.mem.find(u8, path, "tty-graphics-protocol") != null) {
+            _ = c.DeleteFileW(path_w.ptr);
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (out.items.len < core.graphics.max_total_bytes) {
+        var got: c.DWORD = 0;
+        if (c.ReadFile(h, &buf, buf.len, &got, null) == 0 or got == 0) break;
+        out.appendSlice(gpa, buf[0..got]) catch {
+            out.deinit(gpa);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(gpa) catch {
+        out.deinit(gpa);
+        return null;
+    };
+}
 
 const EditorSavedPane = struct {
     id: mux.PaneId,
@@ -72,7 +225,10 @@ const Pane = struct {
                 p.state.term.reply.clearRetainingCapacity();
             }
             c.ReleaseSRWLockExclusive(&p.lock);
-            if (!p.app.dirty.swap(true, .acq_rel)) _ = c.SetEvent(p.app.wake);
+            if (!p.app.dirty.swap(true, .acq_rel)) {
+                if (p.app.log_latency and p.app.last_input_qpc != 0) p.app.pty_dirty_seen = true;
+                _ = c.SetEvent(p.app.wake);
+            }
         }
         p.pty_closed.store(true, .release);
         _ = c.SetEvent(p.app.wake);
@@ -169,11 +325,14 @@ const App = struct {
     next_pane_id: mux.PaneId = 1,
     pane_rects: std.ArrayList(mux.PaneRect) = .empty,
     tab_infos: std.ArrayList(rendermod.TabInfo) = .empty,
+    draw_images: std.ArrayList(DrawImage) = .empty,
+    ime_preedit: std.ArrayList(u8) = .empty,
     drag_divider: ?mux.DividerHit = null,
     drag_tab: ?usize = null,
     drag_scrollbar_pane: ?mux.PaneId = null,
     last_tab_click_idx: ?usize = null,
     last_tab_click_ms: u32 = 0,
+    pipe_seq: u64 = 0,
     broadcast_input: bool = false,
     runs_command: bool = false,
     session_path_override: ?[]const u8 = null,
@@ -183,6 +342,12 @@ const App = struct {
     editor_owned_font_family: ?[]u8 = null,
     editor_owned_title: ?[]u8 = null,
     bell_until_ms: u64 = 0,
+    last_activity_ms: u64 = 0,
+    mouse_hidden: bool = false,
+    log_latency: bool = false,
+    last_input_qpc: i64 = 0,
+    qpc_freq: i64 = 0,
+    pty_dirty_seen: bool = false,
     focused: bool = true,
     should_quit: bool = false,
     dirty: std.atomic.Value(bool) = .init(true),
@@ -275,6 +440,7 @@ const App = struct {
         state.term.cell_h = a.font.cell_h;
         state.term.graphics.cell_w = a.font.cell_w;
         state.term.graphics.cell_h = a.font.cell_h;
+        state.term.graphics.file_loader = kittyFileLoader;
 
         const pid = a.next_pane_id;
         a.next_pane_id += 1;
@@ -422,6 +588,152 @@ const App = struct {
         a.redraw();
     }
 
+    fn syncGpuAndFont(a: *App) void {
+        a.font.ligatures = a.cfg.ligatures and a.cfg.modules.ligatures.enabled;
+        a.font.color_emoji = a.cfg.modules.color_emoji.enabled;
+        a.renderer.gpu.setGammaBlending(a.cfg.modules.renderer.gamma_blending);
+        a.renderer.gpu.setTextContrast(a.cfg.font_contrast);
+        const eff_op = if (a.cfg.modules.appearance.enabled) a.cfg.opacity else 1.0;
+        a.renderer.gpu.setOpacity(eff_op, a.cfg.opacity_cells);
+    }
+
+    fn applyAutoThemeIfNeeded(a: *App) void {
+        if (a.cfg.modules.theme.mode != .auto) return;
+        const is_dark = detectWindowsDarkTheme();
+        applyDwmDarkMode(a.hwnd, is_dark);
+        for (a.panes.items) |p| {
+            var tfx: appmod.Effects = .{};
+            p.acquire();
+            p.state.setTheme(is_dark, &tfx);
+            p.unlock();
+            if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+        }
+        a.renderer.cache_valid = false;
+        a.redraw();
+    }
+
+    fn collectPaneImages(a: *App, p: *Pane, rect: mux.Rect, offset: usize) void {
+        if (!a.cfg.modules.graphics.enabled) return;
+        const g = p.state.term.screen();
+        if (p.state.term.graphics.placements.items.len == 0) return;
+        const first = g.history() - @min(offset, g.history());
+        const first_id = g.evicted + first;
+        const last_id = first_id + g.lines;
+        const cw: i32 = @intCast(a.font.cell_w);
+        const ch: i32 = @intCast(a.font.cell_h);
+        for (p.state.term.graphics.placements.items) |pl| {
+            if (pl.row_id + pl.rows <= first_id or pl.row_id >= last_id) continue;
+            const img = p.state.term.graphics.images.getPtr(pl.image_id) orelse continue;
+            const row_off: i32 = @intCast(@as(i64, @intCast(pl.row_id)) - @as(i64, @intCast(first_id)));
+            a.draw_images.append(a.gpa, .{
+                .id = img.id ^ (@as(u32, p.id) << 24),
+                .gen = img.gen,
+                .dst_x = rect.x + p.pad_x_eff + @as(i32, @intCast(pl.col)) * cw,
+                .dst_y = rect.y + p.pad_y_eff + row_off * ch,
+                .dst_w = @as(i32, @intCast(pl.cols)) * cw,
+                .dst_h = @as(i32, @intCast(pl.rows)) * ch,
+                .src_x = pl.src_x,
+                .src_y = pl.src_y,
+                .src_w = pl.src_w,
+                .src_h = pl.src_h,
+                .img_w = img.width,
+                .img_h = img.height,
+                .rgba = img.rgba,
+                .z_index = pl.z_index,
+            }) catch return;
+        }
+    }
+
+    fn pipeText(a: *App, text: []const u8) void {
+        if (text.len == 0) return;
+        a.pipe_seq += 1;
+        var tbuf: [1024]u16 = undefined;
+        const tlen = c.GetTempPathW(tbuf.len, &tbuf);
+        const tdir = if (tlen > 0 and tlen < tbuf.len)
+            (std.unicode.utf16LeToUtf8Alloc(a.gpa, tbuf[0..tlen]) catch return)
+        else
+            (a.gpa.dupe(u8, ".") catch return);
+        defer a.gpa.free(tdir);
+        const path = std.fmt.allocPrint(a.gpa, "{s}zterm-pipe-{d}-{d}.txt", .{ tdir, c.GetCurrentProcessId(), a.pipe_seq }) catch return;
+        defer a.gpa.free(path);
+        std.Io.Dir.cwd().writeFile(a.sys.io, .{ .sub_path = path, .data = text }) catch return;
+
+        const pager_cmd = if (a.cfg.modules.shell_integration.pipe_pager.len > 0)
+            (std.fmt.allocPrint(a.gpa, "{s} \"{s}\"", .{ a.cfg.modules.shell_integration.pipe_pager, path }) catch return)
+        else
+            (std.fmt.allocPrint(a.gpa, "more < \"{s}\" & del /q \"{s}\"", .{ path, path }) catch return);
+        defer a.gpa.free(pager_cmd);
+        a.newTab(&.{ "cmd.exe", "/c", pager_cmd });
+    }
+
+    fn updateImePos(a: *App) void {
+        if (a.panes.items.len == 0) return;
+        const himc = c.ImmGetContext(a.hwnd) orelse return;
+        defer _ = c.ImmReleaseContext(a.hwnd, himc);
+        const p = a.activePane();
+        p.acquire();
+        const cx = p.state.term.cur.pos.x;
+        const cy = p.state.term.cur.pos.y;
+        const px: i32 = p.rect.x + p.pad_x_eff + @as(i32, @intCast(cx * a.font.cell_w));
+        const py: i32 = p.rect.y + p.pad_y_eff + @as(i32, @intCast(cy * a.font.cell_h));
+        p.unlock();
+        const cf: c.COMPOSITIONFORM = .{
+            .dwStyle = c.CFS_POINT,
+            .ptCurrentPos = .{ .x = px, .y = py },
+            .rcArea = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+        };
+        _ = c.ImmSetCompositionWindow(himc, @constCast(&cf));
+        const cand: c.CANDIDATEFORM = .{
+            .dwIndex = 0,
+            .dwStyle = c.CFS_EXCLUDE,
+            .ptCurrentPos = .{ .x = px, .y = py + @as(i32, @intCast(a.font.cell_h)) },
+            .rcArea = .{ .left = px, .top = py, .right = px + @as(i32, @intCast(a.font.cell_w)), .bottom = py + @as(i32, @intCast(a.font.cell_h)) },
+        };
+        _ = c.ImmSetCandidateWindow(himc, @constCast(&cand));
+    }
+
+    fn handleImeComposition(a: *App, lp: c.LPARAM) void {
+        if (a.panes.items.len == 0) return;
+        const flags: c.DWORD = @intCast(@as(usize, @bitCast(lp)) & 0xffffffff);
+        const himc = c.ImmGetContext(a.hwnd) orelse return;
+        defer _ = c.ImmReleaseContext(a.hwnd, himc);
+        if ((flags & c.GCS_RESULTSTR) != 0) {
+            a.ime_preedit.clearRetainingCapacity();
+            a.redraw();
+        }
+        if ((flags & c.GCS_COMPSTR) != 0) {
+            a.ime_preedit.clearRetainingCapacity();
+            const byte_len = c.ImmGetCompositionStringW(himc, c.GCS_COMPSTR, null, 0);
+            if (byte_len > 0) {
+                const u16_len: usize = @intCast(@divTrunc(byte_len, 2));
+                const buf = a.gpa.alloc(u16, u16_len) catch return;
+                defer a.gpa.free(buf);
+                _ = c.ImmGetCompositionStringW(himc, c.GCS_COMPSTR, buf.ptr, @intCast(byte_len));
+                if (std.unicode.utf16LeToUtf8Alloc(a.gpa, buf) catch null) |utf8| {
+                    defer a.gpa.free(utf8);
+                    a.ime_preedit.appendSlice(a.gpa, utf8) catch {};
+                }
+            }
+            a.updateImePos();
+            a.redraw();
+        }
+    }
+
+    fn recordLatency(a: *App) void {
+        if (!a.log_latency or a.last_input_qpc == 0 or a.qpc_freq <= 0) return;
+        var now: c.LARGE_INTEGER = undefined;
+        _ = c.QueryPerformanceCounter(&now);
+        const delta = now.QuadPart - a.last_input_qpc;
+        if (delta > 0) {
+            const us = @divTrunc(@as(i128, delta) * 1_000_000, a.qpc_freq);
+            var msg_buf: [64]u8 = undefined;
+            if (std.fmt.bufPrint(&msg_buf, "latency: {d} us\n", .{us}) catch null) |msg| {
+                writeConsole(true, msg);
+            }
+        }
+        a.last_input_qpc = 0;
+    }
+
     fn handlePaneEvents(a: *App, p: *Pane, is_active: bool) void {
         const e = p.state.term.events;
         p.state.term.events = .{};
@@ -438,7 +750,16 @@ const App = struct {
         }
         if (e.notification and a.cfg.modules.notifications.enabled) {
             if (!a.cfg.modules.notifications.only_unfocused or !(a.focused and p.state.focused)) {
+                _ = c.FlashWindow(a.hwnd, 1);
                 _ = c.MessageBeep(0);
+            }
+        }
+        if (e.cmd_started or e.cmd_finished) {
+            if (p.state.pollCommandTiming(c.GetTickCount64(), e.cmd_started, e.cmd_finished)) |_| {
+                if (a.cfg.modules.notifications.enabled and (!a.cfg.modules.notifications.only_unfocused or !(a.focused and p.state.focused))) {
+                    _ = c.FlashWindow(a.hwnd, 1);
+                    _ = c.MessageBeep(0);
+                }
             }
         }
     }
@@ -457,6 +778,8 @@ const App = struct {
         var bg = a.cfg.colors.bg;
         var active_colors = a.cfg.colors;
 
+        const preedit: ?[]const u8 = if (a.cfg.modules.ime.enabled and a.ime_preedit.items.len > 0) a.ime_preedit.items else null;
+        a.draw_images.clearRetainingCapacity();
         if (single) {
             const p = a.findPane(a.pane_rects.items[0].id) orelse return;
             p.acquire();
@@ -468,7 +791,10 @@ const App = struct {
             }
             a.handlePaneEvents(p, true);
             bg = p.state.term.colors.bg;
-            const built = a.renderer.build(&p.state.term, &a.font, p.state.frame(p.rect.x + p.pad_x_eff, p.rect.y + p.pad_y_eff));
+            a.collectPaneImages(p, p.rect, p.state.offset);
+            var fr = p.state.frame(p.rect.x + p.pad_x_eff, p.rect.y + p.pad_y_eff);
+            fr.preedit = preedit;
+            const built = a.renderer.build(&p.state.term, &a.font, fr);
             p.unlock();
             built catch return;
         } else {
@@ -482,7 +808,9 @@ const App = struct {
                     bg = p.state.term.colors.bg;
                     active_colors = p.state.term.colors;
                 }
+                a.collectPaneImages(p, pr.rect, p.state.offset);
                 var fr = p.state.frame(pr.rect.x + p.pad_x_eff, pr.rect.y + p.pad_y_eff);
+                if (pr.focused) fr.preedit = preedit;
                 fr.focused = fr.focused and pr.focused;
                 fr.dim_opacity = if (multi_pane and !pr.focused) a.cfg.modules.mux.unfocused_split_opacity else 1.0;
                 a.renderer.addPane(&p.state.term, &a.font, fr, pr.rect.x, pr.rect.y, pr.rect.w, pr.rect.h, multi_pane) catch {};
@@ -533,7 +861,11 @@ const App = struct {
                 a.bell_until_ms = 0;
             }
         }
-        a.renderer.present(bg) catch |e| std.log.err("present: {t}", .{e});
+        a.renderer.gpu.presentWithImages(bg, a.renderer.back.items, a.renderer.front.items, a.draw_images.items) catch |e| std.log.err("present: {t}", .{e});
+        if (a.pty_dirty_seen) {
+            a.pty_dirty_seen = false;
+            a.recordLatency();
+        }
     }
 
     fn setClipboard(a: *App, text: []const u8) void {
@@ -584,7 +916,7 @@ const App = struct {
 
     fn applyOpacity(a: *App) void {
         const eff_op = if (a.cfg.modules.appearance.enabled) a.cfg.opacity else 1.0;
-        a.renderer.gpu.setOpacity(eff_op);
+        a.renderer.gpu.setOpacity(eff_op, a.cfg.opacity_cells);
         if (!a.cfg.blur) {
             const ex = c.GetWindowLongPtrW(a.hwnd, c.GWL_EXSTYLE);
             if (eff_op < 0.999) {
@@ -849,6 +1181,7 @@ const App = struct {
         defer if (theme_copy) |tc| a.gpa.free(tc);
         a.font_size = want_sz;
         a.workspace.show_single_tab_bar = (a.cfg.modules.mux.show_tab_bar == .always) or a.broadcast_input;
+        a.syncGpuAndFont();
         a.applyOpacity();
         for (a.panes.items) |pane| {
             pane.acquire();
@@ -1148,6 +1481,22 @@ const App = struct {
             a.applyOpacity();
             a.redraw();
         }
+        if (fx.pipe_last_output) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a.gpa);
+            p.acquire();
+            const ok = p.state.extractLastOutput(a.gpa, &out) catch false;
+            p.unlock();
+            if (ok) a.pipeText(out.items);
+        }
+        if (fx.pipe_scrollback) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a.gpa);
+            p.acquire();
+            const ok = p.state.extractScrollback(a.gpa, &out) catch false;
+            p.unlock();
+            if (ok) a.pipeText(out.items);
+        }
         if (fx.paste or fx.primary_paste) a.paste(p);
         if (fx.font_size) |sz| a.setFontSize(sz);
         if (fx.fullscreen) a.toggleFullscreen();
@@ -1289,9 +1638,20 @@ const App = struct {
         const k = keyFromVk(vk) orelse return false;
         const mods = heldMods();
         if (mods.alt and vk == c.VK_F4) return false;
+        a.last_activity_ms = c.GetTickCount64();
+        if (a.cfg.hide_mouse_when_typing and !a.mouse_hidden) {
+            a.mouse_hidden = true;
+            _ = c.SetCursor(null);
+        }
+        if (a.log_latency) {
+            var q: c.LARGE_INTEGER = undefined;
+            _ = c.QueryPerformanceCounter(&q);
+            a.last_input_qpc = q.QuadPart;
+        }
         const p = a.activePane();
         var fx: appmod.Effects = .{};
         p.acquire();
+        p.state.cursor_on = true;
         const modal = isModal(p);
         p.state.keyEvent(k, null, mods, .press, &fx);
         p.unlock();
@@ -1312,9 +1672,20 @@ const App = struct {
             cp = 0x10000 + (@as(u21, a.high_surrogate - 0xd800) << 10) + (unit - 0xdc00);
         }
         a.high_surrogate = 0;
+        a.last_activity_ms = c.GetTickCount64();
+        if (a.cfg.hide_mouse_when_typing and !a.mouse_hidden) {
+            a.mouse_hidden = true;
+            _ = c.SetCursor(null);
+        }
+        if (a.log_latency) {
+            var q: c.LARGE_INTEGER = undefined;
+            _ = c.QueryPerformanceCounter(&q);
+            a.last_input_qpc = q.QuadPart;
+        }
         const p = a.activePane();
         var fx: appmod.Effects = .{};
         p.acquire();
+        p.state.cursor_on = true;
         if (isModal(p)) {
             p.state.keyEvent(.char(cp), cp, heldMods(), .press, &fx);
             p.unlock();
@@ -1342,6 +1713,10 @@ const App = struct {
             return;
         }
         if (msg == c.WM_MOUSEMOVE) {
+            if (a.mouse_hidden) {
+                a.mouse_hidden = false;
+                _ = c.SetCursor(LoadCursorW(null, 32513));
+            }
             if (a.drag_scrollbar_pane) |spid| {
                 if (a.findPane(spid)) |sp| {
                     const single = !a.workspace.tabBarVisible(a.tabBarH()) and a.pane_rects.items.len <= 1;
@@ -1564,7 +1939,9 @@ const App = struct {
             p.state.dark_palette = cfg.colors;
             p.state.light_palette = cfg.colors_light orelse core.palette.lightDefault();
             p.state.syncModules();
-            const want_dark = if (cfg.modules.theme.mode != old_theme_mode)
+            const want_dark = if (cfg.modules.theme.mode == .auto)
+                detectWindowsDarkTheme()
+            else if (cfg.modules.theme.mode != old_theme_mode)
                 cfg.modules.theme.mode != .light
             else
                 p.state.term.is_dark;
@@ -1573,6 +1950,8 @@ const App = struct {
             p.unlock();
             if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
         }
+        if (cfg.modules.theme.mode == .auto) applyDwmDarkMode(a.hwnd, detectWindowsDarkTheme());
+        a.syncGpuAndFont();
         a.applyOpacity();
         a.reloadFont();
         old.deinit();
@@ -1615,6 +1994,8 @@ const App = struct {
         const f = Font.initEx(a.gpa, cfg.font_family, cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, fontPixels(a.font_size, a.dpi), cfg.font_offset_x, cfg.font_offset_y) catch return;
         a.font.deinit();
         a.font = f;
+        a.font.ligatures = cfg.ligatures and cfg.modules.ligatures.enabled;
+        a.font.color_emoji = cfg.modules.color_emoji.enabled;
         a.renderer.clearAtlas();
     }
 
@@ -1630,6 +2011,10 @@ const App = struct {
             },
             c.WM_ERASEBKGND => return 1,
             c.WM_SETCURSOR => if ((@as(usize, @bitCast(lp)) & 0xffff) == c.HTCLIENT) {
+                if (a.mouse_hidden) {
+                    _ = c.SetCursor(null);
+                    return 1;
+                }
                 var pt: c.POINT = undefined;
                 var cur_id: usize = 32513; // IDC_IBEAM
                 if (c.GetCursorPos(&pt) != 0 and c.ScreenToClient(a.hwnd, &pt) != 0) {
@@ -1654,6 +2039,20 @@ const App = struct {
             } else return null,
             c.WM_CHAR => a.char(@truncate(wp), false),
             c.WM_SYSCHAR => if (wp == ' ') return null else a.char(@truncate(wp), true),
+            c.WM_IME_STARTCOMPOSITION => {
+                a.updateImePos();
+                return null;
+            },
+            c.WM_IME_COMPOSITION => {
+                a.handleImeComposition(lp);
+                return null;
+            },
+            c.WM_IME_ENDCOMPOSITION => {
+                a.ime_preedit.clearRetainingCapacity();
+                a.redraw();
+                return null;
+            },
+            c.WM_SETTINGCHANGE => a.applyAutoThemeIfNeeded(),
             c.WM_DROPFILES => a.dropFiles(@ptrFromInt(@as(usize, @bitCast(wp)))),
             c.WM_MOUSEWHEEL => a.wheelMoved(@as(i16, @bitCast(@as(u16, @truncate(wp >> 16)))), lp),
             c.WM_MOUSEMOVE,
@@ -1677,9 +2076,12 @@ const App = struct {
             },
             c.WM_TIMER => {
                 a.checkConfig(false);
+                const now_ms = c.GetTickCount64();
+                const timeout_ms: u64 = @as(u64, a.cfg.blink_timeout_sec) * 1000;
+                const timed_out = timeout_ms > 0 and now_ms > a.last_activity_ms and (now_ms - a.last_activity_ms) >= timeout_ms;
                 for (a.panes.items) |p| {
                     p.acquire();
-                    p.state.cursor_on = !p.state.cursor_on;
+                    p.state.cursor_on = if (timed_out) true else !p.state.cursor_on;
                     p.unlock();
                 }
                 a.redraw();
@@ -1762,24 +2164,141 @@ pub fn main(init: std.process.Init) !void {
     var cfg_override: ?[]const u8 = null;
     var check_config_mode = false;
     var check_config_target: ?[]const u8 = null;
+    var init_config_mode = false;
+    var init_config_target: ?[]const u8 = null;
+    var force_flag = false;
+    var list_profiles_mode = false;
     var open_editor = false;
     var profile_name: ?[]const u8 = null;
+    var shell_override: ?[]const u8 = null;
     var wd_override: ?[]const u8 = null;
+    var cols_override: ?usize = null;
+    var lines_override: ?usize = null;
+    var history_override: ?usize = null;
     var restore_session = false;
     var session_override: ?[]const u8 = null;
     var theme_override: ?config.Theme = null;
     var renderer_override: ?config.RendererMode = null;
     var opacity_override: ?f32 = null;
+    var opacity_cells_override = false;
     var blur_override = false;
+    var log_latency = if (init.environ_map.get("ZTERM_LATENCY_LOG")) |v| std.mem.eql(u8, v, "1") else false;
     var cmd: std.ArrayList([]const u8) = .empty;
 
-    var i: usize = 1;
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "init-config")) {
+        var target: ?[]const u8 = null;
+        var force = false;
+        var j: usize = 2;
+        while (j < args.len) : (j += 1) {
+            const a = args[j];
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                writeConsole(false, usage_text);
+                c.ExitProcess(0);
+            } else if (std.mem.eql(u8, a, "--force") or std.mem.eql(u8, a, "-f")) {
+                force = true;
+            } else if (std.mem.startsWith(u8, a, "--config=")) {
+                target = a["--config=".len..];
+            } else if (std.mem.eql(u8, a, "--config") and j + 1 < args.len) {
+                j += 1;
+                target = args[j];
+            } else {
+                const msg = std.fmt.allocPrint(gpa, "zterm init-config: unknown option: {s}\n", .{a}) catch "zterm init-config: unknown option\n";
+                writeConsole(true, msg);
+                c.ExitProcess(1);
+            }
+        }
+        printInitConfig(gpa, arena.allocator(), sys, target, force);
+    }
+
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "theme")) {
+        const sub = if (args.len >= 3) args[2] else "list";
+        if (std.mem.eql(u8, sub, "list")) {
+            const list = try config.themes.listThemes(arena.allocator(), sys);
+            for (list) |t| {
+                const line = std.fmt.allocPrint(gpa, "{s}\t{s}\t{s}\n", .{
+                    t.name,
+                    if (t.is_dark) "dark" else "light",
+                    if (t.builtin) "builtin" else "user",
+                }) catch continue;
+                defer gpa.free(line);
+                writeConsole(false, line);
+            }
+            c.ExitProcess(0);
+        } else if (std.mem.eql(u8, sub, "install")) {
+            if (args.len < 4) {
+                writeConsole(true, "zterm theme install: missing file path\n");
+                c.ExitProcess(1);
+            }
+            const src_path = args[3];
+            var name_ov: ?[]const u8 = null;
+            var j: usize = 4;
+            while (j < args.len) : (j += 1) {
+                if (std.mem.startsWith(u8, args[j], "--name=")) {
+                    name_ov = args[j]["--name=".len..];
+                } else if (std.mem.eql(u8, args[j], "--name") and j + 1 < args.len) {
+                    j += 1;
+                    name_ov = args[j];
+                } else {
+                    const msg = std.fmt.allocPrint(gpa, "zterm theme install: unknown option: {s}\n", .{args[j]}) catch "zterm theme install: unknown option\n";
+                    writeConsole(true, msg);
+                    c.ExitProcess(1);
+                }
+            }
+            var rep: config.validate.Report = .{};
+            defer rep.deinit(gpa);
+            const dst = config.themes.installTheme(gpa, arena.allocator(), sys, src_path, name_ov, &rep) catch |err| {
+                if (!rep.ok()) {
+                    const body = try rep.formatAlloc(gpa);
+                    defer gpa.free(body);
+                    writeConsole(true, body);
+                } else {
+                    const msg = std.fmt.allocPrint(gpa, "zterm theme install: {t}\n", .{err}) catch "zterm theme install failed\n";
+                    writeConsole(true, msg);
+                }
+                c.ExitProcess(1);
+            };
+            const msg = std.fmt.allocPrint(gpa, "Installed theme: {s}\n", .{dst}) catch "Installed theme\n";
+            writeConsole(false, msg);
+            c.ExitProcess(0);
+        } else if (std.mem.eql(u8, sub, "remove")) {
+            if (args.len < 4) {
+                writeConsole(true, "zterm theme remove: missing theme name\n");
+                c.ExitProcess(1);
+            }
+            const dst = config.themes.removeTheme(arena.allocator(), sys, args[3]) catch |err| {
+                const msg = std.fmt.allocPrint(gpa, "zterm theme remove: {t}\n", .{err}) catch "zterm theme remove failed\n";
+                writeConsole(true, msg);
+                c.ExitProcess(1);
+            };
+            const msg = std.fmt.allocPrint(gpa, "Removed theme: {s}\n", .{dst}) catch "Removed theme\n";
+            writeConsole(false, msg);
+            c.ExitProcess(0);
+        } else {
+            const msg = std.fmt.allocPrint(gpa, "zterm theme: unknown subcommand: {s}\n", .{sub}) catch "zterm theme: unknown subcommand\n";
+            writeConsole(true, msg);
+            c.ExitProcess(1);
+        }
+    }
+
+    var arg_start: usize = 1;
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "settings")) {
+        open_editor = true;
+        arg_start = 2;
+    }
+
+    var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--") or std.mem.eql(u8, a, "-e")) {
             i += 1;
             while (i < args.len) : (i += 1) try cmd.append(init.arena.allocator(), args[i]);
             break;
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            writeConsole(false, usage_text);
+            c.ExitProcess(0);
+        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--version")) {
+            writeConsole(false, "zterm " ++ core.terminal.version ++ "\n");
+            c.ExitProcess(0);
         } else if (std.mem.eql(u8, a, "--config-editor")) {
             open_editor = true;
         } else if (std.mem.eql(u8, a, "--check-config")) {
@@ -1787,6 +2306,20 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, a, "--check-config=")) {
             check_config_mode = true;
             check_config_target = a["--check-config=".len..];
+        } else if (std.mem.eql(u8, a, "--init-config")) {
+            init_config_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--init-config=")) {
+            init_config_mode = true;
+            init_config_target = a["--init-config=".len..];
+        } else if (std.mem.eql(u8, a, "--force") or std.mem.eql(u8, a, "-f")) {
+            force_flag = true;
+        } else if (std.mem.eql(u8, a, "--list-profiles")) {
+            list_profiles_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--shell=")) {
+            shell_override = a["--shell=".len..];
+        } else if (std.mem.eql(u8, a, "--shell") and i + 1 < args.len) {
+            i += 1;
+            shell_override = args[i];
         } else if (std.mem.startsWith(u8, a, "--config=")) {
             cfg_override = a["--config=".len..];
         } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
@@ -1802,6 +2335,21 @@ pub fn main(init: std.process.Init) !void {
         } else if ((std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--working-directory")) and i + 1 < args.len) {
             i += 1;
             wd_override = args[i];
+        } else if (std.mem.startsWith(u8, a, "--window-size-chars=")) {
+            if (parseSize(a["--window-size-chars=".len..])) |sz| {
+                cols_override = sz[0];
+                lines_override = sz[1];
+            }
+        } else if ((std.mem.eql(u8, a, "-W") or std.mem.eql(u8, a, "--window-size-chars")) and i + 1 < args.len) {
+            i += 1;
+            if (parseSize(args[i])) |sz| {
+                cols_override = sz[0];
+                lines_override = sz[1];
+            }
+        } else if (std.mem.startsWith(u8, a, "--history=")) {
+            history_override = std.fmt.parseInt(usize, a["--history=".len..], 10) catch null;
+        } else if (std.mem.eql(u8, a, "--latency-log")) {
+            log_latency = true;
         } else if (std.mem.eql(u8, a, "--restore-session")) {
             restore_session = true;
         } else if (std.mem.startsWith(u8, a, "--restore-session=")) {
@@ -1819,6 +2367,8 @@ pub fn main(init: std.process.Init) !void {
             renderer_override = std.meta.stringToEnum(config.RendererMode, args[i]);
         } else if (std.mem.startsWith(u8, a, "--opacity=")) {
             if (std.fmt.parseFloat(f32, a["--opacity=".len..]) catch null) |f| opacity_override = std.math.clamp(f, 0.0, 1.0);
+        } else if (std.mem.eql(u8, a, "--opacity-cells")) {
+            opacity_cells_override = true;
         } else if (std.mem.eql(u8, a, "--blur")) {
             blur_override = true;
         } else {
@@ -1836,10 +2386,45 @@ pub fn main(init: std.process.Init) !void {
         const target = check_config_target orelse path;
         var rep = try config.checkConfig(gpa, sys, target);
         defer rep.deinit(gpa);
-        std.process.exit(if (rep.ok()) 0 else 1);
+        if (rep.ok()) {
+            const msg = std.fmt.allocPrint(gpa, "Config OK: {s}\n", .{target}) catch "Config OK\n";
+            writeConsole(false, msg);
+            c.ExitProcess(0);
+        }
+        const body = try rep.formatAlloc(gpa);
+        defer gpa.free(body);
+        writeConsole(true, body);
+        c.ExitProcess(1);
+    }
+
+    if (init_config_mode) {
+        printInitConfig(gpa, arena.allocator(), sys, init_config_target orelse cfg_override, force_flag);
+    }
+
+    if (list_profiles_mode) {
+        const loaded = config.loadOrDefault(arena.allocator(), sys, path);
+        for (loaded.profiles) |pr| {
+            const line = std.fmt.allocPrint(gpa, "{s}\t{s}\t{s}\n", .{
+                pr.name,
+                pr.title orelse "",
+                pr.cwd orelse "",
+            }) catch continue;
+            defer gpa.free(line);
+            writeConsole(false, line);
+        }
+        c.ExitProcess(0);
     }
 
     var cfg = config.loadOrDefault(arena.allocator(), sys, path);
+    if (shell_override) |sh| {
+        const sh_slice = try arena.allocator().alloc([]const u8, 1);
+        sh_slice[0] = sh;
+        cfg.shell = sh_slice;
+        cfg.shell_explicit = true;
+    }
+    if (cols_override) |co| cfg.cols = co;
+    if (lines_override) |li| cfg.lines = li;
+    if (history_override) |hi| cfg.history = hi;
     if (theme_override) |t| {
         cfg.theme = t;
         cfg.modules.theme.mode = t;
@@ -1852,6 +2437,11 @@ pub fn main(init: std.process.Init) !void {
         cfg.opacity = o;
         cfg.modules.appearance.enabled = true;
         cfg.modules.appearance.opacity = o;
+    }
+    if (opacity_cells_override) {
+        cfg.opacity_cells = true;
+        cfg.modules.appearance.enabled = true;
+        cfg.modules.appearance.opacity_cells = true;
     }
     if (blur_override) {
         cfg.blur = true;
@@ -1886,8 +2476,9 @@ pub fn main(init: std.process.Init) !void {
     if (hwnd == null) return error.CreateWindow;
     c.DragAcceptFiles(hwnd, 1);
 
-    var dark: c.WINBOOL = 1;
-    _ = c.DwmSetWindowAttribute(hwnd, 20, &dark, @sizeOf(c.WINBOOL));
+    var init_dark = cfg.modules.theme.mode != .light;
+    if (cfg.modules.theme.mode == .auto) init_dark = detectWindowsDarkTheme();
+    applyDwmDarkMode(hwnd, init_dark);
     if (cfg.modules.appearance.enabled and (cfg.blur or cfg.opacity < 1.0)) {
         var backdrop: c_int = if (cfg.blur) 3 else 2;
         _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(c_int));
@@ -1911,6 +2502,8 @@ pub fn main(init: std.process.Init) !void {
     const command = if (has_command) cmd.items else if (selected_prof) |pr| (pr.shell orelse cfg.shell) else cfg.shell;
     const init_cwd = wd_override orelse if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
     const prof_env: []const [2][]const u8 = if (selected_prof) |pr| pr.env else &.{};
+    var qpc_freq_li: c.LARGE_INTEGER = std.mem.zeroes(c.LARGE_INTEGER);
+    _ = c.QueryPerformanceFrequency(&qpc_freq_li);
 
     app = .{
         .gpa = gpa,
@@ -1927,12 +2520,19 @@ pub fn main(init: std.process.Init) !void {
         .workspace = try mux.Workspace.init(gpa, 1),
         .runs_command = has_command,
         .session_path_override = session_override,
+        .last_activity_ms = c.GetTickCount64(),
+        .log_latency = log_latency,
+        .qpc_freq = qpc_freq_li.QuadPart,
         .wake = c.CreateEventW(null, 0, 0, null),
         .dpi = dpi,
     };
     app.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
+    app.syncGpuAndFont();
 
     const first = try app.spawnPane(command, init_cwd, prof_env, cfg.cols, cfg.lines);
+    if (cfg.modules.theme.mode == .auto) {
+        first.state.setTheme(init_dark, null);
+    }
     app.workspace.tabs.items[0].root.leaf = first.id;
     app.workspace.tabs.items[0].active_pane = first.id;
     if (selected_prof) |pr| app.applyProfileToPane(first, pr, 0);
@@ -1954,6 +2554,8 @@ pub fn main(init: std.process.Init) !void {
     app.workspace.deinit();
     app.pane_rects.deinit(gpa);
     app.tab_infos.deinit(gpa);
+    app.draw_images.deinit(gpa);
+    app.ime_preedit.deinit(gpa);
     app.renderer.gpu.deinit();
     _ = c.DestroyWindow(hwnd);
     app.font.deinit();
