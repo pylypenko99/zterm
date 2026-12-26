@@ -121,6 +121,7 @@ pub const Action = union(enum) {
     choose_theme,
     new_tab_profile,
     new_window_profile,
+    config_editor,
     reload_config,
     opacity_up,
     opacity_down,
@@ -218,6 +219,9 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "ThemePicker", .choose_theme },
     .{ "NewTabProfile", .new_tab_profile },
     .{ "NewWindowProfile", .new_window_profile },
+    .{ "ConfigEditor", .config_editor },
+    .{ "OpenConfigEditor", .config_editor },
+    .{ "Settings", .config_editor },
     .{ "ReloadConfig", .reload_config },
     .{ "IncreaseOpacity", .opacity_up },
     .{ "DecreaseOpacity", .opacity_down },
@@ -315,6 +319,7 @@ pub const default_bindings = [_]Binding{
     .{ .key = .char('L'), .mods = cs, .action = .toggle_theme },
     .{ .key = .char('K'), .mods = cs, .action = .choose_theme },
     .{ .key = .char('N'), .mods = cs, .action = .new_tab_profile },
+    .{ .key = .char(','), .mods = ctrl, .action = .config_editor },
     .{ .key = .char('Q'), .mods = cs, .action = .detach_session },
     .{ .key = .page_up, .mods = cs, .action = .opacity_up },
     .{ .key = .page_down, .mods = cs, .action = .opacity_down },
@@ -691,4 +696,7 @@ test "key names" {
     try std.testing.expectEqual(.choose_theme, std.meta.activeTag(actions.get("ThemePicker").?));
     try std.testing.expectEqual(.new_tab_profile, std.meta.activeTag(actions.get("NewTabProfile").?));
     try std.testing.expectEqual(.new_window_profile, std.meta.activeTag(actions.get("NewWindowProfile").?));
+    try std.testing.expectEqual(.config_editor, std.meta.activeTag(actions.get("ConfigEditor").?));
+    try std.testing.expectEqual(.config_editor, std.meta.activeTag(actions.get("OpenConfigEditor").?));
+    try std.testing.expectEqual(.config_editor, std.meta.activeTag(actions.get("Settings").?));
 }

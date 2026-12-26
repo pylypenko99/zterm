@@ -24,6 +24,7 @@ fn parseRenderer(s: []const u8) ?config.RendererMode {
 const usage_text =
     \\Usage: zterm [OPTIONS] [-- COMMAND...]
     \\       zterm init-config [--force] [--config=PATH]
+    \\       zterm settings [--config=PATH]
     \\       zterm theme <list|install FILE [--name=NAME]|remove NAME>
     \\       zterm msg [--socket=PATH] <COMMAND> [ARGS...]
     \\
@@ -31,6 +32,7 @@ const usage_text =
     \\  -h, --help                   Show this help message and exit
     \\  -v, --version                Print version and exit
     \\      --config=PATH            Use a specific configuration file
+    \\      --config-editor          Open graphical config editor on launch
     \\      --check-config[=PATH]    Validate config and imports, then exit
     \\      --init-config[=PATH]     Generate full documented config file and exit
     \\      --force                  Overwrite existing file with init-config
@@ -175,6 +177,39 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "settings")) {
+        var cfg_override_s: ?[]const u8 = null;
+        var j: usize = 2;
+        while (j < args.len) : (j += 1) {
+            if (std.mem.eql(u8, args[j], "-h") or std.mem.eql(u8, args[j], "--help")) {
+                server.writeAll(1, usage_text) catch {};
+                return;
+            } else if (std.mem.startsWith(u8, args[j], "--config=")) {
+                cfg_override_s = args[j]["--config=".len..];
+            } else if (std.mem.eql(u8, args[j], "--config") and j + 1 < args.len) {
+                j += 1;
+                cfg_override_s = args[j];
+            } else {
+                const msg = std.fmt.allocPrint(gpa, "zterm settings: unknown option: {s}\n", .{args[j]}) catch "zterm settings: unknown option\n";
+                server.writeAll(2, msg) catch {};
+                std.process.exit(1);
+            }
+        }
+        var s_opts: Options = .{ .open_config_editor = true };
+        s_opts.log_render_timer = if (init.environ_map.get("ZTERM_RENDER_TIMER")) |v| std.mem.eql(u8, v, "1") else false;
+        var s_arena = std.heap.ArenaAllocator.init(gpa);
+        defer s_arena.deinit();
+        const s_path = cfg_override_s orelse try config.defaultPath(gpa, sys);
+        defer if (cfg_override_s == null) gpa.free(s_path);
+        const s_loaded = config.loadOrDefaultWithImports(s_arena.allocator(), sys, s_path);
+        const s_app = try WaylandApp.init(gpa, s_loaded.cfg, s_path, s_loaded.imports, init.io, init.environ_map, s_opts);
+        defer s_app.deinit();
+        const s_win = try s_app.createWindow(s_loaded.cfg.shell, s_loaded.cfg.cwd, null, -1, null);
+        s_win.openConfigEditor();
+        s_app.run();
+        return;
+    }
+
     if (args.len >= 2 and std.mem.eql(u8, args[1], "msg")) {
         var sock: ?[]const u8 = null;
         var rest: std.ArrayList([]const u8) = .empty;
@@ -229,6 +264,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, a, "--check-config")) {
             check_config_mode = true;
+        } else if (std.mem.eql(u8, a, "--config-editor")) {
+            opts.open_config_editor = true;
         } else if (std.mem.startsWith(u8, a, "--check-config=")) {
             check_config_mode = true;
             check_config_target = a["--check-config=".len..];
@@ -439,6 +476,7 @@ pub fn main(init: std.process.Init) !void {
         if (appmod.session.shouldRestore(opts.restore_session, cfg.save_session, has_command)) {
             win.restoreSession(opts.session_path) catch {};
         }
+        if (opts.open_config_editor) win.openConfigEditor();
     }
     app.run();
 }

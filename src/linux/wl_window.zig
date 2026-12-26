@@ -190,6 +190,16 @@ pub const DetachedSession = struct {
     }
 };
 
+pub const EditorSavedPane = struct {
+    id: mux.PaneId,
+    cfg: config.Config,
+    font_size: f32,
+    base_colors: core.palette.Palette,
+    dark_palette: core.palette.Palette,
+    light_palette: core.palette.Palette,
+    is_dark: bool,
+};
+
 pub const Window = struct {
     app: *WaylandApp,
     gpa: std.mem.Allocator,
@@ -249,6 +259,15 @@ pub const Window = struct {
 
     // Visual bell flash
     bell_until_ms: u64 = 0,
+
+    // Graphical config editor pre-edit snapshot & owned string mirrors
+    editor_saved_cfg: ?config.Config = null,
+    editor_saved_opacity: f32 = 1.0,
+    editor_saved_blur: bool = false,
+    editor_saved_font_size: f32 = 11.25,
+    editor_saved_panes: std.ArrayList(EditorSavedPane) = .empty,
+    editor_owned_font_family: ?[]u8 = null,
+    editor_owned_title: ?[]u8 = null,
 
     // Key-to-screen latency measurement
     pending_key_ns: u64 = 0,
@@ -1246,8 +1265,382 @@ pub const Window = struct {
         if (fx.detach_session) {
             if (w.app.opts.server_mode and w.session_name != null) w.should_detach = true;
         }
+        if (fx.config_editor_open) w.openConfigEditor();
+        if (fx.config_editor_preview) w.previewConfigEditor();
+        if (fx.config_editor_validate) _ = w.validateConfigEditor();
+        if (fx.config_editor_save) {
+            if (w.saveConfigEditor()) w.scheduleRender();
+        }
+        if (fx.config_editor_revert) w.revertConfigEditor(true);
         if (fx.quit) w.should_close = true;
         if (fx.redraw) w.scheduleRender();
+    }
+
+    pub fn openConfigEditor(w: *Window) void {
+        const ap = w.activePane();
+        if (w.editor_saved_cfg == null) {
+            w.editor_saved_cfg = w.cfg;
+            w.editor_saved_opacity = w.opacity;
+            w.editor_saved_blur = w.blur;
+            w.editor_saved_font_size = ap.state.font_size;
+            w.editor_saved_panes.clearRetainingCapacity();
+            for (w.panes.items) |pane| {
+                pane.lock();
+                w.editor_saved_panes.append(w.gpa, .{
+                    .id = pane.id,
+                    .cfg = pane.state.cfg,
+                    .font_size = pane.state.font_size,
+                    .base_colors = pane.state.term.base_colors,
+                    .dark_palette = pane.state.dark_palette,
+                    .light_palette = pane.state.light_palette,
+                    .is_dark = pane.state.term.is_dark,
+                }) catch {};
+                pane.unlock();
+            }
+        }
+        var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+        defer t_arena.deinit();
+        const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+        const themes = config.themes.listThemes(t_arena.allocator(), sys) catch &config.themes.builtins;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (themes) |t| names.append(t_arena.allocator(), t.name) catch {};
+        const cur_theme: []const u8 = w.cfg.color_scheme orelse (if (ap.state.term.is_dark) "dark" else "light");
+
+        ap.lock();
+        ap.state.editor.open(w.gpa, &w.cfg, cur_theme, names.items);
+        ap.state.overlay_gen +%= 1;
+        ap.unlock();
+        w.scheduleRender();
+    }
+
+    pub fn previewConfigEditor(w: *Window) void {
+        const ap = w.activePane();
+        ap.lock();
+        const d = &ap.state.editor.draft;
+        const fam_dup = w.gpa.dupe(u8, d.font_family.items) catch null;
+        const title_dup = w.gpa.dupe(u8, d.title.items) catch null;
+        const theme_copy = w.gpa.dupe(u8, d.theme_name.items) catch null;
+
+        const old_fam = w.cfg.font_family;
+        const old_aa = w.cfg.font_antialias;
+        const old_hint = w.cfg.font_hinting;
+        const old_thick = w.cfg.font_thickness;
+        const old_lig = w.cfg.modules.ligatures.enabled;
+        const old_emoji = w.cfg.modules.color_emoji.enabled;
+        const old_ox = w.cfg.font_offset_x;
+        const old_oy = w.cfg.font_offset_y;
+        const old_sz = ap.state.font_size;
+
+        if (fam_dup) |fd| {
+            if (w.editor_owned_font_family) |prev| w.gpa.free(prev);
+            w.editor_owned_font_family = fd;
+            w.cfg.font_family = fd;
+        }
+        if (title_dup) |td| {
+            if (w.editor_owned_title) |prev| w.gpa.free(prev);
+            w.editor_owned_title = td;
+            w.cfg.title = td;
+        }
+
+        w.cfg.opacity = d.opacity;
+        w.cfg.opacity_cells = d.opacity_cells;
+        w.cfg.blur = d.blur;
+        w.cfg.pad_x = d.pad_x;
+        w.cfg.pad_y = d.pad_y;
+        w.cfg.dynamic_padding = d.dynamic_padding;
+        w.cfg.gamma_blending = d.gamma_blending;
+        w.cfg.font_size = d.font_size;
+        w.cfg.font_antialias = d.antialias;
+        w.cfg.font_hinting = d.hinting;
+        w.cfg.font_thickness = d.thickness;
+        w.cfg.font_contrast = d.contrast;
+        w.cfg.ligatures = d.ligatures;
+        w.cfg.font_offset_x = d.offset_x;
+        w.cfg.font_offset_y = d.offset_y;
+        w.cfg.cursor.shape = d.cursor_shape;
+        w.cfg.cursor.blink = d.cursor_blink;
+        w.cfg.blink_interval = d.blink_interval;
+        w.cfg.unfocused_hollow = d.unfocused_hollow;
+        w.cfg.history = d.history;
+        w.cfg.scroll_multiplier = d.scroll_multiplier;
+        w.cfg.copy_on_select = d.copy_on_select;
+        w.cfg.dynamic_title = d.dynamic_title;
+        w.cfg.live_reload = d.live_reload;
+        w.cfg.save_session = d.save_session;
+
+        w.cfg.modules.appearance.opacity = d.opacity;
+        w.cfg.modules.appearance.opacity_cells = d.opacity_cells;
+        w.cfg.modules.appearance.blur = d.blur;
+        w.cfg.modules.renderer.gamma_blending = d.gamma_blending;
+        w.cfg.modules.ligatures.enabled = d.ligatures;
+        w.cfg.modules.mux.show_tab_bar = d.show_tab_bar;
+        w.cfg.modules.mux.split_gap = d.split_gap;
+        w.cfg.modules.links.enabled = d.mod_links;
+        w.cfg.modules.hints.enabled = d.mod_hints;
+        w.cfg.modules.search.enabled = d.mod_search;
+        w.cfg.modules.vi_mode.enabled = d.mod_vi_mode;
+        w.cfg.modules.command_palette.enabled = d.mod_command_palette;
+        w.cfg.modules.mux.enabled = d.mod_mux;
+        w.cfg.modules.shell_integration.enabled = d.mod_shell_integration;
+        w.cfg.modules.notifications.enabled = d.mod_notifications;
+        w.cfg.modules.paste_guard.enabled = d.mod_paste_guard;
+        w.cfg.modules.graphics.enabled = d.mod_graphics;
+        w.cfg.modules.boxdraw.enabled = d.mod_boxdraw;
+        w.cfg.modules.color_emoji.enabled = d.mod_color_emoji;
+        w.cfg.modules.primary_selection.enabled = d.mod_primary_selection;
+        w.cfg.modules.fractional_scale.enabled = d.mod_fractional_scale;
+        w.cfg.modules.ime.enabled = d.mod_ime;
+        w.cfg.modules.kitty_keyboard.enabled = d.mod_kitty_keyboard;
+
+        const want_sz = d.font_size;
+        const need_font = !std.mem.eql(u8, old_fam, w.cfg.font_family) or
+            old_aa != w.cfg.font_antialias or
+            old_hint != w.cfg.font_hinting or
+            @abs(old_thick - w.cfg.font_thickness) > 0.0005 or
+            old_lig != w.cfg.modules.ligatures.enabled or
+            old_emoji != w.cfg.modules.color_emoji.enabled or
+            old_ox != w.cfg.font_offset_x or
+            old_oy != w.cfg.font_offset_y or
+            @abs(old_sz - want_sz) > 0.01;
+        ap.unlock();
+
+        defer if (theme_copy) |tc| w.gpa.free(tc);
+        w.opacity = w.cfg.opacity;
+        w.blur = w.cfg.blur;
+        w.workspace.show_single_tab_bar = (w.cfg.modules.mux.show_tab_bar == .always);
+        w.renderer.gpu.setGammaBlending(w.cfg.modules.renderer.gamma_blending);
+        w.renderer.gpu.setTextContrast(w.cfg.font_contrast);
+        w.updateSurfaceOpacity();
+
+        if (w.cfg.cursor.blink) {
+            const iv = @as(u64, w.cfg.blink_interval) * 1_000_000;
+            wl_util.setTimerNs(w.blink_fd, iv, iv);
+        } else {
+            wl_util.disarmTimer(w.blink_fd);
+        }
+
+        if (!w.cfg.dynamic_title) {
+            if (w.gpa.dupeSentinel(u8, w.cfg.title, 0) catch null) |tz| {
+                defer w.gpa.free(tz);
+                c.xdg_toplevel_set_title(w.toplevel, tz.ptr);
+            }
+        }
+
+        for (w.panes.items) |pane| {
+            pane.lock();
+            pane.state.cfg = w.cfg;
+            pane.state.font_size = want_sz;
+            pane.state.syncModules();
+            if (!w.cfg.cursor.blink) pane.state.cursor_on = true;
+            pane.unlock();
+        }
+
+        if (theme_copy) |tname| {
+            if (std.mem.eql(u8, tname, "dark") or std.mem.eql(u8, tname, "light")) {
+                const want_dark = std.mem.eql(u8, tname, "dark");
+                for (w.panes.items) |pane| {
+                    pane.lock();
+                    pane.state.setTheme(want_dark, null);
+                    pane.unlock();
+                }
+            } else {
+                var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+                defer t_arena.deinit();
+                const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+                if (config.themes.resolveTheme(t_arena.allocator(), sys, tname)) |entry| {
+                    w.applyThemeEntry(entry, false);
+                }
+            }
+        }
+
+        if (need_font) {
+            w.reloadFontForScale(want_sz);
+        } else {
+            w.relayout();
+        }
+        w.scheduleRender();
+    }
+
+    fn buildValidatedEditorToml(w: *Window, ap: *Pane) ?[]u8 {
+        const orig = std.Io.Dir.cwd().readFileAlloc(w.app.io, w.app.cfg_path, w.gpa, .limited(4 << 20)) catch |err| switch (err) {
+            error.FileNotFound => w.gpa.dupe(u8, config.template_toml) catch return null,
+            else => {
+                ap.lock();
+                ap.state.editor.setStatus("Cannot read config file", false, true);
+                ap.unlock();
+                return null;
+            },
+        };
+        defer w.gpa.free(orig);
+
+        ap.lock();
+        const patched = ap.state.editor.renderPatchedToml(w.gpa, orig) catch {
+            ap.state.editor.setStatus("Failed to build TOML", false, true);
+            ap.unlock();
+            return null;
+        };
+        const dirty = ap.state.editor.dirtyCount();
+        ap.unlock();
+
+        var rep = config.validate.checkTomlString(w.gpa, w.app.cfg_path, patched) catch {
+            w.gpa.free(patched);
+            return null;
+        };
+        defer rep.deinit(w.gpa);
+
+        if (!rep.ok()) {
+            const d = rep.diagnostics.items[0];
+            var msg_buf: [200]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "line {d}: {s}", .{ d.line, d.message }) catch "Validation failed";
+            ap.lock();
+            ap.state.editor.setStatus(msg, false, true);
+            ap.unlock();
+            w.gpa.free(patched);
+            return null;
+        }
+
+        var msg_buf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "Valid ({d} changes)", .{dirty}) catch "Valid";
+        ap.lock();
+        ap.state.editor.setStatus(msg, true, false);
+        ap.unlock();
+        return patched;
+    }
+
+    pub fn validateConfigEditor(w: *Window) bool {
+        const ap = w.activePane();
+        const patched = w.buildValidatedEditorToml(ap) orelse {
+            w.scheduleRender();
+            return false;
+        };
+        w.gpa.free(patched);
+        w.scheduleRender();
+        return true;
+    }
+
+    pub fn saveConfigEditor(w: *Window) bool {
+        const ap = w.activePane();
+        const patched = w.buildValidatedEditorToml(ap) orelse {
+            w.scheduleRender();
+            return false;
+        };
+        defer w.gpa.free(patched);
+
+        if (std.fs.path.dirname(w.app.cfg_path)) |dir| {
+            if (dir.len > 0) std.Io.Dir.cwd().createDirPath(w.app.io, dir) catch {};
+        }
+
+        const tmp_path = std.fmt.allocPrint(w.gpa, "{s}.tmp.{d}", .{ w.app.cfg_path, linux.getpid() }) catch return false;
+        defer w.gpa.free(tmp_path);
+
+        var saved_ok = false;
+        if (std.Io.Dir.cwd().writeFile(w.app.io, .{ .sub_path = tmp_path, .data = patched })) {
+            if (std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), w.app.cfg_path, w.app.io)) {
+                saved_ok = true;
+            } else |_| {
+                std.Io.Dir.cwd().deleteFile(w.app.io, tmp_path) catch {};
+                if (std.Io.Dir.cwd().writeFile(w.app.io, .{ .sub_path = w.app.cfg_path, .data = patched })) {
+                    saved_ok = true;
+                } else |_| {}
+            }
+        } else |_| {}
+
+        if (!saved_ok) {
+            ap.lock();
+            ap.state.editor.setStatus("Failed to write config file", false, true);
+            ap.unlock();
+            w.scheduleRender();
+            return false;
+        }
+
+        ap.lock();
+        ap.state.editor.commitSaved(w.gpa);
+        var msg_buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "Saved: {s}", .{std.fs.path.basename(w.app.cfg_path)}) catch "Saved";
+        ap.state.editor.setStatus(msg, true, false);
+        ap.unlock();
+
+        // Reload through canonical config loader so cfg_arena owns all slices cleanly.
+        _ = w.app.reloadConfig();
+
+        w.editor_saved_cfg = w.cfg;
+        w.editor_saved_opacity = w.opacity;
+        w.editor_saved_blur = w.blur;
+        w.editor_saved_font_size = ap.state.font_size;
+        w.editor_saved_panes.clearRetainingCapacity();
+        for (w.panes.items) |pane| {
+            pane.lock();
+            w.editor_saved_panes.append(w.gpa, .{
+                .id = pane.id,
+                .cfg = pane.state.cfg,
+                .font_size = pane.state.font_size,
+                .base_colors = pane.state.term.base_colors,
+                .dark_palette = pane.state.dark_palette,
+                .light_palette = pane.state.light_palette,
+                .is_dark = pane.state.term.is_dark,
+            }) catch {};
+            pane.unlock();
+        }
+        w.scheduleRender();
+        return true;
+    }
+
+    pub fn revertConfigEditor(w: *Window, close_after: bool) void {
+        if (w.editor_saved_cfg) |saved| {
+            w.cfg = saved;
+            w.opacity = w.editor_saved_opacity;
+            w.blur = w.editor_saved_blur;
+            w.workspace.show_single_tab_bar = (w.cfg.modules.mux.show_tab_bar == .always);
+            w.renderer.gpu.setGammaBlending(w.cfg.modules.renderer.gamma_blending);
+            w.renderer.gpu.setTextContrast(w.cfg.font_contrast);
+            w.updateSurfaceOpacity();
+            if (w.cfg.cursor.blink) {
+                const iv = @as(u64, w.cfg.blink_interval) * 1_000_000;
+                wl_util.setTimerNs(w.blink_fd, iv, iv);
+            } else {
+                wl_util.disarmTimer(w.blink_fd);
+            }
+            for (w.panes.items) |pane| {
+                pane.lock();
+                for (w.editor_saved_panes.items) |sp| {
+                    if (sp.id == pane.id) {
+                        pane.state.cfg = sp.cfg;
+                        pane.state.font_size = sp.font_size;
+                        pane.state.term.base_colors = sp.base_colors;
+                        pane.state.term.colors = sp.base_colors;
+                        pane.state.dark_palette = sp.dark_palette;
+                        pane.state.light_palette = sp.light_palette;
+                        pane.state.term.is_dark = sp.is_dark;
+                        pane.state.term.palette_gen +%= 1;
+                        pane.preview_saved_palette = null;
+                        pane.state.syncModules();
+                        break;
+                    }
+                }
+                pane.unlock();
+            }
+            w.reloadFontForScale(w.editor_saved_font_size);
+        }
+
+        if (close_after) {
+            const ap = w.activePane();
+            ap.lock();
+            ap.state.editor.revertAll(w.gpa);
+            ap.state.editor.close();
+            ap.state.overlay_gen +%= 1;
+            ap.unlock();
+            w.editor_saved_cfg = null;
+            w.editor_saved_panes.clearRetainingCapacity();
+            if (w.editor_owned_font_family) |ff| {
+                w.gpa.free(ff);
+                w.editor_owned_font_family = null;
+            }
+            if (w.editor_owned_title) |tt| {
+                w.gpa.free(tt);
+                w.editor_owned_title = null;
+            }
+        }
+        w.scheduleRender();
     }
 
     fn teardownDisplay(w: *Window) void {
@@ -1269,6 +1662,15 @@ pub const Window = struct {
         w.draw_images.deinit(w.gpa);
         w.pane_rects.deinit(w.gpa);
         w.tab_infos.deinit(w.gpa);
+        w.editor_saved_panes.deinit(w.gpa);
+        if (w.editor_owned_font_family) |ff| {
+            w.gpa.free(ff);
+            w.editor_owned_font_family = null;
+        }
+        if (w.editor_owned_title) |tt| {
+            w.gpa.free(tt);
+            w.editor_owned_title = null;
+        }
         _ = linux.close(w.timer_lower);
         _ = linux.close(w.timer_upper);
         _ = linux.close(w.blink_fd);

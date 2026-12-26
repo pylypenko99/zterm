@@ -56,6 +56,120 @@ pub const Overlay = struct {
     footer: ?[]const u8 = null,
 };
 
+pub const ConfigEditorRowKind = enum { toggle, choice, number, text };
+
+pub const ConfigEditorRow = struct {
+    label: []const u8,
+    value: []const u8,
+    kind: ConfigEditorRowKind = .choice,
+    selected: bool = false,
+    modified: bool = false,
+    editing: bool = false,
+};
+
+pub const ConfigEditorView = struct {
+    tabs: [5][]const u8,
+    active_tab: usize,
+    rows: []const ConfigEditorRow,
+    scroll_top: usize,
+    total_rows: usize,
+    modified_count: usize,
+    status_text: []const u8,
+    status_ok: bool = false,
+    status_error: bool = false,
+    editing_text: bool = false,
+};
+
+pub const UiRect = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+
+    pub fn contains(r: UiRect, px: i32, py: i32) bool {
+        return px >= r.x and py >= r.y and px < r.x + r.w and py < r.y + r.h;
+    }
+};
+
+pub const ConfigEditorLayout = struct {
+    box: UiRect,
+    tabs: [5]UiRect,
+    list_y: i32,
+    row_h: i32,
+    vis_rows: usize,
+    val_x0: i32,
+    val_x1: i32,
+    status_y: i32,
+    btns: [4]UiRect,
+};
+
+/// Computes screen-space geometry for the graphical config editor panel and its interactive controls.
+pub fn configEditorLayout(area_x: i32, area_y: i32, area_w: i32, area_h: i32, cell_w: u32, cell_h: u32) ConfigEditorLayout {
+    const cw: i32 = @intCast(@max(1, cell_w));
+    const ch: i32 = @intCast(@max(1, cell_h));
+    const pad_x = cw;
+    const pad_y = @max(4, @divTrunc(ch, 3));
+    const row_h = ch + 4;
+    const tab_h = ch + 6;
+    const header_h = ch + 6;
+    const status_h = ch + 4;
+    const btn_h = ch + 6;
+
+    const avail_w = @max(cw * 20, area_w - 16);
+    const want_w = std.math.clamp(@divTrunc(area_w * 68, 100), cw * 48, cw * 74);
+    const box_w = @min(avail_w, want_w);
+
+    const overhead = pad_y * 2 + header_h + tab_h + status_h + btn_h + 12;
+    const max_vis: usize = 10;
+    const avail_list_h = @max(row_h * 3, area_h - 16 - overhead);
+    const vis_rows: usize = @min(max_vis, @max(3, @as(usize, @intCast(@divTrunc(avail_list_h, row_h)))));
+    const box_h = @min(@max(120, area_h - 16), overhead + @as(i32, @intCast(vis_rows)) * row_h);
+
+    const bx = area_x + @divTrunc(area_w - box_w, 2);
+    const by = area_y + @divTrunc(area_h - box_h, 2);
+
+    const inner_x = bx + pad_x;
+    const inner_w = @max(40, box_w - pad_x * 2);
+
+    const tab_y = by + pad_y + header_h;
+    var tabs: [5]UiRect = undefined;
+    const tw = @max(1, @divTrunc(inner_w, 5));
+    for (0..5) |i| {
+        const tx = inner_x + @as(i32, @intCast(i)) * tw;
+        const w = if (i == 4) inner_x + inner_w - tx else tw;
+        tabs[i] = .{ .x = tx, .y = tab_y, .w = w, .h = tab_h };
+    }
+
+    const list_y = tab_y + tab_h + 4;
+    const val_w = @max(cw * 14, @divTrunc(inner_w * 42, 100));
+    const val_x1 = inner_x + inner_w;
+    const val_x0 = val_x1 - val_w;
+
+    const btn_y = by + box_h - pad_y - btn_h;
+    const status_y = btn_y - status_h - 2;
+
+    const gap: i32 = @max(4, @divTrunc(cw, 2));
+    const bw = @max(10, @divTrunc(inner_w - gap * 3, 4));
+    var btns: [4]UiRect = undefined;
+    for (0..4) |i| {
+        const x = inner_x + @as(i32, @intCast(i)) * (bw + gap);
+        const w = if (i == 3) inner_x + inner_w - x else bw;
+        btns[i] = .{ .x = x, .y = btn_y, .w = w, .h = btn_h };
+    }
+
+    return .{
+        .box = .{ .x = bx, .y = by, .w = box_w, .h = box_h },
+        .tabs = tabs,
+        .list_y = list_y,
+        .row_h = row_h,
+        .vis_rows = vis_rows,
+        .val_x0 = val_x0,
+        .val_x1 = val_x1,
+        .status_y = status_y,
+        .btns = btns,
+    };
+}
+
 pub const TabInfo = struct {
     title: []const u8,
     active: bool = false,
@@ -127,6 +241,7 @@ pub const Frame = struct {
     preedit: ?[]const u8 = null,
     overlay: ?*const Overlay = null,
     overlay_gen: u64 = 0,
+    config_editor: ?*const ConfigEditorView = null,
     boxdraw_opts: boxdraw.Options = .{},
     row_cache_enabled: bool = true,
 };
@@ -487,6 +602,11 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
                 try r.drawOverlay(&r.front, font, ov, 0, 0, area_w, area_h, t.colors);
             }
+            if (f.config_editor) |ce| {
+                const area_w: i32 = @intCast(if (comptime @hasDecl(Gpu, "getWidth")) r.gpu.getWidth() else r.gpu.width);
+                const area_h: i32 = @intCast(if (comptime @hasDecl(Gpu, "getHeight")) r.gpu.getHeight() else r.gpu.height);
+                try r.drawConfigEditor(&r.front, font, ce, 0, 0, area_w, area_h, t.colors);
+            }
             _ = overlay_changed;
 
             r.cache_valid = !r.atlas_full;
@@ -577,6 +697,9 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             }
             if (f.overlay) |ov| {
                 try r.drawOverlay(&r.front, font, ov, rect_x, rect_y, rect_w, rect_h, t.colors);
+            }
+            if (f.config_editor) |ce| {
+                try r.drawConfigEditor(&r.front, font, ce, rect_x, rect_y, rect_w, rect_h, t.colors);
             }
         }
 
@@ -706,6 +829,137 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                 if (cy + ch <= by + box_h) {
                     try r.drawText(list, font, ft, bx + pad_x, cy, max_chars, pui.dim_fg);
                 }
+            }
+        }
+
+        fn drawConfigEditor(
+            r: *Renderer,
+            list: *std.ArrayList(Quad),
+            font: *Font,
+            ce: *const ConfigEditorView,
+            area_x: i32,
+            area_y: i32,
+            area_w: i32,
+            area_h: i32,
+            colors: palette.Palette,
+        ) !void {
+            const pui = colors.palette_ui;
+            const accent = colors.tabs.accent;
+            const cw: i32 = @intCast(@max(1, font.cell_w));
+            const ch: i32 = @intCast(@max(1, font.cell_h));
+            const lay = configEditorLayout(area_x, area_y, area_w, area_h, font.cell_w, font.cell_h);
+            const pad_x = cw;
+            const pad_y = @max(4, @divTrunc(ch, 3));
+
+            // Panel frame
+            try list.append(r.gpa, solid(lay.box.x, lay.box.y, lay.box.w, lay.box.h, pui.bg));
+            try r.outline(list, lay.box.x, lay.box.y, lay.box.w, lay.box.h, pui.border);
+
+            // Header + unsaved badge
+            const hy = lay.box.y + pad_y;
+            try r.drawText(list, font, "Config Editor", lay.box.x + pad_x, hy, 20, pui.title);
+            var badge_buf: [32]u8 = undefined;
+            const badge = if (ce.modified_count > 0)
+                std.fmt.bufPrint(&badge_buf, "* {d} unsaved", .{ce.modified_count}) catch "* unsaved"
+            else
+                "No changes";
+            const badge_x = lay.box.x + lay.box.w - pad_x - @as(i32, @intCast(badge.len)) * cw;
+            if (badge_x > lay.box.x + pad_x + 14 * cw) {
+                try r.drawText(list, font, badge, badge_x, hy, badge.len, if (ce.modified_count > 0) pui.title else pui.dim_fg);
+            }
+
+            // Category tabs
+            for (lay.tabs, 0..) |tr, ti| {
+                const is_act = ti == ce.active_tab;
+                try list.append(r.gpa, solid(tr.x, tr.y, tr.w, tr.h, if (is_act) pui.selected_bg else colors.tabs.bg));
+                if (is_act) {
+                    try list.append(r.gpa, solid(tr.x, tr.y + tr.h - 2, tr.w, 2, accent));
+                }
+                if (ti > 0) try list.append(r.gpa, solid(tr.x, tr.y + 2, 1, tr.h - 4, colors.tabs.separator));
+                const max_tc: usize = @intCast(@max(1, @divTrunc(tr.w - 4, cw)));
+                const tlbl = ce.tabs[ti];
+                const tshow = @min(tlbl.len, max_tc);
+                const tx = tr.x + @divTrunc(tr.w - @as(i32, @intCast(tshow)) * cw, 2);
+                const ty = tr.y + @divTrunc(tr.h - ch, 2);
+                try r.drawText(list, font, tlbl, tx, ty, tshow, if (is_act) pui.selected_fg else pui.dim_fg);
+            }
+
+            // Rows
+            const lbl_x = lay.box.x + pad_x;
+            const max_lbl_cols: usize = @intCast(@max(4, @divTrunc(lay.val_x0 - lbl_x - cw, cw)));
+            const val_max_cols: usize = @intCast(@max(6, @divTrunc(lay.val_x1 - lay.val_x0 - 8, cw)));
+            for (ce.rows, 0..) |row, ri| {
+                const ry = lay.list_y + @as(i32, @intCast(ri)) * lay.row_h;
+                if (row.selected) {
+                    try list.append(r.gpa, solid(lay.box.x + 2, ry, lay.box.w - 4, lay.row_h, pui.selected_bg));
+                }
+                const ty = ry + @divTrunc(lay.row_h - ch, 2);
+                if (row.modified) {
+                    try r.drawText(list, font, "*", lbl_x, ty, 1, pui.title);
+                }
+                try r.drawText(list, font, row.label, lbl_x + cw * 2, ty, max_lbl_cols -| 2, if (row.selected) pui.selected_fg else pui.fg);
+
+                const ctrl_x = lay.val_x0;
+                const ctrl_w = lay.val_x1 - lay.val_x0;
+                var val_disp_buf: [80]u8 = undefined;
+                const val_fg: Rgb = if (row.kind == .toggle)
+                    (if (std.mem.eql(u8, row.value, "ON")) colors.table[2] else pui.dim_fg)
+                else if (row.editing or row.selected)
+                    pui.selected_fg
+                else
+                    pui.fg;
+
+                const val_disp = switch (row.kind) {
+                    .toggle => if (std.mem.eql(u8, row.value, "ON")) "[ ON  ]" else "[ OFF ]",
+                    .choice => std.fmt.bufPrint(&val_disp_buf, "< {s} >", .{row.value}) catch row.value,
+                    .number => if (row.editing)
+                        std.fmt.bufPrint(&val_disp_buf, "{s}_", .{row.value}) catch row.value
+                    else
+                        std.fmt.bufPrint(&val_disp_buf, "[-] {s} [+]", .{row.value}) catch row.value,
+                    .text => if (row.editing)
+                        std.fmt.bufPrint(&val_disp_buf, "{s}_", .{row.value}) catch row.value
+                    else
+                        row.value,
+                };
+
+                try list.append(r.gpa, solid(ctrl_x, ry + 1, ctrl_w, lay.row_h - 2, if (row.editing) pui.prompt_bg else colors.tabs.bg));
+                if (row.editing) {
+                    try r.outline(list, ctrl_x, ry + 1, ctrl_w, lay.row_h - 2, accent);
+                }
+                const shown = @min(val_disp.len, val_max_cols);
+                const vx = ctrl_x + @max(4, @divTrunc(ctrl_w - @as(i32, @intCast(shown)) * cw, 2));
+                try r.drawText(list, font, val_disp, vx, ty, shown, val_fg);
+            }
+
+            // Status bar
+            const st_col: Rgb = if (ce.status_error) colors.table[1] else if (ce.status_ok) colors.table[2] else pui.dim_fg;
+            const st_max: usize = @intCast(@max(4, @divTrunc(lay.box.w - pad_x * 2, cw)));
+            var st_buf: [128]u8 = undefined;
+            const st_text = if (ce.status_text.len > 0)
+                ce.status_text
+            else if (ce.total_rows > ce.rows.len)
+                std.fmt.bufPrint(&st_buf, "Showing {d}-{d} of {d} | Arrows/Click edit  Tab section", .{
+                    ce.scroll_top + 1,
+                    ce.scroll_top + ce.rows.len,
+                    ce.total_rows,
+                }) catch ""
+            else
+                "Arrows/Click edit  Tab section  Backspace revert field";
+            try r.drawText(list, font, st_text, lay.box.x + pad_x, lay.status_y + 2, st_max, st_col);
+
+            // Bottom action buttons
+            const btn_labels = [4][]const u8{ "Save ^S", "Check ^V", "Revert ^Z", "Cancel Esc" };
+            for (lay.btns, 0..) |br, bi| {
+                const fill = if (bi == 0 and ce.modified_count > 0) pui.selected_bg else colors.tabs.bg;
+                const border = if (bi == 0 and ce.modified_count > 0) accent else colors.tabs.separator;
+                try list.append(r.gpa, solid(br.x, br.y, br.w, br.h, fill));
+                try r.outline(list, br.x, br.y, br.w, br.h, border);
+                const max_bc: usize = @intCast(@max(1, @divTrunc(br.w - 4, cw)));
+                const bl = btn_labels[bi];
+                const bshow = @min(bl.len, max_bc);
+                const bx = br.x + @divTrunc(br.w - @as(i32, @intCast(bshow)) * cw, 2);
+                const by = br.y + @divTrunc(br.h - ch, 2);
+                try r.drawText(list, font, bl, bx, by, bshow, if (bi == 0 and ce.modified_count > 0) pui.selected_fg else pui.fg);
             }
         }
 
@@ -1326,4 +1580,70 @@ test "selection colors and dark/light theme UI colors" {
         }
     }
     try std.testing.expect(saw_palette_bg);
+}
+
+test "configEditorLayout hit-testing and drawConfigEditor quads" {
+    const MockGpu = struct {
+        width: u32 = 800,
+        height: u32 = 600,
+        pub fn upload(_: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {}
+        pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
+    };
+    const MockFont = struct {
+        cell_w: u32 = 9,
+        cell_h: u32 = 18,
+        baseline: i32 = 14,
+        underline_y: i32 = 16,
+        strike_y: i32 = 9,
+        line_h: u32 = 1,
+        pixels: [9 * 18 * 3]u8 = @splat(255),
+        pub fn rasterize(self: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            return .{ .x = 0, .y = -10, .w = 6, .h = 12, .data = self.pixels[0 .. 6 * 12 * 3] };
+        }
+    };
+    const lay = configEditorLayout(0, 0, 800, 600, 9, 18);
+    try std.testing.expect(lay.box.contains(lay.tabs[0].x + 2, lay.tabs[0].y + 2));
+    try std.testing.expect(lay.box.contains(lay.btns[0].x + 2, lay.btns[0].y + 2));
+    try std.testing.expect(!lay.btns[0].contains(lay.btns[3].x + 2, lay.btns[3].y + 2));
+    try std.testing.expect(lay.vis_rows >= 3 and lay.vis_rows <= 10);
+
+    const R = RendererFor(MockGpu, MockFont);
+    const gpa = std.testing.allocator;
+    var t = try Terminal.init(gpa, 40, 12, 10);
+    defer t.deinit();
+    var font: MockFont = .{};
+    var r: R = .{ .gpa = gpa, .gpu = .{} };
+    defer r.deinit();
+
+    const rows = [_]ConfigEditorRow{
+        .{ .label = "Opacity", .value = "0.90", .kind = .number, .selected = true, .modified = true },
+        .{ .label = "Blur", .value = "ON", .kind = .toggle },
+        .{ .label = "Theme", .value = "tokyo-night", .kind = .choice },
+        .{ .label = "Font Family", .value = "monospace", .kind = .text, .editing = true },
+    };
+    const view: ConfigEditorView = .{
+        .tabs = .{ "Appearance", "Font", "Cursor", "Mux & UI", "Modules" },
+        .active_tab = 0,
+        .rows = &rows,
+        .scroll_top = 0,
+        .total_rows = rows.len,
+        .modified_count = 1,
+        .status_text = "Valid (1 change)",
+        .status_ok = true,
+        .editing_text = true,
+    };
+    const frame: Frame = .{
+        .offset = 0,
+        .focused = true,
+        .cursor = .{},
+        .cursor_on = false,
+        .unfocused_hollow = false,
+        .selection = null,
+        .pad_x = 0,
+        .pad_y = 0,
+        .config_editor = &view,
+    };
+    try r.build(&t, &font, frame);
+    try std.testing.expect(r.front.items.len > 20);
 }

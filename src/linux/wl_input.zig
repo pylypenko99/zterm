@@ -14,7 +14,7 @@ pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, 
     const p = w.activePane();
     var fx: appmod.Effects = .{};
     p.lock();
-    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.picker.isActive() or p.state.rename_tab_active or p.state.pending_paste_active or p.state.hints_active;
+    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.picker.isActive() or p.state.editor.active or p.state.rename_tab_active or p.state.pending_paste_active or p.state.hints_active;
     p.state.keyEvent(key, text_cp, app.kb_mods, kind, &fx);
     if (fx.unhandled and !modal and kind != .release) {
         p.state.resetToBottom();
@@ -319,6 +319,17 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
     }
 
     if (state == c.WL_POINTER_BUTTON_STATE_PRESSED and button == 0x110) {
+        const ep = w.activePane();
+        ep.lock();
+        if (ep.state.editor.active) {
+            var efx: appmod.Effects = .{};
+            ep.state.handleEditorMouse(px, py, 0, 0, vp.w, vp.h, w.font.cell_w, w.font.cell_h, &efx);
+            ep.unlock();
+            w.applyEffects(ep, &efx);
+            return;
+        }
+        ep.unlock();
+
         if (w.cfg.modules.mux.enabled and w.cfg.modules.mux.splits) {
             if (w.workspace.hitTestDivider(px, py, vp, w.tabBarH(), w.splitGap(), @max(4, w.physX(4)))) |hit| {
                 w.drag_divider = hit;
@@ -387,9 +398,15 @@ fn onPtrAxis(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, axis: u32, value: c.w
     const px = w.physFixed(app.pointer_pos_fixed[0]);
     const py = w.physFixed(app.pointer_pos_fixed[1]);
     const p = w.activePane();
-    const at = p.cellAt(&w.font, px, py);
     var fx: appmod.Effects = .{};
     p.lock();
+    if (p.state.editor.active) {
+        p.state.handleEditorWheel(-ticks, 10, &fx);
+        p.unlock();
+        w.applyEffects(p, &fx);
+        return;
+    }
+    const at = p.cellAt(&w.font, px, py);
     const lines = -ticks * p.state.cfg.scroll_multiplier;
     p.state.wheelEvent(lines, at[0], at[1], app.kb_mods, &fx);
     p.unlock();

@@ -43,6 +43,7 @@ pub const entries = [_]Entry{
     .{ .label = "Switch / Preview Theme", .shortcut = "Ctrl+Shift+K", .action = .choose_theme },
     .{ .label = "New Tab from Profile", .shortcut = "Ctrl+Shift+N", .action = .new_tab_profile },
     .{ .label = "New Window from Profile", .shortcut = "", .action = .new_window_profile },
+    .{ .label = "Open Config Editor (Settings)", .shortcut = "Ctrl+,", .action = .config_editor },
     .{ .label = "Increase Opacity", .shortcut = "Ctrl+Shift+PageUp", .action = .opacity_up },
     .{ .label = "Decrease Opacity", .shortcut = "Ctrl+Shift+PageDown", .action = .opacity_down },
     .{ .label = "Reset Opacity", .shortcut = "", .action = .opacity_reset },

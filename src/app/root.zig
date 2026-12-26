@@ -5,6 +5,7 @@ const core = @import("core");
 const input = @import("input");
 const config = @import("config");
 const render = @import("render");
+pub const config_editor = @import("config_editor.zig");
 pub const mux = @import("mux.zig");
 pub const palette_ui = @import("palette_ui.zig");
 pub const session = @import("session.zig");
@@ -43,6 +44,11 @@ pub const Effects = struct {
     profile_launch_buf: [64]u8 = undefined,
     profile_launch_len: usize = 0,
     profile_launch_window: bool = false,
+    config_editor_open: bool = false,
+    config_editor_preview: bool = false,
+    config_editor_validate: bool = false,
+    config_editor_save: bool = false,
+    config_editor_revert: bool = false,
     reload_config: bool = false,
     new_tab: bool = false,
     close_pane: bool = false,
@@ -266,6 +272,8 @@ pub const State = struct {
     render_hints: std.ArrayList(core.url.Hint) = .empty,
     palette: palette_ui.Palette = .{},
     picker: palette_ui.Picker = .{},
+    editor: config_editor.Editor = .{},
+    editor_view_buf: render.ConfigEditorView = undefined,
     rename_tab_active: bool = false,
     rename_tab_input: std.ArrayList(u8) = .empty,
     pending_paste_active: bool = false,
@@ -341,6 +349,7 @@ pub const State = struct {
         s.render_hints.deinit(s.gpa);
         s.palette.deinit(s.gpa);
         s.picker.deinit(s.gpa);
+        s.editor.deinit(s.gpa);
         s.rename_tab_input.deinit(s.gpa);
         s.pending_paste.deinit(s.gpa);
         s.hovered_uri.deinit(s.gpa);
@@ -801,6 +810,7 @@ pub const State = struct {
                 out.profile_picker_open = true;
                 out.profile_picker_window = true;
             },
+            .config_editor => out.config_editor_open = true,
             .reload_config => out.reload_config = true,
             .opacity_up => if (s.cfg.modules.appearance.enabled) {
                 out.opacity_delta = 0.05;
@@ -987,6 +997,17 @@ pub const State = struct {
                 else => {},
             }
             out.redraw = true;
+            return;
+        }
+
+        if (s.editor.active) {
+            const res = s.editor.handleKey(s.gpa, key, text_cp, mods, kind);
+            out.config_editor_preview = res.preview;
+            out.config_editor_validate = res.validate;
+            out.config_editor_save = res.save;
+            out.config_editor_revert = res.revert;
+            out.redraw = res.redraw;
+            s.overlay_gen +%= 1;
             return;
         }
 
@@ -1183,6 +1204,33 @@ pub const State = struct {
 
         if (kind == .release) return;
         out.unhandled = true;
+    }
+
+    pub fn handleEditorMouse(
+        s: *State,
+        px: i32,
+        py: i32,
+        area_x: i32,
+        area_y: i32,
+        area_w: i32,
+        area_h: i32,
+        cell_w: u32,
+        cell_h: u32,
+        out: *Effects,
+    ) void {
+        const res = s.editor.handleMouse(s.gpa, px, py, area_x, area_y, area_w, area_h, cell_w, cell_h);
+        out.config_editor_preview = res.preview;
+        out.config_editor_validate = res.validate;
+        out.config_editor_save = res.save;
+        out.config_editor_revert = res.revert;
+        out.redraw = res.redraw;
+        s.overlay_gen +%= 1;
+    }
+
+    pub fn handleEditorWheel(s: *State, delta_lines: i32, vis_rows: usize, out: *Effects) void {
+        const res = s.editor.handleWheel(delta_lines, vis_rows);
+        out.redraw = res.redraw;
+        s.overlay_gen +%= 1;
     }
 
     pub fn mouseEvent(
@@ -1492,6 +1540,10 @@ pub const State = struct {
             .progress = if (s.cfg.modules.notifications.enabled and s.cfg.modules.notifications.progress_bar) s.term.progress else .{},
             .overlay = ov,
             .overlay_gen = s.overlay_gen,
+            .config_editor = if (s.editor.active) blk: {
+                s.editor_view_buf = s.editor.buildView(10);
+                break :blk &s.editor_view_buf;
+            } else null,
             .boxdraw_opts = .{
                 .enabled = bd.enabled,
                 .box_drawing = bd.box_drawing,
@@ -1862,6 +1914,7 @@ test "theme picker live preview/apply/revert and profile picker Enter/Shift+Ente
 }
 
 test {
+    _ = @import("config_editor.zig");
     _ = @import("mux.zig");
     _ = @import("palette_ui.zig");
     _ = @import("session.zig");

@@ -361,6 +361,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `Ctrl+Shift+L` | Перемкнути тему dark / light |
 | `Ctrl+Shift+K` | Вибрати / переглянути тему наживо (`Up/Down` — прев'ю, `Enter` — застосувати, `Esc` — скасувати) |
 | `Ctrl+Shift+N` | Нова вкладка з профілю (`Shift+Enter` — нове вікно) |
+| `Ctrl+,` | Графічний редактор конфігурації (живий попередній перегляд, перевірка, збереження, скасування) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Збільшити / зменшити непрозорість |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Більший / менший / стандартний шрифт |
 | `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End` | Прокрутка історії |
@@ -383,7 +384,7 @@ action = "Paste"
 
 - `mods`: `Shift`, `Alt` (`Option`), `Control`, `Super` (`Command`), розділені `|`.
 - `mode`: `AppCursor`, `AppKeypad`, `Alt`, `Vi`, `Search` (префікс `~` — заперечення).
-- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `NewTabProfile`, `NewWindowProfile`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ChooseTheme`, `ThemePicker`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `DetachSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
+- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `NewTabProfile`, `NewWindowProfile`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ChooseTheme`, `ThemePicker`, `ConfigEditor`, `OpenConfigEditor`, `Settings`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `DetachSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
 - Також замість `action` можна вказати `chars = "..."` або `command = { program = "...", args = [...] }`.
 
 ---
@@ -400,6 +401,7 @@ zterm [опції] -e <команда> [аргументи...]
 | Прапор | Опис |
 |---|---|
 | `--config=<path>` | Вказати файл конфігурації |
+| `--config-editor` | Відкрити графічний редактор конфігурації при запуску (або `zterm settings`) |
 | `--check-config[=<path>]` | Перевірити TOML, імпорти, ключі та значення без відкриття вікна (повертає `0` або ненульовий код із `file:line: причина`) |
 | `--shell=<prog>` | Оболонка для запуску (має пріоритет над конфігом і `$SHELL`) |
 | `-W`, `--window-size-chars=<C>x<L>` | Початковий розмір вікна (напр. `100x30`) |
@@ -444,6 +446,7 @@ zterm msg set-theme dark|light|<name>
 zterm msg set-opacity 0.82
 zterm msg set-font-size 12.5
 zterm msg font-rendering [antialias=...] [hinting=...] [thickness=...] [contrast=...] [gamma_blending=on|off]
+zterm msg config-editor open|close|cancel|revert|validate|save|status|set <key> <value>
 zterm msg send-text "ls -la\n"
 zterm msg get-text
 zterm msg notify "Заголовок" "Текст повідомлення"

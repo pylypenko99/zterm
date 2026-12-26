@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core");
 const input = @import("input");
+pub const editor_toml = @import("editor_toml.zig");
 pub const modules = @import("modules.zig");
 pub const themes = @import("themes.zig");
 pub const validate = @import("validate.zig");
@@ -368,6 +369,10 @@ fn int(comptime T: type, v: toml.Value, path: []const u8, min: f64, max: f64) ?T
     const n = v.num(path) orelse return null;
     if (std.math.isNan(n)) return null;
     return @trunc(std.math.clamp(n, min, max));
+}
+
+pub fn fromTomlTest(arena: Allocator, v: toml.Value) !Config {
+    return fromTomlWithSys(arena, null, v);
 }
 
 fn fromToml(arena: Allocator, v: toml.Value) !Config {
@@ -1028,6 +1033,7 @@ test "colors.scheme, colors.light_scheme, profiles, findProfile, and tilde expan
 }
 
 test {
+    _ = editor_toml;
     _ = themes;
     _ = validate;
 }

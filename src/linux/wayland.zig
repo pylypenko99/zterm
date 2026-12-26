@@ -36,6 +36,7 @@ pub const Options = struct {
     log_latency: bool = false,
     restore_session: bool = false,
     session_path: ?[]const u8 = null,
+    open_config_editor: bool = false,
 };
 
 pub const PointerShape = enum { text, hand, resize_ew, resize_ns, grab };
@@ -982,6 +983,78 @@ pub const WaylandApp = struct {
             const entry = config.themes.resolveTheme(t_arena.allocator(), sys, name) orelse return server.sendMsgReply(fd, false, "unknown theme");
             w.applyThemeEntry(entry, true);
             return server.sendMsgReply(fd, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "config-editor")) {
+            const sub = if (argv.len >= 2) argv[1] else "open";
+            if (std.mem.eql(u8, sub, "open")) {
+                w.openConfigEditor();
+                return server.sendMsgReply(fd, true, "ok");
+            } else if (std.mem.eql(u8, sub, "close") or std.mem.eql(u8, sub, "cancel")) {
+                w.revertConfigEditor(true);
+                return server.sendMsgReply(fd, true, "ok");
+            } else if (std.mem.eql(u8, sub, "revert")) {
+                p.lock();
+                p.state.editor.revertAll(w.gpa);
+                p.unlock();
+                w.revertConfigEditor(false);
+                return server.sendMsgReply(fd, true, "ok");
+            } else if (std.mem.eql(u8, sub, "validate")) {
+                if (w.validateConfigEditor()) return server.sendMsgReply(fd, true, "ok");
+                p.lock();
+                const err_txt = w.gpa.dupe(u8, p.state.editor.statusText()) catch "invalid";
+                p.unlock();
+                defer if (err_txt.ptr != "invalid".ptr) w.gpa.free(err_txt);
+                return server.sendMsgReply(fd, false, err_txt);
+            } else if (std.mem.eql(u8, sub, "save")) {
+                if (w.saveConfigEditor()) {
+                    p.lock();
+                    p.state.editor.close();
+                    p.unlock();
+                    w.editor_saved_cfg = null;
+                    w.editor_saved_panes.clearRetainingCapacity();
+                    w.scheduleRender();
+                    return server.sendMsgReply(fd, true, app.cfg_path);
+                }
+                p.lock();
+                const err_txt = w.gpa.dupe(u8, p.state.editor.statusText()) catch "save failed";
+                p.unlock();
+                defer if (err_txt.ptr != "save failed".ptr) w.gpa.free(err_txt);
+                return server.sendMsgReply(fd, false, err_txt);
+            } else if (std.mem.eql(u8, sub, "status")) {
+                p.lock();
+                const line = std.fmt.allocPrint(app.gpa, "active={d} tab={s} modified={d} status={s}\n", .{
+                    @intFromBool(p.state.editor.active),
+                    appmod.config_editor.category_labels[@intFromEnum(p.state.editor.category)],
+                    p.state.editor.dirtyCount(),
+                    p.state.editor.statusText(),
+                }) catch {
+                    p.unlock();
+                    return server.sendMsgReply(fd, false, "oom");
+                };
+                p.unlock();
+                defer app.gpa.free(line);
+                return server.sendMsgReply(fd, true, line);
+            } else if (std.mem.eql(u8, sub, "set")) {
+                if (argv.len < 4) return server.sendMsgReply(fd, false, "usage: config-editor set <key> <value>");
+                p.lock();
+                const was_active = p.state.editor.active;
+                p.unlock();
+                if (!was_active) w.openConfigEditor();
+                p.lock();
+                p.state.editor.setFieldByKey(w.gpa, argv[2], argv[3]) catch |err| {
+                    p.unlock();
+                    const msg = switch (err) {
+                        error.UnknownKey => "unknown key",
+                        error.InvalidValue => "invalid value",
+                        else => "failed",
+                    };
+                    return server.sendMsgReply(fd, false, msg);
+                };
+                p.unlock();
+                w.previewConfigEditor();
+                return server.sendMsgReply(fd, true, "ok");
+            } else {
+                return server.sendMsgReply(fd, false, "usage: config-editor open|close|cancel|revert|validate|save|status|set <k> <v>");
+            }
         } else if (std.mem.eql(u8, cmd, "set-font-size")) {
             if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: set-font-size <pt>");
             const sz = std.fmt.parseFloat(f32, argv[1]) catch return server.sendMsgReply(fd, false, "bad float");
