@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+dist/
 aur/src/
 aur/pkg/
 aur/zterm-git/

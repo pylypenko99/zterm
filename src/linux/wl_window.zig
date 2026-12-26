@@ -853,17 +853,16 @@ pub const Window = struct {
             }
         }
 
-        if (w.renderer.gpu.isEgl()) {
-            const egl_gpu = &w.renderer.gpu.egl;
-            const fhash = egl_gpu.frameHash(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items);
-            if (w.first_commit_done and egl_gpu.isUnchanged(fhash)) {
+        if (w.renderer.gpu.isDirectPresent()) {
+            const fhash = w.renderer.gpu.frameHash(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items);
+            if (w.first_commit_done and w.renderer.gpu.isUnchanged(fhash)) {
                 if (w.pty_dirty_seen) {
                     w.pty_dirty_seen = false;
                     w.recordLatency();
                 }
                 return;
             }
-            // The EGL swap commits the surface, so viewport and frame callback must be set before it.
+            // The EGL/Vulkan swap commits the surface, so viewport and frame callback must be set before it.
             if (w.viewport) |vp_obj| {
                 c.wp_viewport_set_destination(vp_obj, @intCast(w.logical_w), @intCast(w.logical_h));
             }

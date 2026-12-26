@@ -6,7 +6,7 @@ _zterm() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local top_opts="-h --help -v --version --init-config --init-config= --force --config --config= --config-editor --check-config --check-config= --shell --shell= -d --working-directory --working-directory= --opacity= --opacity-cells --blur --renderer= --theme= -W --window-size-chars --window-size-chars= --history= --latency-log --restore-session --restore-session= --session= --server --server= --client --client= --attach --attach= --session-name --session-name= --profile --profile= --list-profiles -e"
-    local msg_cmds="ls sessions ls-sessions detach attach kill-session themes install-theme profiles new-window reload-config notify new-tab split resize-pane tabs rename-tab pin-tab move-tab broadcast close-pane set-theme config-editor set-font-size font-rendering set-opacity send-text get-text latency save-session restore-session modules module"
+    local msg_cmds="ping quit shutdown ls sessions ls-sessions detach attach kill-session themes install-theme profiles new-window reload-config notify new-tab split resize-pane tabs rename-tab pin-tab move-tab broadcast close-pane set-theme config-editor set-font-size font-rendering set-opacity send-text get-text latency save-session restore-session modules module"
     local modules="links hints search vi_mode command_palette mux scrollbar shell_integration notifications paste_guard graphics boxdraw ligatures color_emoji primary_selection fractional_scale ime appearance theme ipc font_cache renderer kitty_keyboard"
     local themes="dark light auto zterm-dark zterm-light foot catppuccin-mocha catppuccin-latte gruvbox-dark nord tokyo-night dracula solarized-light"
 

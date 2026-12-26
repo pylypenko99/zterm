@@ -73,6 +73,20 @@ pub fn build(b: *std.Build) void {
     Shared.init(b, linux, optimize).addTo(ptybench.root_module);
     linux_step.dependOn(&b.addInstallArtifact(ptybench, .{}).step);
     for (tests(b, linux)) |t| linux_step.dependOn(&b.addInstallArtifact(t, .{}).step);
+
+    // Compile-check the shared Vulkan renderer backend for Linux Wayland (zero SDK deps).
+    const linux_gnu = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    const vk_check_shared = Shared.init(b, linux_gnu, optimize);
+    const vk_check_mod = b.createModule(.{
+        .root_source_file = b.path("src/vk/renderer.zig"),
+        .target = linux_gnu,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vk_check_mod.addImport("core", vk_check_shared.core);
+    vk_check_mod.addImport("render", vk_check_shared.render);
+    const vk_check_obj = b.addObject(.{ .name = "check-linux-vk", .root_module = vk_check_mod });
+    linux_step.dependOn(&vk_check_obj.step);
 }
 
 fn tests(b: *std.Build, target: std.Build.ResolvedTarget) [5]*std.Build.Step.Compile {
@@ -132,7 +146,17 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     }
     const c_mod = bindings.createModule();
     mod.addImport("c", c_mod);
-    Shared.init(b, target, optimize).addTo(mod);
+    const shared = Shared.init(b, target, optimize);
+    shared.addTo(mod);
+    const vk_mod = b.createModule(.{
+        .root_source_file = b.path("src/vk/renderer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vk_mod.addImport("core", shared.core);
+    vk_mod.addImport("render", shared.render);
+    mod.addImport("vk", vk_mod);
     for ([_][]const u8{
         "wayland-client",
         "wayland-cursor",
@@ -230,6 +254,15 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const portal_tests = b.addTest(.{ .name = "test-linux-portal-theme", .root_module = portal_test_mod });
     test_step.dependOn(&b.addRunArtifact(portal_tests).step);
+
+    const vk_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vk/api.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    const vk_tests = b.addTest(.{ .name = "test-linux-vk", .root_module = vk_test_mod });
+    test_step.dependOn(&b.addRunArtifact(vk_tests).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, test_step: *std.Build.Step) void {
@@ -240,14 +273,25 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .optimize = optimize,
     });
     const c_mod = bindings.createModule();
+    const shared = Shared.init(b, target, optimize);
+    const vk_mod = b.createModule(.{
+        .root_source_file = b.path("src/vk/renderer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vk_mod.addImport("core", shared.core);
+    vk_mod.addImport("render", shared.render);
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
     mod.addImport("c", c_mod);
-    Shared.init(b, target, optimize).addTo(mod);
-    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "advapi32", "opengl32", "dwrite" }) |lib| {
+    mod.addImport("vk", vk_mod);
+    shared.addTo(mod);
+    mod.addWin32ResourceFile(.{ .file = b.path("src/win/zterm.rc") });
+    for ([_][]const u8{ "user32", "gdi32", "shell32", "imm32", "dwmapi", "advapi32", "ole32", "opengl32", "dwrite" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 
@@ -256,11 +300,22 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     b.installArtifact(exe);
     b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
 
+    const client_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/client_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    client_mod.addImport("c", c_mod);
+    client_mod.addImport("core", shared.core);
+    const client_exe = b.addExecutable(.{ .name = "zterm-client", .root_module = client_mod });
+    client_exe.subsystem = .console;
+    b.installArtifact(client_exe);
+
     const shaders_step = b.step("shaders", "Recompile Vulkan SPIR-V shaders using glslc");
-    const compile_vs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.vert", "-o", "src/win/shader.vert.spv" });
-    const compile_fs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/shader.frag", "-o", "src/win/shader.frag.spv" });
-    const compile_ivs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/img.vert", "-o", "src/win/img.vert.spv" });
-    const compile_ifs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/win/img.frag", "-o", "src/win/img.frag.spv" });
+    const compile_vs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/vk/shader.vert", "-o", "src/vk/shader.vert.spv" });
+    const compile_fs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/vk/shader.frag", "-o", "src/vk/shader.frag.spv" });
+    const compile_ivs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/vk/img.vert", "-o", "src/vk/img.vert.spv" });
+    const compile_ifs = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.0", "-O", "src/vk/img.frag", "-o", "src/vk/img.frag.spv" });
     shaders_step.dependOn(&compile_vs.step);
     shaders_step.dependOn(&compile_fs.step);
     shaders_step.dependOn(&compile_ivs.step);
@@ -277,6 +332,7 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     });
     oc_step.dependOn(&fetch_oc.step);
 
+    const safe_shared = Shared.init(b, target, .safe);
     const pty_test_mod = b.createModule(.{
         .root_source_file = b.path("src/win/pty.zig"),
         .target = target,
@@ -287,11 +343,10 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     test_step.dependOn(&b.addRunArtifact(pty_tests).step);
 
     const vk_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/win/vk.zig"),
+        .root_source_file = b.path("src/vk/api.zig"),
         .target = target,
         .optimize = .safe,
     });
-    vk_test_mod.addImport("c", c_mod);
     const vk_tests = b.addTest(.{ .name = "test-win-vk", .root_module = vk_test_mod });
     test_step.dependOn(&b.addRunArtifact(vk_tests).step);
 
@@ -301,8 +356,29 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .optimize = .safe,
     });
     font_test_mod.addImport("c", c_mod);
-    font_test_mod.addImport("render", Shared.init(b, target, .safe).render);
+    font_test_mod.addImport("render", safe_shared.render);
     font_test_mod.linkSystemLibrary("dwrite", .{});
     const font_tests = b.addTest(.{ .name = "test-win-font", .root_module = font_test_mod });
     test_step.dependOn(&b.addRunArtifact(font_tests).step);
+
+    const shell_ui_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/shell_ui.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    shell_ui_test_mod.addImport("c", c_mod);
+    shell_ui_test_mod.addImport("core", safe_shared.core);
+    shell_ui_test_mod.linkSystemLibrary("ole32", .{});
+    shell_ui_test_mod.linkSystemLibrary("shell32", .{});
+    const shell_ui_tests = b.addTest(.{ .name = "test-win-shell-ui", .root_module = shell_ui_test_mod });
+    test_step.dependOn(&b.addRunArtifact(shell_ui_tests).step);
+
+    const server_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/win/server.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    server_test_mod.addImport("c", c_mod);
+    const server_tests = b.addTest(.{ .name = "test-win-server", .root_module = server_test_mod });
+    test_step.dependOn(&b.addRunArtifact(server_tests).step);
 }

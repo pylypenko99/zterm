@@ -20,6 +20,14 @@ const ColorLayer = struct {
     mask: []u8,
 };
 
+pub const Antialias = enum { lcd, grayscale, none };
+pub const Hinting = enum { none, slight, medium, full };
+pub const Options = struct {
+    antialias: Antialias = .lcd,
+    hinting: Hinting = .full,
+    thickness: f32 = 0.0,
+};
+
 pub const Font = struct {
     gpa: std.mem.Allocator,
     factory: [*c]c.IDWriteFactory2,
@@ -37,13 +45,14 @@ pub const Font = struct {
     strike_y: i32 = 0,
     ligatures: bool = true,
     color_emoji: bool = true,
+    opts: Options = .{},
     scratch: std.ArrayList(u8) = .empty,
     color_scratch: std.ArrayList(u8) = .empty,
     layer_scratch: std.ArrayList(u8) = .empty,
 
     /// `px` is the em size in physical pixels.
     pub fn init(gpa: std.mem.Allocator, name: []const u8, px: f32) !Font {
-        return initEx(gpa, name, null, null, null, px, 0, 0);
+        return initWithOptions(gpa, name, null, null, null, px, 0, 0, .{});
     }
 
     pub fn initEx(
@@ -56,11 +65,35 @@ pub const Font = struct {
         offset_x: i32,
         offset_y: i32,
     ) !Font {
+        return initWithOptions(gpa, name, bold, italic, bold_italic, px, offset_x, offset_y, .{});
+    }
+
+    pub fn initWithOptions(
+        gpa: std.mem.Allocator,
+        name: []const u8,
+        bold: ?[]const u8,
+        italic: ?[]const u8,
+        bold_italic: ?[]const u8,
+        px: f32,
+        offset_x: i32,
+        offset_y: i32,
+        opts: Options,
+    ) !Font {
         const family = try std.unicode.utf8ToUtf16LeAllocZ(gpa, name);
         errdefer gpa.free(family);
         var raw: [*c]c.IUnknown = null;
         try com.check(c.DWriteCreateFactory(c.DWRITE_FACTORY_TYPE_SHARED, &com.IID_IDWriteFactory2, &raw));
-        var f: Font = .{ .gpa = gpa, .factory = @ptrCast(@alignCast(raw)), .family = family, .em = px };
+        var f: Font = .{
+            .gpa = gpa,
+            .factory = @ptrCast(@alignCast(raw)),
+            .family = family,
+            .em = px,
+            .opts = .{
+                .antialias = opts.antialias,
+                .hinting = opts.hinting,
+                .thickness = std.math.clamp(opts.thickness, -1.0, 2.0),
+            },
+        };
         errdefer f.deinit();
         const v = f.factory.*.lpVtbl;
         try com.check(v.*.GetSystemFontFallback.?(f.factory, &f.fallback));
@@ -301,6 +334,112 @@ pub const Font = struct {
         return .{ .x = min_x, .y = min_y, .w = w, .h = h, .color = true, .data = f.color_scratch.items };
     }
 
+    fn renderModes(f: *const Font, em: f32) struct { rendering: c.DWRITE_RENDERING_MODE, measuring: c.DWRITE_MEASURING_MODE, tex: c.DWRITE_TEXTURE_TYPE } {
+        if (f.opts.antialias == .none) {
+            return .{
+                .rendering = c.DWRITE_RENDERING_MODE_ALIASED,
+                .measuring = c.DWRITE_MEASURING_MODE_GDI_CLASSIC,
+                .tex = c.DWRITE_TEXTURE_ALIASED_1x1,
+            };
+        }
+        return switch (f.opts.hinting) {
+            .none => .{
+                .rendering = c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                .measuring = c.DWRITE_MEASURING_MODE_NATURAL,
+                .tex = c.DWRITE_TEXTURE_CLEARTYPE_3x1,
+            },
+            .slight, .medium => .{
+                .rendering = c.DWRITE_RENDERING_MODE_NATURAL,
+                .measuring = c.DWRITE_MEASURING_MODE_GDI_NATURAL,
+                .tex = c.DWRITE_TEXTURE_CLEARTYPE_3x1,
+            },
+            .full => .{
+                .rendering = if (em > 32.0) c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC else c.DWRITE_RENDERING_MODE_GDI_CLASSIC,
+                .measuring = c.DWRITE_MEASURING_MODE_GDI_CLASSIC,
+                .tex = c.DWRITE_TEXTURE_CLEARTYPE_3x1,
+            },
+        };
+    }
+
+    fn postProcessMask(f: *Font, w: u32, h: u32, grayscale: bool) void {
+        const px_count = @as(usize, w) * @as(usize, h);
+        const data = f.scratch.items;
+        if (grayscale) {
+            for (0..px_count) |i| {
+                const avg: u8 = @intCast((@as(u16, data[i * 3]) + @as(u16, data[i * 3 + 1]) + @as(u16, data[i * 3 + 2])) / 3);
+                data[i * 3] = avg;
+                data[i * 3 + 1] = avg;
+                data[i * 3 + 2] = avg;
+            }
+        }
+        if (f.opts.thickness != 0.0) {
+            const exp = std.math.pow(f32, 2.0, -f.opts.thickness * 0.5);
+            for (0..px_count * 3) |i| {
+                const v = data[i];
+                if (v == 0 or v == 255) continue;
+                const norm = @as(f32, @floatFromInt(v)) / 255.0;
+                const adj = std.math.clamp(std.math.pow(f32, norm, exp), 0.0, 1.0);
+                data[i] = @intFromFloat(@round(adj * 255.0));
+            }
+            if (f.opts.thickness >= 0.6 and w > 1) {
+                var row: usize = 0;
+                while (row < h) : (row += 1) {
+                    const base = row * @as(usize, w) * 3;
+                    var col: usize = @as(usize, w) - 1;
+                    while (col > 0) : (col -= 1) {
+                        const dst = base + col * 3;
+                        const src = base + (col - 1) * 3;
+                        data[dst] = @max(data[dst], data[src] / 2);
+                        data[dst + 1] = @max(data[dst + 1], data[src + 1] / 2);
+                        data[dst + 2] = @max(data[dst + 2], data[src + 2] / 2);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rasterizeGlyphRun(f: *Font, run: *const c.DWRITE_GLYPH_RUN, allow_color: bool) !?Bitmap {
+        if (allow_color and f.color_emoji) {
+            if (f.rasterizeColorGlyph(run)) |cbm| return cbm;
+        }
+        const modes = f.renderModes(run.fontEmSize);
+        var a: [*c]c.IDWriteGlyphRunAnalysis = null;
+        try com.check(f.factory.*.lpVtbl.*.CreateGlyphRunAnalysis.?(
+            f.factory,
+            run,
+            1,
+            null,
+            modes.rendering,
+            modes.measuring,
+            0,
+            0,
+            &a,
+        ));
+        defer com.release(a);
+        var b: c.RECT = undefined;
+        try com.check(a.*.lpVtbl.*.GetAlphaTextureBounds.?(a, modes.tex, &b));
+        if (b.right <= b.left or b.bottom <= b.top) return null;
+        const w: u32 = @intCast(b.right - b.left);
+        const h: u32 = @intCast(b.bottom - b.top);
+        const px_count = @as(usize, w) * @as(usize, h);
+        if (modes.tex == c.DWRITE_TEXTURE_ALIASED_1x1) {
+            try f.layer_scratch.resize(f.gpa, px_count);
+            try com.check(a.*.lpVtbl.*.CreateAlphaTexture.?(a, modes.tex, &b, f.layer_scratch.items.ptr, @intCast(px_count)));
+            try f.scratch.resize(f.gpa, px_count * 3);
+            for (0..px_count) |i| {
+                const v = f.layer_scratch.items[i];
+                f.scratch.items[i * 3] = v;
+                f.scratch.items[i * 3 + 1] = v;
+                f.scratch.items[i * 3 + 2] = v;
+            }
+        } else {
+            try f.scratch.resize(f.gpa, px_count * 3);
+            try com.check(a.*.lpVtbl.*.CreateAlphaTexture.?(a, modes.tex, &b, f.scratch.items.ptr, @intCast(px_count * 3)));
+            f.postProcessMask(w, h, f.opts.antialias == .grayscale);
+        }
+        return .{ .x = b.left, .y = b.top, .w = w, .h = h, .color = false, .data = f.scratch.items };
+    }
+
     fn rasterizeRun(f: *Font, face: [*c]c.IDWriteFontFace, em: f32, g: u16, allow_color: bool) !?Bitmap {
         var gid = g;
         var run = std.mem.zeroes(c.DWRITE_GLYPH_RUN);
@@ -308,22 +447,160 @@ pub const Font = struct {
         run.fontEmSize = em;
         run.glyphCount = 1;
         run.glyphIndices = &gid;
+        return f.rasterizeGlyphRun(&run, allow_color);
+    }
 
-        if (allow_color and f.color_emoji) {
-            if (f.rasterizeColorGlyph(&run)) |cbm| return cbm;
+    fn isEmojiCluster(cps: []const u21) bool {
+        if (cps.len < 2) return false;
+        for (cps) |cp| {
+            if (cp == 0x200D or cp == 0xFE0F or cp == 0x20E3) return true;
+            if (cp >= 0x1F1E6 and cp <= 0x1F1FF) return true; // regional indicators
+            if (cp >= 0x1F3FB and cp <= 0x1F3FF) return true; // skin tone modifiers
+        }
+        return false;
+    }
+
+    fn encodeUtf16(cps: []const u21, dst: []u16) ?usize {
+        var n: usize = 0;
+        for (cps) |cp| {
+            if (cp < 0x10000) {
+                if (n + 1 > dst.len) return null;
+                dst[n] = @intCast(cp);
+                n += 1;
+            } else {
+                if (n + 2 > dst.len) return null;
+                const v = @as(u32, cp) - 0x10000;
+                dst[n] = @intCast(0xD800 + (v >> 10));
+                dst[n + 1] = @intCast(0xDC00 + (v & 0x3FF));
+                n += 2;
+            }
+        }
+        return n;
+    }
+
+    /// Rasterizes a multi-codepoint emoji grapheme cluster (ZWJ, flag, skin tone, VS16).
+    /// Returns null for ordinary combining accents so the fallback loop handles them.
+    pub fn rasterizeCluster(f: *Font, cps: []const u21, style: Style, cells: u32) !?Bitmap {
+        if (!f.color_emoji or !isEmojiCluster(cps) or f.analyzer == null or f.fallback == null) return null;
+        var utf16: [32]u16 = undefined;
+        const u16_len = encodeUtf16(cps, &utf16) orelse return null;
+        if (u16_len == 0) return null;
+
+        var src: RunSource = .{ .text = &utf16, .len = @intCast(u16_len) };
+        var mapped: c.UINT32 = 0;
+        var dw_font: [*c]c.IDWriteFont = null;
+        var map_scale: f32 = 1.0;
+        if (f.fallback.*.lpVtbl.*.MapCharacters.?(
+            f.fallback,
+            &src.base,
+            0,
+            @intCast(u16_len),
+            f.collection,
+            f.family.ptr,
+            weight(style),
+            slant(style),
+            c.DWRITE_FONT_STRETCH_NORMAL,
+            &mapped,
+            &dw_font,
+            &map_scale,
+        ) < 0 or dw_font == null) return null;
+        defer com.release(dw_font);
+
+        var face: [*c]c.IDWriteFontFace = null;
+        if (dw_font.*.lpVtbl.*.CreateFontFace.?(dw_font, &face) < 0 or face == null) return null;
+        defer com.release(face);
+
+        var sink: ScriptSink = .{};
+        if (f.analyzer.*.lpVtbl.*.AnalyzeScript.?(f.analyzer, &src.base, 0, @intCast(u16_len), &sink.base) < 0) return null;
+
+        var clustermap: [32]u16 = undefined;
+        var text_props: [32]u16 = undefined;
+        var glyph_indices: [64]u16 = undefined;
+        var glyph_props: [64]u16 = undefined;
+        var actual: c.UINT32 = 0;
+
+        if (f.analyzer.*.lpVtbl.*.GetGlyphs.?(
+            f.analyzer,
+            &utf16,
+            @intCast(u16_len),
+            face,
+            0,
+            0,
+            &sink.script,
+            std.unicode.utf8ToUtf16LeStringLiteral("en-us"),
+            null,
+            null,
+            null,
+            0,
+            glyph_indices.len,
+            &clustermap,
+            @ptrCast(&text_props),
+            &glyph_indices,
+            @ptrCast(&glyph_props),
+            &actual,
+        ) < 0 or actual == 0) return null;
+
+        var advances: [64]f32 = undefined;
+        var offsets: [64]c.DWRITE_GLYPH_OFFSET = undefined;
+        var em = f.em;
+        if (f.analyzer.*.lpVtbl.*.GetGlyphPlacements.?(
+            f.analyzer,
+            &utf16,
+            &clustermap,
+            @ptrCast(&text_props),
+            @intCast(u16_len),
+            &glyph_indices,
+            @ptrCast(&glyph_props),
+            actual,
+            face,
+            em,
+            0,
+            0,
+            &sink.script,
+            std.unicode.utf8ToUtf16LeStringLiteral("en-us"),
+            null,
+            null,
+            0,
+            &advances,
+            &offsets,
+        ) < 0) return null;
+
+        var total_adv: f32 = 0;
+        for (advances[0..actual]) |a| total_adv += a;
+        const room: f32 = @floatFromInt(f.cell_w * @max(1, cells));
+        if (total_adv > room and total_adv > 0.0) {
+            em *= room / total_adv;
+            _ = f.analyzer.*.lpVtbl.*.GetGlyphPlacements.?(
+                f.analyzer,
+                &utf16,
+                &clustermap,
+                @ptrCast(&text_props),
+                @intCast(u16_len),
+                &glyph_indices,
+                @ptrCast(&glyph_props),
+                actual,
+                face,
+                em,
+                0,
+                0,
+                &sink.script,
+                std.unicode.utf8ToUtf16LeStringLiteral("en-us"),
+                null,
+                null,
+                0,
+                &advances,
+                &offsets,
+            );
         }
 
-        var a: [*c]c.IDWriteGlyphRunAnalysis = null;
-        try com.check(f.factory.*.lpVtbl.*.CreateGlyphRunAnalysis.?(f.factory, &run, 1, null, c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, c.DWRITE_MEASURING_MODE_NATURAL, 0, 0, &a));
-        defer com.release(a);
-        var b: c.RECT = undefined;
-        try com.check(a.*.lpVtbl.*.GetAlphaTextureBounds.?(a, c.DWRITE_TEXTURE_CLEARTYPE_3x1, &b));
-        if (b.right <= b.left or b.bottom <= b.top) return null;
-        const w: u32 = @intCast(b.right - b.left);
-        const h: u32 = @intCast(b.bottom - b.top);
-        try f.scratch.resize(f.gpa, w * h * 3);
-        try com.check(a.*.lpVtbl.*.CreateAlphaTexture.?(a, c.DWRITE_TEXTURE_CLEARTYPE_3x1, &b, f.scratch.items.ptr, @intCast(f.scratch.items.len)));
-        return .{ .x = b.left, .y = b.top, .w = w, .h = h, .color = false, .data = f.scratch.items };
+        var run = std.mem.zeroes(c.DWRITE_GLYPH_RUN);
+        run.fontFace = face;
+        run.fontEmSize = em;
+        run.glyphCount = actual;
+        run.glyphIndices = &glyph_indices;
+        run.glyphAdvances = &advances;
+        run.glyphOffsets = &offsets;
+        return f.rasterizeGlyphRun(&run, true);
     }
 
     /// Rasterises a character; null means there is nothing to draw.
@@ -618,4 +895,51 @@ test "DirectWrite shapeRun handles ligature sequences cleanly" {
     defer out.deinit(std.testing.allocator);
     _ = try f.shapeRun(&.{ '-', '>' }, .regular, 0, &out);
     _ = try f.shapeRun(&.{ '!', '=' }, .regular, 0, &out);
+}
+
+test "DirectWrite rasterizeCluster handles ZWJ and flag emoji" {
+    var f = try Font.init(std.testing.allocator, "Consolas", 16.0);
+    defer f.deinit();
+    if (try f.rasterizeCluster(&.{ 0x1F469, 0x200D, 0x1F4BB }, .regular, 2)) |bm| {
+        try std.testing.expect(bm.color);
+        try std.testing.expect(bm.w > 0 and bm.h > 0);
+        try std.testing.expectEqual(@as(usize, bm.w) * @as(usize, bm.h) * 4, bm.data.len);
+        var nonzero = false;
+        for (bm.data) |b| if (b != 0) {
+            nonzero = true;
+            break;
+        };
+        try std.testing.expect(nonzero);
+    }
+    if (try f.rasterizeCluster(&.{ 0x1F44D, 0x1F3FD }, .regular, 2)) |bm| {
+        try std.testing.expect(bm.color);
+        try std.testing.expect(bm.w > 0 and bm.h > 0);
+        try std.testing.expectEqual(@as(usize, bm.w) * @as(usize, bm.h) * 4, bm.data.len);
+    }
+    // Windows Segoe UI Emoji deliberately renders regional flags as monochrome letters.
+    if (try f.rasterizeCluster(&.{ 0x1F1FA, 0x1F1E6 }, .regular, 2)) |bm| {
+        try std.testing.expect(bm.w > 0 and bm.h > 0);
+        const bpp: usize = if (bm.color) 4 else 3;
+        try std.testing.expectEqual(@as(usize, bm.w) * @as(usize, bm.h) * bpp, bm.data.len);
+    }
+    // Non-emoji combining sequence must return null so fallback loop runs.
+    try std.testing.expect((try f.rasterizeCluster(&.{ 'e', 0x0301 }, .regular, 1)) == null);
+}
+
+test "DirectWrite initWithOptions supports antialias, hinting, and thickness" {
+    for ([_]Antialias{ .lcd, .grayscale, .none }) |aa| {
+        for ([_]Hinting{ .none, .slight, .medium, .full }) |hi| {
+            for ([_]f32{ -0.5, 0.0, 0.8 }) |th| {
+                var f = try Font.initWithOptions(std.testing.allocator, "Consolas", null, null, null, 16.0, 0, 0, .{
+                    .antialias = aa,
+                    .hinting = hi,
+                    .thickness = th,
+                });
+                defer f.deinit();
+                const bm = (try f.rasterize('H', .regular, 1)).?;
+                try std.testing.expect(!bm.color);
+                try std.testing.expect(bm.w > 0 and bm.h > 0);
+            }
+        }
+    }
 }

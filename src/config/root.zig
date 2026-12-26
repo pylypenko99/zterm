@@ -55,13 +55,13 @@ pub const Config = struct {
     font_glyph_offset_x: i32 = 0,
     font_glyph_offset_y: i32 = 0,
     builtin_box_drawing: bool = true,
-    /// Glyph smoothing on Linux. Windows uses the DirectWrite settings.
+    /// Glyph smoothing mode (FreeType on Linux, DirectWrite on Windows).
     font_antialias: FontAntialias = .grayscale,
-    /// FreeType hinting level on Linux. Windows uses DirectWrite.
+    /// Font hinting level (FreeType on Linux, DirectWrite on Windows).
     font_hinting: FontHinting = .full,
-    /// Outline stroke adjustment in pixels (-1.0..2.0) on Linux.
+    /// Outline stroke adjustment (-1.0..2.0; FreeType on Linux, DirectWrite on Windows).
     font_thickness: f32 = 0.0,
-    /// Text coverage contrast curve exponent multiplier (0.1..4.0) on Linux.
+    /// Text coverage contrast curve exponent multiplier (0.1..4.0).
     font_contrast: f32 = 1.0,
     /// Points.
     font_size: f32 = 11.25,

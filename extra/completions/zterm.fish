@@ -93,6 +93,8 @@ complete -c zterm -n 'test (__zterm_subcmd) = theme; and test (count (commandlin
 
 # msg subcommand
 complete -c zterm -n '__zterm_using_msg' -f -l socket -r -d 'Custom IPC socket path'
+complete -c zterm -n '__zterm_needs_msg_subcmd' -f -a 'ping' -d 'Check if server is alive'
+complete -c zterm -n '__zterm_needs_msg_subcmd' -f -a 'quit shutdown' -d 'Stop running server'
 complete -c zterm -n '__zterm_needs_msg_subcmd' -f -a 'ls' -d 'List windows and panes'
 complete -c zterm -n '__zterm_needs_msg_subcmd' -f -a 'sessions ls-sessions' -d 'List detached/named sessions'
 complete -c zterm -n '__zterm_needs_msg_subcmd' -f -a 'detach' -d 'Detach active persistent session'

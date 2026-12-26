@@ -13,6 +13,9 @@ _zterm() {
         catppuccin-latte gruvbox-dark nord tokyo-night dracula solarized-light
     )
     msg_cmds=(
+        'ping:Check if server is alive'
+        'quit:Stop running server'
+        'shutdown:Stop running server'
         'ls:List windows and panes'
         'sessions:List detached/named sessions'
         'ls-sessions:List detached/named sessions'

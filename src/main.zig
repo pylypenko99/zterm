@@ -6,10 +6,13 @@ const appmod = @import("app");
 const core = @import("core");
 const rendermod = @import("render");
 const Pty = @import("win/pty.zig").Pty;
-const Font = @import("win/font.zig").Font;
+const win_font = @import("win/font.zig");
+const Font = win_font.Font;
 const gpu_mod = @import("win/gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const DrawImage = gpu_mod.DrawImage;
+const shell_ui = @import("win/shell_ui.zig");
+const win_server = @import("win/server.zig");
 const Renderer = rendermod.RendererFor(Gpu, Font);
 const commandLine = @import("win/pty.zig").commandLine;
 const input = @import("input");
@@ -19,11 +22,105 @@ const mux = appmod.mux;
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 extern "user32" fn LoadCursorW(?*anyopaque, usize) callconv(.winapi) c.HCURSOR;
+extern "user32" fn LoadImageW(c.HINSTANCE, usize, c.UINT, c_int, c_int, c.UINT) callconv(.winapi) c.HICON;
 extern "user32" fn SetLayeredWindowAttributes(c.HWND, c.COLORREF, c.BYTE, c.DWORD) callconv(.winapi) c.WINBOOL;
 extern "advapi32" fn RegGetValueW(usize, [*:0]const u16, [*:0]const u16, c.DWORD, ?*c.DWORD, ?*anyopaque, ?*c.DWORD) callconv(.winapi) c.LONG;
 
+const IMAGE_ICON: c.UINT = 1;
+const LR_DEFAULTCOLOR: c.UINT = 0x0000;
+const LR_DEFAULTSIZE: c.UINT = 0x0040;
+const GWLP_USERDATA_IDX: c_int = -21;
+
+fn fontOptions(cfg: Config) win_font.Options {
+    return .{
+        .antialias = switch (cfg.font_antialias) {
+            .lcd => .lcd,
+            .grayscale => .grayscale,
+            .none => .none,
+        },
+        .hinting = switch (cfg.font_hinting) {
+            .none => .none,
+            .slight => .slight,
+            .medium => .medium,
+            .full => .full,
+        },
+        .thickness = cfg.font_thickness,
+    };
+}
+
+fn fileExistsUtf8(gpa: std.mem.Allocator, path: []const u8) bool {
+    const w = std.unicode.utf8ToUtf16LeAllocZ(gpa, path) catch return false;
+    defer gpa.free(w);
+    const attr = c.GetFileAttributesW(w.ptr);
+    return attr != c.INVALID_FILE_ATTRIBUTES and (attr & c.FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+fn exeDirUtf8(gpa: std.mem.Allocator) ?[]u8 {
+    var buf: [32768]u16 = undefined;
+    const n = c.GetModuleFileNameW(null, &buf, buf.len);
+    if (n == 0 or n >= buf.len) return null;
+    const full = std.unicode.utf16LeToUtf8Alloc(gpa, buf[0..n]) catch return null;
+    defer gpa.free(full);
+    const dir = std.fs.path.dirname(full) orelse return null;
+    return gpa.dupe(u8, dir) catch null;
+}
+
+fn findShellIntegrationDir(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]u8 {
+    if (env.get("ZTERM_RESOURCES_DIR")) |rd| if (rd.len > 0) {
+        const dir = std.fmt.allocPrint(gpa, "{s}\\shell-integration", .{rd}) catch return null;
+        const probe = std.fmt.allocPrint(gpa, "{s}\\zterm.ps1", .{dir}) catch {
+            gpa.free(dir);
+            return null;
+        };
+        defer gpa.free(probe);
+        if (fileExistsUtf8(gpa, probe)) return dir;
+        gpa.free(dir);
+    };
+    if (exeDirUtf8(gpa)) |ed| {
+        defer gpa.free(ed);
+        const rels = [_][]const u8{ "\\shell-integration", "\\..\\..\\extra\\shell-integration" };
+        for (rels) |rel| {
+            const dir = std.fmt.allocPrint(gpa, "{s}{s}", .{ ed, rel }) catch continue;
+            const probe = std.fmt.allocPrint(gpa, "{s}\\zterm.ps1", .{dir}) catch {
+                gpa.free(dir);
+                continue;
+            };
+            defer gpa.free(probe);
+            if (fileExistsUtf8(gpa, probe)) return dir;
+            gpa.free(dir);
+        }
+    }
+    if (env.get("APPDATA")) |ad| if (ad.len > 0) {
+        const dir = std.fmt.allocPrint(gpa, "{s}\\zterm\\shell-integration", .{ad}) catch return null;
+        const probe = std.fmt.allocPrint(gpa, "{s}\\zterm.ps1", .{dir}) catch {
+            gpa.free(dir);
+            return null;
+        };
+        defer gpa.free(probe);
+        if (fileExistsUtf8(gpa, probe)) return dir;
+        gpa.free(dir);
+    };
+    return null;
+}
+
+fn isPowerShellExe(path: []const u8) bool {
+    var base = path;
+    var i: usize = path.len;
+    while (i > 0) : (i -= 1) {
+        if (path[i - 1] == '\\' or path[i - 1] == '/') {
+            base = path[i..];
+            break;
+        }
+    }
+    return std.ascii.eqlIgnoreCase(base, "powershell.exe") or
+        std.ascii.eqlIgnoreCase(base, "powershell") or
+        std.ascii.eqlIgnoreCase(base, "pwsh.exe") or
+        std.ascii.eqlIgnoreCase(base, "pwsh");
+}
+
 const usage_text =
     \\Usage: zterm [OPTIONS] [-- COMMAND...]
+    \\       zterm msg [--socket=PIPE] <COMMAND> [ARGS...]
     \\       zterm init-config [--force] [--config=PATH]
     \\       zterm settings [--config=PATH]
     \\       zterm theme <list|install FILE [--name=NAME]|remove NAME>
@@ -50,6 +147,10 @@ const usage_text =
     \\      --session=PATH           Override session file path
     \\      --profile=NAME           Launch using named [profiles.NAME]
     \\      --list-profiles          List configured profiles and exit
+    \\      --server[=PIPE]          Run as background Named Pipe daemon
+    \\      --client[=PIPE]          Open a new window via running server
+    \\      --attach=NAME            Attach to (or create) named persistent session
+    \\      --session-name=NAME      Alias for --attach=NAME
     \\  -e, --                       Execute remaining arguments as command
     \\
 ;
@@ -317,6 +418,14 @@ const App = struct {
     cfg_time: ?i96,
     sys: config.System,
     hwnd: c.HWND = null,
+    host: ?*Host = null,
+    client_pipe: ?c.HANDLE = null,
+    session_name: ?[]u8 = null,
+    listen_pipe: ?[]const u8 = null,
+    icon_sm: c.HICON = null,
+    taskbar: shell_ui.TaskbarProgress = .{},
+    notifier: shell_ui.Notifier = .{},
+    owns_com: bool = false,
     font: Font,
     font_size: f32 = 11.25,
     renderer: Renderer,
@@ -423,13 +532,36 @@ const App = struct {
         pcfg.lines = lines;
         var extra: std.ArrayList([2][]const u8) = .empty;
         defer extra.deinit(a.gpa);
+        var owned_script: ?[]u8 = null;
+        defer if (owned_script) |s| a.gpa.free(s);
+        var mod_argv: std.ArrayList([]const u8) = .empty;
+        defer mod_argv.deinit(a.gpa);
         try extra.append(a.gpa, .{ "TERM", if (pcfg.term.len > 0) pcfg.term else "xterm-256color" });
         try extra.append(a.gpa, .{ "COLORTERM", "truecolor" });
         try extra.append(a.gpa, .{ "TERM_PROGRAM", "zterm" });
+        if (a.listen_pipe) |lp| try extra.append(a.gpa, .{ "ZTERM_LISTEN_SOCKET", lp });
+        var effective_argv = argv;
+        if (pcfg.modules.shell_integration.enabled and pcfg.modules.shell_integration.auto_inject and argv.len == 1 and isPowerShellExe(argv[0])) {
+            if (findShellIntegrationDir(a.gpa, a.env)) |si_dir| {
+                defer a.gpa.free(si_dir);
+                owned_script = try std.fmt.allocPrint(a.gpa, "{s}\\zterm.ps1", .{si_dir});
+                try extra.append(a.gpa, .{ "ZTERM_SHELL_INTEGRATION", "1" });
+                try extra.append(a.gpa, .{ "ZTERM_SHELL_INTEGRATION_SCRIPT", owned_script.? });
+                try mod_argv.appendSlice(a.gpa, &.{
+                    argv[0],
+                    "-NoExit",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "try { . $env:ZTERM_SHELL_INTEGRATION_SCRIPT } catch {}",
+                });
+                effective_argv = mod_argv.items;
+            }
+        }
         for (pcfg.env) |e| try extra.append(a.gpa, e);
         for (prof_env) |e| try extra.append(a.gpa, e);
 
-        var pty = try Pty.spawnWithEnv(a.gpa, a.env, extra.items, argv, cwd, cols, lines);
+        var pty = try Pty.spawnWithEnv(a.gpa, a.env, extra.items, effective_argv, cwd, cols, lines);
         errdefer pty.close();
 
         var state = try appmod.State.init(a.gpa, pcfg);
@@ -506,7 +638,12 @@ const App = struct {
     fn newTab(a: *App, argv: ?[]const []const u8) void {
         a.clearDrags();
         const ap = a.activePane();
-        const p = a.spawnPane(argv orelse a.cfg.shell, a.cfg.cwd, &.{}, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
+        const cwd_owned = App.paneCwd(a, ap.id, a.gpa);
+        defer if (cwd_owned) |d| a.gpa.free(d);
+        const cmd = argv orelse a.cfg.shell;
+        const p = a.spawnPane(cmd, cwd_owned orelse a.cfg.cwd, &.{}, ap.state.term.main.cols, ap.state.term.main.lines) catch
+            a.spawnPane(cmd, a.cfg.cwd, &.{}, ap.state.term.main.cols, ap.state.term.main.lines) catch
+            a.spawnPane(cmd, null, &.{}, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
         a.workspace.newTab(p.id) catch {
             a.discardSpawnedPane(p);
             return;
@@ -531,9 +668,13 @@ const App = struct {
     fn splitPane(a: *App, dir: mux.SplitDir) void {
         a.clearDrags();
         const ap = a.activePane();
+        const cwd_owned = App.paneCwd(a, ap.id, a.gpa);
+        defer if (cwd_owned) |d| a.gpa.free(d);
         const cols = if (dir == .horizontal) @max(2, ap.state.term.main.cols / 2) else ap.state.term.main.cols;
         const lines = if (dir == .vertical) @max(1, ap.state.term.main.lines / 2) else ap.state.term.main.lines;
-        const p = a.spawnPane(a.cfg.shell, a.cfg.cwd, &.{}, cols, lines) catch return;
+        const p = a.spawnPane(a.cfg.shell, cwd_owned orelse a.cfg.cwd, &.{}, cols, lines) catch
+            a.spawnPane(a.cfg.shell, a.cfg.cwd, &.{}, cols, lines) catch
+            a.spawnPane(a.cfg.shell, null, &.{}, cols, lines) catch return;
         a.workspace.split(dir, p.id) catch {
             a.discardSpawnedPane(p);
             return;
@@ -557,7 +698,6 @@ const App = struct {
         p.destroy();
         if (next == null or a.panes.items.len == 0) {
             a.should_quit = true;
-            c.PostQuitMessage(0);
             return;
         }
         a.relayout();
@@ -577,6 +717,15 @@ const App = struct {
         return a.panes.items.len == 0;
     }
 
+    fn syncActivePaneProgress(a: *App) void {
+        if (a.panes.items.len == 0 or !a.cfg.modules.notifications.progress_bar) return;
+        const ap = a.activePane();
+        ap.acquire();
+        const prog = ap.state.term.progress;
+        ap.unlock();
+        a.taskbar.set(a.hwnd, prog);
+    }
+
     fn relayout(a: *App) void {
         if (a.panes.items.len == 0) return;
         const vp: mux.Rect = .{ .x = 0, .y = 0, .w = @intCast(a.renderer.gpu.getWidth()), .h = @intCast(a.renderer.gpu.getHeight()) };
@@ -584,6 +733,7 @@ const App = struct {
         for (a.pane_rects.items) |pr| {
             if (a.findPane(pr.id)) |p| p.updateGeom(pr.rect, &a.font);
         }
+        a.syncActivePaneProgress();
         a.renderer.cache_valid = false;
         a.redraw();
     }
@@ -751,14 +901,17 @@ const App = struct {
         if (e.notification and a.cfg.modules.notifications.enabled) {
             if (!a.cfg.modules.notifications.only_unfocused or !(a.focused and p.state.focused)) {
                 _ = c.FlashWindow(a.hwnd, 1);
-                _ = c.MessageBeep(0);
+                a.notifier.notify(p.state.term.notification.title.items, p.state.term.notification.body.items, p.state.term.notification.urgency);
             }
         }
+        if (e.progress and is_active and a.cfg.modules.notifications.progress_bar) {
+            a.taskbar.set(a.hwnd, p.state.term.progress);
+        }
         if (e.cmd_started or e.cmd_finished) {
-            if (p.state.pollCommandTiming(c.GetTickCount64(), e.cmd_started, e.cmd_finished)) |_| {
+            if (p.state.pollCommandTiming(c.GetTickCount64(), e.cmd_started, e.cmd_finished)) |msg| {
                 if (a.cfg.modules.notifications.enabled and (!a.cfg.modules.notifications.only_unfocused or !(a.focused and p.state.focused))) {
                     _ = c.FlashWindow(a.hwnd, 1);
-                    _ = c.MessageBeep(0);
+                    a.notifier.notify(msg[0], msg[1], 1);
                 }
             }
         }
@@ -985,16 +1138,8 @@ const App = struct {
         const osc7 = if (p.state.term.cwd.items.len > 0) gpa.dupe(u8, p.state.term.cwd.items) catch null else null;
         p.unlock();
         if (osc7) |raw| {
-            if (std.mem.startsWith(u8, raw, "file://")) {
-                const after = raw["file://".len..];
-                if (std.mem.findScalar(u8, after, '/')) |slash| {
-                    const clean = gpa.dupe(u8, after[slash..]) catch null;
-                    gpa.free(raw);
-                    if (clean) |cl| return cl;
-                } else {
-                    gpa.free(raw);
-                }
-            } else return raw;
+            defer gpa.free(raw);
+            if (shell_ui.parseOsc7WindowsPath(gpa, raw)) |decoded| return decoded;
         }
         if (a.cfg.cwd) |cwd| return gpa.dupe(u8, cwd) catch null;
         return null;
@@ -1991,7 +2136,17 @@ const App = struct {
 
     fn reloadFont(a: *App) void {
         const cfg = a.cfg;
-        const f = Font.initEx(a.gpa, cfg.font_family, cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, fontPixels(a.font_size, a.dpi), cfg.font_offset_x, cfg.font_offset_y) catch return;
+        const f = Font.initWithOptions(
+            a.gpa,
+            cfg.font_family,
+            cfg.font_bold,
+            cfg.font_italic,
+            cfg.font_bold_italic,
+            fontPixels(a.font_size, a.dpi),
+            cfg.font_offset_x,
+            cfg.font_offset_y,
+            fontOptions(cfg),
+        ) catch return;
         a.font.deinit();
         a.font = f;
         a.font.ligatures = cfg.ligatures and cfg.modules.ligatures.enabled;
@@ -2097,9 +2252,8 @@ const App = struct {
                     a.saveSession(null) catch {};
                 }
                 a.should_quit = true;
-                c.PostQuitMessage(0);
             },
-            c.WM_DESTROY => c.PostQuitMessage(0),
+            c.WM_DESTROY => {},
             else => return null,
         }
         return 0;
@@ -2143,15 +2297,803 @@ const App = struct {
     }
 };
 
-var app: App = undefined;
-var app_live = false;
+const DetachedSession = struct {
+    name: []u8,
+    app: *App,
+};
+
+const Host = struct {
+    gpa: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    sys: config.System,
+    cfg_path: []const u8,
+    instance: c.HINSTANCE,
+    class_name: [*:0]const u16,
+    icon_sm: c.HICON = null,
+    wake: c.HANDLE,
+    qpc_freq: i64,
+    server_mode: bool = false,
+    quit_requested: bool = false,
+    log_latency: bool = false,
+    default_renderer: ?config.RendererMode = null,
+    default_theme: ?config.Theme = null,
+    default_shell: ?[]const u8 = null,
+    default_opacity: ?f32 = null,
+    default_opacity_cells: bool = false,
+    default_blur: bool = false,
+    pipe_server: ?*win_server.PipeServer = null,
+    pipe_name: ?[]u8 = null,
+    windows: std.ArrayList(*App) = .empty,
+    detached: std.ArrayList(DetachedSession) = .empty,
+    class_registered: bool = false,
+
+    fn deinit(h: *Host) void {
+        if (h.pipe_server) |ps| {
+            ps.deinit();
+            h.pipe_server = null;
+        }
+        while (h.windows.items.len > 0) {
+            const a = h.windows.pop().?;
+            destroyWindowApp(a, 0);
+        }
+        h.windows.deinit(h.gpa);
+        for (h.detached.items) |ds| {
+            h.gpa.free(ds.name);
+            destroyWindowApp(ds.app, 0);
+        }
+        h.detached.deinit(h.gpa);
+        if (h.pipe_name) |pn| h.gpa.free(pn);
+        if (h.wake != null) _ = c.CloseHandle(h.wake);
+    }
+
+    fn destroyWindowApp(a: *App, exit_code: i32) void {
+        if (a.hwnd != null) {
+            _ = c.SetWindowLongPtrW(a.hwnd, GWLP_USERDATA_IDX, 0);
+        }
+        for (a.panes.items) |p| p.destroy();
+        a.panes.deinit(a.gpa);
+        a.workspace.deinit();
+        a.pane_rects.deinit(a.gpa);
+        a.tab_infos.deinit(a.gpa);
+        a.draw_images.deinit(a.gpa);
+        a.ime_preedit.deinit(a.gpa);
+        a.editor_saved_panes.deinit(a.gpa);
+        if (a.editor_owned_font_family) |s| a.gpa.free(s);
+        if (a.editor_owned_title) |s| a.gpa.free(s);
+        if (a.session_name) |s| a.gpa.free(s);
+        if (a.client_pipe) |hp| {
+            win_server.sendExit(hp, exit_code);
+            a.client_pipe = null;
+        }
+        a.notifier.deinit();
+        a.taskbar.deinit();
+        a.renderer.gpu.deinit();
+        if (a.hwnd != null) {
+            _ = c.DestroyWindow(a.hwnd);
+            a.hwnd = null;
+        }
+        a.font.deinit();
+        a.cfg_arena.deinit();
+        a.gpa.destroy(a);
+    }
+
+    const CreateOpts = struct {
+        cfg_override: ?[]const u8 = null,
+        profile_name: ?[]const u8 = null,
+        shell_override: ?[]const u8 = null,
+        cwd_override: ?[]const u8 = null,
+        cols_override: ?usize = null,
+        lines_override: ?usize = null,
+        history_override: ?usize = null,
+        theme_override: ?config.Theme = null,
+        renderer_override: ?config.RendererMode = null,
+        opacity_override: ?f32 = null,
+        opacity_cells_override: bool = false,
+        blur_override: bool = false,
+        restore_session: bool = false,
+        session_override: ?[]const u8 = null,
+        open_editor: bool = false,
+        argv: []const []const u8 = &.{},
+        extra_env: []const [2][]const u8 = &.{},
+        client_pipe: ?c.HANDLE = null,
+        session_name: ?[]const u8 = null,
+    };
+
+    fn createWindow(h: *Host, opts: CreateOpts) !*App {
+        var arena = std.heap.ArenaAllocator.init(h.gpa);
+        var arena_owned = true;
+        errdefer if (arena_owned) arena.deinit();
+        const cfg_path = try arena.allocator().dupe(u8, opts.cfg_override orelse h.cfg_path);
+        const session_ov: ?[]const u8 = if (opts.session_override) |so| try arena.allocator().dupe(u8, so) else null;
+        var cfg = config.loadOrDefault(arena.allocator(), h.sys, cfg_path);
+        if (opts.shell_override orelse h.default_shell) |sh| {
+            const sh_slice = try arena.allocator().alloc([]const u8, 1);
+            sh_slice[0] = try arena.allocator().dupe(u8, sh);
+            cfg.shell = sh_slice;
+            cfg.shell_explicit = true;
+        }
+        if (opts.cols_override) |co| cfg.cols = co;
+        if (opts.lines_override) |li| cfg.lines = li;
+        if (opts.history_override) |hi| cfg.history = hi;
+        if (opts.theme_override orelse h.default_theme) |t| {
+            cfg.theme = t;
+            cfg.modules.theme.mode = t;
+        }
+        if (opts.renderer_override orelse h.default_renderer) |rm| {
+            cfg.renderer = rm;
+            cfg.modules.renderer.backend = rm;
+        }
+        if (opts.opacity_override orelse h.default_opacity) |o| {
+            cfg.opacity = o;
+            cfg.modules.appearance.enabled = true;
+            cfg.modules.appearance.opacity = o;
+        }
+        if (opts.opacity_cells_override or h.default_opacity_cells) {
+            cfg.opacity_cells = true;
+            cfg.modules.appearance.enabled = true;
+            cfg.modules.appearance.opacity_cells = true;
+        }
+        if (opts.blur_override or h.default_blur) {
+            cfg.blur = true;
+            cfg.modules.appearance.enabled = true;
+            cfg.modules.appearance.blur = true;
+        }
+        if (opts.cwd_override) |wd| cfg.cwd = try arena.allocator().dupe(u8, wd);
+
+        const selected_prof: ?*const config.Profile = if (opts.profile_name) |pn| cfg.findProfile(pn) else null;
+        const has_command = opts.argv.len > 0;
+        const init_title = if (selected_prof) |pr| (pr.title orelse cfg.title) else cfg.title;
+        const init_font_size = if (selected_prof) |pr| (pr.font_size orelse cfg.font_size) else cfg.font_size;
+        const init_font_family = if (selected_prof) |pr| (pr.font_family orelse cfg.font_family) else cfg.font_family;
+
+        const title_w = try std.unicode.utf8ToUtf16LeAllocZ(h.gpa, init_title);
+        defer h.gpa.free(title_w);
+        const style: c.DWORD = if (cfg.decorations == .none)
+            @intCast(c.WS_POPUP | c.WS_THICKFRAME | c.WS_MINIMIZEBOX | c.WS_MAXIMIZEBOX)
+        else
+            @intCast(c.WS_OVERLAPPEDWINDOW);
+        const hwnd = c.CreateWindowExW(0, h.class_name, title_w.ptr, style, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 800, 600, null, null, h.instance, null);
+        if (hwnd == null) return error.CreateWindow;
+        var hwnd_owned = true;
+        errdefer if (hwnd_owned) {
+            _ = c.DestroyWindow(hwnd);
+        };
+        c.DragAcceptFiles(hwnd, 1);
+
+        var init_dark = cfg.modules.theme.mode != .light;
+        if (cfg.modules.theme.mode == .auto) init_dark = detectWindowsDarkTheme();
+        applyDwmDarkMode(hwnd, init_dark);
+        if (cfg.modules.appearance.enabled and (cfg.blur or cfg.opacity < 1.0)) {
+            var backdrop: c_int = if (cfg.blur) 3 else 2;
+            _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(c_int));
+        }
+
+        const dpi = c.GetDpiForWindow(hwnd);
+        const font = try Font.initWithOptions(
+            h.gpa,
+            init_font_family,
+            cfg.font_bold,
+            cfg.font_italic,
+            cfg.font_bold_italic,
+            fontPixels(init_font_size, dpi),
+            cfg.font_offset_x,
+            cfg.font_offset_y,
+            fontOptions(cfg),
+        );
+        var font_owned = true;
+        errdefer if (font_owned) {
+            var mf = font;
+            mf.deinit();
+        };
+        const pad_x = @divTrunc(cfg.pad_x * @as(i32, @intCast(dpi)), 96) * 2;
+        const pad_y = @divTrunc(cfg.pad_y * @as(i32, @intCast(dpi)), 96) * 2;
+        var rect: c.RECT = .{
+            .left = 0,
+            .top = 0,
+            .right = @as(i32, @intCast(cfg.cols * font.cell_w)) + pad_x,
+            .bottom = @as(i32, @intCast(cfg.lines * font.cell_h)) + pad_y,
+        };
+        const width: u32 = @intCast(rect.right);
+        const height: u32 = @intCast(rect.bottom);
+        _ = c.AdjustWindowRectExForDpi(&rect, style, 0, 0, dpi);
+        _ = c.SetWindowPos(hwnd, null, 0, 0, rect.right - rect.left, rect.bottom - rect.top, c.SWP_NOMOVE | c.SWP_NOZORDER);
+
+        const a = try h.gpa.create(App);
+        var app_owned_by_destroy = false;
+        errdefer if (!app_owned_by_destroy) h.gpa.destroy(a);
+        const gpu = try Gpu.init(h.gpa, cfg.renderer, hwnd, width, height);
+        const ws = blk: {
+            var g = gpu;
+            break :blk mux.Workspace.init(h.gpa, 1) catch |err| {
+                g.deinit();
+                return err;
+            };
+        };
+
+        arena_owned = false;
+        hwnd_owned = false;
+        font_owned = false;
+        a.* = .{
+            .gpa = h.gpa,
+            .env = h.env,
+            .cfg = cfg,
+            .cfg_arena = arena,
+            .cfg_path = cfg_path,
+            .cfg_time = config.modified(h.sys, cfg_path),
+            .sys = h.sys,
+            .hwnd = hwnd,
+            .host = h,
+            .client_pipe = opts.client_pipe,
+            .session_name = if (opts.session_name) |sn| h.gpa.dupe(u8, sn) catch |err| {
+                var mws = ws;
+                mws.deinit();
+                var mg = gpu;
+                mg.deinit();
+                _ = c.DestroyWindow(hwnd);
+                var mf = font;
+                mf.deinit();
+                arena.deinit();
+                return err;
+            } else null,
+            .listen_pipe = if (h.pipe_name) |pn| pn else null,
+            .icon_sm = h.icon_sm,
+            .taskbar = shell_ui.TaskbarProgress.init(),
+            .notifier = shell_ui.Notifier.init(hwnd, h.icon_sm),
+            .font = font,
+            .font_size = init_font_size,
+            .renderer = .{ .gpa = h.gpa, .gpu = gpu },
+            .workspace = ws,
+            .runs_command = has_command,
+            .session_path_override = session_ov,
+            .last_activity_ms = c.GetTickCount64(),
+            .log_latency = h.log_latency,
+            .qpc_freq = h.qpc_freq,
+            .wake = h.wake,
+            .dpi = dpi,
+        };
+        app_owned_by_destroy = true;
+        errdefer {
+            // Do not send exit reply on client_pipe here; caller handles error reply.
+            a.client_pipe = null;
+            destroyWindowApp(a, 1);
+        }
+        a.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
+        a.syncGpuAndFont();
+
+        var env_list: std.ArrayList([2][]const u8) = .empty;
+        defer env_list.deinit(h.gpa);
+        if (selected_prof) |pr| for (pr.env) |e| try env_list.append(h.gpa, e);
+        for (opts.extra_env) |e| try env_list.append(h.gpa, e);
+
+        const command = if (has_command) opts.argv else if (selected_prof) |pr| (pr.shell orelse cfg.shell) else cfg.shell;
+        const init_cwd = if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
+        const first = try a.spawnPane(command, init_cwd, env_list.items, cfg.cols, cfg.lines);
+        if (cfg.modules.theme.mode == .auto) {
+            first.state.setTheme(init_dark, null);
+        }
+        a.workspace.tabs.items[0].root.leaf = first.id;
+        a.workspace.tabs.items[0].active_pane = first.id;
+        if (selected_prof) |pr| a.applyProfileToPane(first, pr, 0);
+
+        _ = c.SetWindowLongPtrW(hwnd, GWLP_USERDATA_IDX, @intCast(@intFromPtr(a)));
+        a.applyOpacity();
+        a.relayout();
+        if (appmod.session.shouldRestore(opts.restore_session, cfg.save_session, has_command)) {
+            a.restoreSession(opts.session_override) catch {};
+        }
+        if (opts.open_editor) a.openConfigEditor();
+        _ = c.ShowWindow(hwnd, if (cfg.start_maximized) c.SW_MAXIMIZE else c.SW_SHOWDEFAULT);
+        if (cfg.start_fullscreen) a.toggleFullscreen();
+        _ = c.SetTimer(hwnd, 1, cfg.blink_interval, null);
+        try h.windows.append(h.gpa, a);
+        return a;
+    }
+
+    fn detachWindow(h: *Host, a: *App, name: []const u8) !void {
+        for (h.detached.items) |ds| {
+            if (std.mem.eql(u8, ds.name, name)) return error.SessionExists;
+        }
+        const idx = for (h.windows.items, 0..) |w, i| {
+            if (w == a) break i;
+        } else return error.NotFound;
+        _ = h.windows.swapRemove(idx);
+        if (a.session_name) |old| h.gpa.free(old);
+        a.session_name = try h.gpa.dupe(u8, name);
+        if (a.client_pipe) |hp| {
+            win_server.sendExit(hp, 0);
+            a.client_pipe = null;
+        }
+        _ = c.ShowWindow(a.hwnd, c.SW_HIDE);
+        try h.detached.append(h.gpa, .{ .name = try h.gpa.dupe(u8, name), .app = a });
+    }
+
+    fn attachOrCreate(h: *Host, name: []const u8, cwd: ?[]const u8, argv: []const []const u8, extra_env: []const [2][]const u8, client_pipe: ?c.HANDLE) !*App {
+        for (h.detached.items, 0..) |ds, i| {
+            if (std.mem.eql(u8, ds.name, name)) {
+                const a = ds.app;
+                h.gpa.free(ds.name);
+                _ = h.detached.swapRemove(i);
+                if (a.client_pipe) |old| win_server.sendExit(old, 0);
+                a.client_pipe = client_pipe;
+                try h.windows.append(h.gpa, a);
+                _ = c.ShowWindow(a.hwnd, c.SW_SHOW);
+                _ = c.SetForegroundWindow(a.hwnd);
+                a.redraw();
+                return a;
+            }
+        }
+        return h.createWindow(.{
+            .session_name = name,
+            .cwd_override = cwd,
+            .argv = argv,
+            .extra_env = extra_env,
+            .client_pipe = client_pipe,
+        });
+    }
+
+    fn parseEnvPairs(gpa: std.mem.Allocator, raw: []const []const u8) !std.ArrayList([2][]const u8) {
+        var out: std.ArrayList([2][]const u8) = .empty;
+        for (raw) |kv| {
+            const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
+            try out.append(gpa, .{ kv[0..eq], kv[eq + 1 ..] });
+        }
+        return out;
+    }
+
+    fn handlePending(h: *Host, pr: win_server.PendingRequest) void {
+        var req = pr.req;
+        defer req.deinit(h.gpa);
+        switch (req) {
+            .spawn => |sp| {
+                var argv_list: std.ArrayList([]const u8) = .empty;
+                defer argv_list.deinit(h.gpa);
+                for (sp.argv) |s| argv_list.append(h.gpa, s) catch {};
+                var env_pairs = parseEnvPairs(h.gpa, sp.env) catch std.ArrayList([2][]const u8).empty;
+                defer env_pairs.deinit(h.gpa);
+                _ = h.createWindow(.{
+                    .profile_name = sp.profile,
+                    .cwd_override = sp.cwd,
+                    .argv = argv_list.items,
+                    .extra_env = env_pairs.items,
+                    .client_pipe = pr.handle,
+                }) catch {
+                    win_server.sendExit(pr.handle, 1);
+                    return;
+                };
+            },
+            .attach => |at| {
+                if (!win_server.isValidSessionName(at.name)) {
+                    win_server.sendExit(pr.handle, 1);
+                    return;
+                }
+                var argv_list: std.ArrayList([]const u8) = .empty;
+                defer argv_list.deinit(h.gpa);
+                for (at.argv) |s| argv_list.append(h.gpa, s) catch {};
+                var env_pairs = parseEnvPairs(h.gpa, at.env) catch std.ArrayList([2][]const u8).empty;
+                defer env_pairs.deinit(h.gpa);
+                _ = h.attachOrCreate(at.name, at.cwd, argv_list.items, env_pairs.items, pr.handle) catch {
+                    win_server.sendExit(pr.handle, 1);
+                    return;
+                };
+            },
+            .msg => |m| h.handleMsg(pr.handle, m.argv),
+        }
+    }
+
+    fn activeWindow(h: *Host) ?*App {
+        if (h.windows.items.len == 0) return null;
+        for (h.windows.items) |w| if (w.focused) return w;
+        return h.windows.items[0];
+    }
+
+    fn handleMsg(h: *Host, pipe: c.HANDLE, argv: []const []const u8) void {
+        if (argv.len == 0) {
+            win_server.sendMsgReply(pipe, false, "missing command");
+            return;
+        }
+        const cmd = argv[0];
+        if (std.mem.eql(u8, cmd, "ping")) {
+            win_server.sendMsgReply(pipe, true, "pong");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "shutdown")) {
+            h.quit_requested = true;
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "ls")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            for (h.windows.items, 0..) |w, wi| {
+                const line = std.fmt.allocPrint(h.gpa, "win {d}\ttabs={d}\tpanes={d}\trenderer={s}\n", .{
+                    wi,
+                    w.workspace.tabs.items.len,
+                    w.panes.items.len,
+                    w.renderer.gpu.backendName(),
+                }) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            }
+            win_server.sendMsgReply(pipe, true, out.items);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "sessions") or std.mem.eql(u8, cmd, "ls-sessions")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            for (h.detached.items) |ds| {
+                const line = std.fmt.allocPrint(h.gpa, "{s}\tdetached\n", .{ds.name}) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            }
+            for (h.windows.items) |w| if (w.session_name) |sn| {
+                const line = std.fmt.allocPrint(h.gpa, "{s}\tattached\n", .{sn}) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            };
+            win_server.sendMsgReply(pipe, true, out.items);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "new-window")) {
+            var prof: ?[]const u8 = null;
+            var cwd: ?[]const u8 = null;
+            var cmd_args: std.ArrayList([]const u8) = .empty;
+            defer cmd_args.deinit(h.gpa);
+            var j: usize = 1;
+            while (j < argv.len) : (j += 1) {
+                if (std.mem.startsWith(u8, argv[j], "--profile=")) {
+                    prof = argv[j]["--profile=".len..];
+                } else if (std.mem.startsWith(u8, argv[j], "--cwd=")) {
+                    cwd = argv[j]["--cwd=".len..];
+                } else if (std.mem.eql(u8, argv[j], "--")) {
+                    j += 1;
+                    while (j < argv.len) : (j += 1) cmd_args.append(h.gpa, argv[j]) catch {};
+                    break;
+                } else {
+                    cmd_args.append(h.gpa, argv[j]) catch {};
+                }
+            }
+            _ = h.createWindow(.{ .profile_name = prof, .cwd_override = cwd, .argv = cmd_args.items }) catch |err| {
+                const msg = std.fmt.allocPrint(h.gpa, "new-window failed: {t}", .{err}) catch "new-window failed";
+                defer h.gpa.free(msg);
+                win_server.sendMsgReply(pipe, false, msg);
+                return;
+            };
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "detach")) {
+            const w = h.activeWindow() orelse {
+                win_server.sendMsgReply(pipe, false, "no active window");
+                return;
+            };
+            const name = if (argv.len >= 2) argv[1] else (w.session_name orelse "default");
+            if (!win_server.isValidSessionName(name)) {
+                win_server.sendMsgReply(pipe, false, "invalid session name");
+                return;
+            }
+            h.detachWindow(w, name) catch |err| {
+                const msg = std.fmt.allocPrint(h.gpa, "detach failed: {t}", .{err}) catch "detach failed";
+                defer h.gpa.free(msg);
+                win_server.sendMsgReply(pipe, false, msg);
+                return;
+            };
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "attach")) {
+            if (argv.len < 2 or !win_server.isValidSessionName(argv[1])) {
+                win_server.sendMsgReply(pipe, false, "invalid session name");
+                return;
+            }
+            _ = h.attachOrCreate(argv[1], null, &.{}, &.{}, null) catch |err| {
+                const msg = std.fmt.allocPrint(h.gpa, "attach failed: {t}", .{err}) catch "attach failed";
+                defer h.gpa.free(msg);
+                win_server.sendMsgReply(pipe, false, msg);
+                return;
+            };
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "kill-session")) {
+            if (argv.len < 2) {
+                win_server.sendMsgReply(pipe, false, "missing session name");
+                return;
+            }
+            for (h.detached.items, 0..) |ds, i| {
+                if (std.mem.eql(u8, ds.name, argv[1])) {
+                    h.gpa.free(ds.name);
+                    destroyWindowApp(ds.app, 0);
+                    _ = h.detached.swapRemove(i);
+                    win_server.sendMsgReply(pipe, true, "ok");
+                    return;
+                }
+            }
+            win_server.sendMsgReply(pipe, false, "session not found");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "reload-config")) {
+            for (h.windows.items) |w| w.checkConfig(true);
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "notify")) {
+            const w = h.activeWindow() orelse {
+                win_server.sendMsgReply(pipe, false, "no active window");
+                return;
+            };
+            const title = if (argv.len >= 2) argv[1] else "zterm";
+            const body = if (argv.len >= 3) argv[2] else "";
+            w.notifier.notify(title, body, 1);
+            win_server.sendMsgReply(pipe, true, "ok");
+            return;
+        }
+
+        const w = h.activeWindow() orelse {
+            win_server.sendMsgReply(pipe, false, "no active window");
+            return;
+        };
+        if (std.mem.eql(u8, cmd, "tabs")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            for (w.workspace.tabs.items, 0..) |tab, ti| {
+                const line = std.fmt.allocPrint(h.gpa, "{d}\t{s}{s}\n", .{
+                    ti,
+                    if (ti == w.workspace.active_tab) "* " else "",
+                    if (tab.title) |tt| (if (tt.len > 0) tt else "tab") else "tab",
+                }) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            }
+            win_server.sendMsgReply(pipe, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "new-tab")) {
+            w.newTab(if (argv.len > 1) argv[1..] else null);
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "split")) {
+            const dir: mux.SplitDir = if (argv.len >= 2 and (std.mem.eql(u8, argv[1], "vertical") or std.mem.eql(u8, argv[1], "v") or std.mem.eql(u8, argv[1], "down")))
+                .vertical
+            else
+                .horizontal;
+            w.splitPane(dir);
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "close-pane")) {
+            if (w.panes.items.len > 0) w.closePane(w.activePane(), true);
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "rename-tab")) {
+            if (argv.len >= 2) {
+                w.workspace.renameTab(w.workspace.active_tab, argv[1]) catch {};
+                w.redraw();
+            }
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "pin-tab")) {
+            if (w.workspace.tabs.items.len > w.workspace.active_tab) {
+                const tab = &w.workspace.tabs.items[w.workspace.active_tab];
+                tab.pinned = !tab.pinned;
+                w.redraw();
+            }
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "broadcast")) {
+            const on = if (argv.len >= 2)
+                if (std.mem.eql(u8, argv[1], "on")) true else if (std.mem.eql(u8, argv[1], "off")) false else !w.broadcast_input
+            else
+                !w.broadcast_input;
+            w.setBroadcastInput(on);
+            win_server.sendMsgReply(pipe, true, if (on) "on" else "off");
+        } else if (std.mem.eql(u8, cmd, "send-text")) {
+            if (argv.len >= 2 and w.panes.items.len > 0) {
+                w.writeInput(w.activePane(), argv[1]);
+            }
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "set-font-size")) {
+            if (argv.len >= 2) {
+                const sz = std.fmt.parseFloat(f32, argv[1]) catch {
+                    win_server.sendMsgReply(pipe, false, "invalid font size");
+                    return;
+                };
+                w.setFontSize(std.math.clamp(sz, 4.0, 96.0));
+                win_server.sendMsgReply(pipe, true, "ok");
+            } else {
+                win_server.sendMsgReply(pipe, false, "missing size");
+            }
+        } else if (std.mem.eql(u8, cmd, "set-opacity")) {
+            if (argv.len >= 2) {
+                const op = std.fmt.parseFloat(f32, argv[1]) catch {
+                    win_server.sendMsgReply(pipe, false, "invalid opacity");
+                    return;
+                };
+                w.cfg.opacity = std.math.clamp(op, 0.0, 1.0);
+                w.cfg.modules.appearance.opacity = w.cfg.opacity;
+                w.syncGpuAndFont();
+                w.applyOpacity();
+                w.redraw();
+                win_server.sendMsgReply(pipe, true, "ok");
+            } else {
+                win_server.sendMsgReply(pipe, false, "missing opacity");
+            }
+        } else if (std.mem.eql(u8, cmd, "set-theme")) {
+            if (argv.len >= 2) {
+                if (std.mem.eql(u8, argv[1], "dark") or std.mem.eql(u8, argv[1], "light") or std.mem.eql(u8, argv[1], "auto")) {
+                    const is_dark = if (std.mem.eql(u8, argv[1], "auto")) detectWindowsDarkTheme() else std.mem.eql(u8, argv[1], "dark");
+                    w.cfg.theme = if (std.mem.eql(u8, argv[1], "auto")) .auto else if (is_dark) .dark else .light;
+                    w.cfg.modules.theme.mode = w.cfg.theme;
+                    applyDwmDarkMode(w.hwnd, is_dark);
+                    for (w.panes.items) |p| {
+                        var tfx: appmod.Effects = .{};
+                        p.acquire();
+                        p.state.setTheme(is_dark, &tfx);
+                        p.unlock();
+                        if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+                    }
+                    w.redraw();
+                    win_server.sendMsgReply(pipe, true, "ok");
+                    return;
+                }
+                var arena = std.heap.ArenaAllocator.init(h.gpa);
+                defer arena.deinit();
+                if (config.themes.resolveTheme(arena.allocator(), h.sys, argv[1])) |entry| {
+                    w.applyThemeEntry(entry, true);
+                    w.cfg.theme = if (entry.is_dark) .dark else .light;
+                    w.cfg.modules.theme.mode = w.cfg.theme;
+                    applyDwmDarkMode(w.hwnd, entry.is_dark);
+                    w.redraw();
+                    win_server.sendMsgReply(pipe, true, "ok");
+                    return;
+                }
+                win_server.sendMsgReply(pipe, false, "unknown theme");
+                return;
+            }
+            win_server.sendMsgReply(pipe, false, "usage: set-theme <dark|light|auto|NAME>");
+        } else if (std.mem.eql(u8, cmd, "themes")) {
+            var arena = std.heap.ArenaAllocator.init(h.gpa);
+            defer arena.deinit();
+            const list = config.themes.listThemes(arena.allocator(), h.sys) catch {
+                win_server.sendMsgReply(pipe, false, "failed to list themes");
+                return;
+            };
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            for (list) |t| {
+                const line = std.fmt.allocPrint(h.gpa, "{s}\t{s}\n", .{ t.name, if (t.is_dark) "dark" else "light" }) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            }
+            win_server.sendMsgReply(pipe, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "profiles")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            for (w.cfg.profiles) |pr| {
+                const line = std.fmt.allocPrint(h.gpa, "{s}\n", .{pr.name}) catch continue;
+                defer h.gpa.free(line);
+                out.appendSlice(h.gpa, line) catch {};
+            }
+            win_server.sendMsgReply(pipe, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "save-session")) {
+            w.saveSession(if (argv.len >= 2) argv[1] else null) catch {
+                win_server.sendMsgReply(pipe, false, "save-session failed");
+                return;
+            };
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "restore-session")) {
+            w.restoreSession(if (argv.len >= 2) argv[1] else null) catch {
+                win_server.sendMsgReply(pipe, false, "restore-session failed");
+                return;
+            };
+            win_server.sendMsgReply(pipe, true, "ok");
+        } else if (std.mem.eql(u8, cmd, "get-text")) {
+            if (w.panes.items.len == 0) {
+                win_server.sendMsgReply(pipe, true, "");
+                return;
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            const ap = w.activePane();
+            ap.acquire();
+            _ = ap.state.extractScrollback(h.gpa, &out) catch {};
+            ap.unlock();
+            win_server.sendMsgReply(pipe, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "config-editor")) {
+            const sub = if (argv.len >= 2) argv[1] else "open";
+            if (std.mem.eql(u8, sub, "open")) {
+                w.openConfigEditor();
+                win_server.sendMsgReply(pipe, true, "ok");
+            } else if (std.mem.eql(u8, sub, "close") or std.mem.eql(u8, sub, "cancel")) {
+                w.revertConfigEditor(true);
+                win_server.sendMsgReply(pipe, true, "ok");
+            } else if (std.mem.eql(u8, sub, "revert")) {
+                w.revertConfigEditor(false);
+                win_server.sendMsgReply(pipe, true, "ok");
+            } else {
+                win_server.sendMsgReply(pipe, false, "usage: config-editor [open|close|cancel|revert]");
+            }
+        } else {
+            const msg = std.fmt.allocPrint(h.gpa, "unknown command: {s}", .{cmd}) catch "unknown command";
+            defer h.gpa.free(msg);
+            win_server.sendMsgReply(pipe, false, msg);
+        }
+    }
+
+    fn run(h: *Host) void {
+        while (!h.quit_requested) {
+            // Drain IPC requests before handling window events.
+            if (h.pipe_server) |ps| {
+                while (ps.popPending()) |pr| h.handlePending(pr);
+            }
+            if (h.quit_requested) break;
+
+            var msg: c.MSG = undefined;
+            while (c.PeekMessageW(&msg, null, 0, 0, c.PM_REMOVE) != 0) {
+                if (msg.message == c.WM_QUIT) {
+                    h.quit_requested = true;
+                    break;
+                }
+                const is_key = msg.message == c.WM_KEYDOWN or msg.message == c.WM_SYSKEYDOWN;
+                if (is_key) {
+                    const ptr = c.GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA_IDX);
+                    if (ptr != 0) {
+                        const a: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
+                        if (a.key(@intCast(msg.wParam))) continue;
+                    }
+                }
+                _ = c.TranslateMessage(&msg);
+                _ = c.DispatchMessageW(&msg);
+            }
+            if (h.quit_requested) break;
+
+            // Reap closed windows cleanly.
+            var wi: usize = 0;
+            while (wi < h.windows.items.len) {
+                const a = h.windows.items[wi];
+                if (a.should_quit or a.reapClosedPanes()) {
+                    _ = h.windows.swapRemove(wi);
+                    destroyWindowApp(a, 0);
+                    continue;
+                }
+                wi += 1;
+            }
+            if (!h.server_mode and h.windows.items.len == 0 and h.detached.items.len == 0) return;
+
+            var rendered = false;
+            for (h.windows.items) |a| {
+                if (a.dirty.load(.acquire) and c.IsIconic(a.hwnd) == 0) {
+                    a.render();
+                    rendered = true;
+                }
+            }
+            if (rendered) continue;
+
+            var handles: [63]c.HANDLE = undefined;
+            var count: u32 = 0;
+            handles[count] = h.wake;
+            count += 1;
+            var truncated = false;
+            outer: for (h.windows.items) |a| {
+                for (a.panes.items) |p| {
+                    if (p.pty.process != null) {
+                        if (count < handles.len) {
+                            handles[count] = p.pty.process;
+                            count += 1;
+                        } else {
+                            truncated = true;
+                            break :outer;
+                        }
+                    }
+                }
+            }
+            const timeout: c.DWORD = if (truncated) 100 else c.INFINITE;
+            _ = c.MsgWaitForMultipleObjectsEx(count, &handles, timeout, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+        }
+    }
+};
 
 fn fontPixels(points: f32, dpi: u32) f32 {
     return points * @as(f32, @floatFromInt(dpi)) / 72;
 }
 
 fn wndProc(hwnd: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.c) c.LRESULT {
-    if (app_live) if (app.message(msg, wp, lp)) |r| return r;
+    const ptr = c.GetWindowLongPtrW(hwnd, GWLP_USERDATA_IDX);
+    if (ptr != 0) {
+        const a: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
+        if (a.message(msg, wp, lp)) |r| return r;
+    }
     return c.DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -2169,6 +3111,10 @@ pub fn main(init: std.process.Init) !void {
     var force_flag = false;
     var list_profiles_mode = false;
     var open_editor = false;
+    var server_mode = false;
+    var client_mode = false;
+    var pipe_override: ?[]const u8 = null;
+    var attach_name: ?[]const u8 = null;
     var profile_name: ?[]const u8 = null;
     var shell_override: ?[]const u8 = null;
     var wd_override: ?[]const u8 = null;
@@ -2184,6 +3130,40 @@ pub fn main(init: std.process.Init) !void {
     var blur_override = false;
     var log_latency = if (init.environ_map.get("ZTERM_LATENCY_LOG")) |v| std.mem.eql(u8, v, "1") else false;
     var cmd: std.ArrayList([]const u8) = .empty;
+
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "msg")) {
+        var sock: ?[]const u8 = null;
+        var rest: std.ArrayList([]const u8) = .empty;
+        var j: usize = 2;
+        while (j < args.len) : (j += 1) {
+            const a = args[j];
+            if (std.mem.startsWith(u8, a, "--socket=")) {
+                sock = a["--socket=".len..];
+            } else if ((std.mem.eql(u8, a, "--socket") or std.mem.eql(u8, a, "-s")) and j + 1 < args.len) {
+                j += 1;
+                sock = args[j];
+            } else if (std.mem.startsWith(u8, a, "--server-socket=")) {
+                sock = a["--server-socket=".len..];
+            } else {
+                try rest.append(arena.allocator(), a);
+            }
+        }
+        const env_sock = init.environ_map.get("ZTERM_LISTEN_SOCKET");
+        const sp = sock orelse env_sock orelse try win_server.defaultPipeName(gpa, init.environ_map);
+        defer if (sock == null and env_sock == null) gpa.free(sp);
+        const rep = win_server.runMsg(gpa, sp, rest.items) catch |err| {
+            const msg = std.fmt.allocPrint(gpa, "zterm msg: failed ({t}): {s}\n", .{ err, sp }) catch "zterm msg: failed\n";
+            defer gpa.free(msg);
+            writeConsole(true, msg);
+            c.ExitProcess(1);
+        };
+        defer gpa.free(rep.body);
+        if (rep.body.len > 0) {
+            writeConsole(!rep.ok, rep.body);
+            if (rep.body[rep.body.len - 1] != '\n') writeConsole(!rep.ok, "\n");
+        }
+        c.ExitProcess(if (rep.ok) 0 else 1);
+    }
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "init-config")) {
         var target: ?[]const u8 = null;
@@ -2371,6 +3351,30 @@ pub fn main(init: std.process.Init) !void {
             opacity_cells_override = true;
         } else if (std.mem.eql(u8, a, "--blur")) {
             blur_override = true;
+        } else if (std.mem.eql(u8, a, "--server")) {
+            server_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--server=")) {
+            server_mode = true;
+            pipe_override = a["--server=".len..];
+        } else if (std.mem.eql(u8, a, "--client")) {
+            client_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--client=")) {
+            client_mode = true;
+            pipe_override = a["--client=".len..];
+        } else if (std.mem.startsWith(u8, a, "--socket=")) {
+            pipe_override = a["--socket=".len..];
+        } else if (std.mem.startsWith(u8, a, "--server-socket=")) {
+            pipe_override = a["--server-socket=".len..];
+        } else if (std.mem.startsWith(u8, a, "--attach=")) {
+            attach_name = a["--attach=".len..];
+        } else if (std.mem.eql(u8, a, "--attach") and i + 1 < args.len) {
+            i += 1;
+            attach_name = args[i];
+        } else if (std.mem.startsWith(u8, a, "--session-name=")) {
+            attach_name = a["--session-name=".len..];
+        } else if (std.mem.eql(u8, a, "--session-name") and i + 1 < args.len) {
+            i += 1;
+            attach_name = args[i];
         } else {
             try cmd.append(init.arena.allocator(), a);
             while (i + 1 < args.len) {
@@ -2415,149 +3419,115 @@ pub fn main(init: std.process.Init) !void {
         c.ExitProcess(0);
     }
 
-    var cfg = config.loadOrDefault(arena.allocator(), sys, path);
-    if (shell_override) |sh| {
-        const sh_slice = try arena.allocator().alloc([]const u8, 1);
-        sh_slice[0] = sh;
-        cfg.shell = sh_slice;
-        cfg.shell_explicit = true;
+    if (client_mode or (attach_name != null and !server_mode)) {
+        const sp = pipe_override orelse try win_server.defaultPipeName(gpa, init.environ_map);
+        defer if (pipe_override == null) gpa.free(sp);
+        if (attach_name) |sname| {
+            if (!win_server.isValidSessionName(sname)) {
+                writeConsole(true, "zterm: invalid session name\n");
+                c.ExitProcess(1);
+            }
+            const code = win_server.runAttachClientWithCwd(gpa, sp, sname, wd_override, cmd.items, init.environ_map) catch |err| {
+                const msg = std.fmt.allocPrint(gpa, "zterm: attach failed ({t}): {s}\n", .{ err, sp }) catch "zterm: attach failed\n";
+                defer gpa.free(msg);
+                writeConsole(true, msg);
+                c.ExitProcess(1);
+            };
+            c.ExitProcess(code);
+        }
+        const code = win_server.runClientWithOptions(gpa, sp, profile_name, wd_override, cmd.items, init.environ_map) catch |err| {
+            const msg = std.fmt.allocPrint(gpa, "zterm: connect failed ({t}): {s}\n", .{ err, sp }) catch "zterm: connect failed\n";
+            defer gpa.free(msg);
+            writeConsole(true, msg);
+            c.ExitProcess(1);
+        };
+        c.ExitProcess(code);
     }
-    if (cols_override) |co| cfg.cols = co;
-    if (lines_override) |li| cfg.lines = li;
-    if (history_override) |hi| cfg.history = hi;
-    if (theme_override) |t| {
-        cfg.theme = t;
-        cfg.modules.theme.mode = t;
-    }
-    if (renderer_override) |rm| {
-        cfg.renderer = rm;
-        cfg.modules.renderer.backend = rm;
-    }
-    if (opacity_override) |o| {
-        cfg.opacity = o;
-        cfg.modules.appearance.enabled = true;
-        cfg.modules.appearance.opacity = o;
-    }
-    if (opacity_cells_override) {
-        cfg.opacity_cells = true;
-        cfg.modules.appearance.enabled = true;
-        cfg.modules.appearance.opacity_cells = true;
-    }
-    if (blur_override) {
-        cfg.blur = true;
-        cfg.modules.appearance.enabled = true;
-        cfg.modules.appearance.blur = true;
-    }
-    if (wd_override) |wd| cfg.cwd = wd;
 
-    const selected_prof: ?*const config.Profile = if (profile_name) |pn| cfg.findProfile(pn) else null;
-    const has_command = cmd.items.len > 0;
-    const init_title = if (selected_prof) |pr| (pr.title orelse cfg.title) else cfg.title;
-    const init_font_size = if (selected_prof) |pr| (pr.font_size orelse cfg.font_size) else cfg.font_size;
-    const init_font_family = if (selected_prof) |pr| (pr.font_family orelse cfg.font_family) else cfg.font_family;
+    const base_cfg = config.loadOrDefault(arena.allocator(), sys, path);
+    arena.deinit();
 
-    const title = try std.unicode.utf8ToUtf16LeAllocZ(gpa, init_title);
     _ = c.SetProcessDpiAwarenessContext(@ptrFromInt(@as(usize, @bitCast(@as(isize, -4)))));
-
     const instance = c.GetModuleHandleW(null);
+    const icon_lg = LoadImageW(instance, 1, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_DEFAULTCOLOR);
+    const icon_sm = LoadImageW(instance, 1, IMAGE_ICON, c.GetSystemMetrics(c.SM_CXSMICON), c.GetSystemMetrics(c.SM_CYSMICON), LR_DEFAULTCOLOR);
+
     var wc = std.mem.zeroes(c.WNDCLASSEXW);
     wc.cbSize = @sizeOf(c.WNDCLASSEXW);
     wc.style = c.CS_OWNDC;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = instance;
+    wc.hIcon = icon_lg;
+    wc.hIconSm = icon_sm;
     wc.hCursor = LoadCursorW(null, 32513);
     wc.lpszClassName = L("zterm");
     if (c.RegisterClassExW(&wc) == 0) return error.RegisterClass;
-    const style: c.DWORD = if (cfg.decorations == .none)
-        @intCast(c.WS_POPUP | c.WS_THICKFRAME | c.WS_MINIMIZEBOX | c.WS_MAXIMIZEBOX)
-    else
-        @intCast(c.WS_OVERLAPPEDWINDOW);
-    const hwnd = c.CreateWindowExW(0, wc.lpszClassName, title.ptr, style, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 800, 600, null, null, instance, null);
-    if (hwnd == null) return error.CreateWindow;
-    c.DragAcceptFiles(hwnd, 1);
 
-    var init_dark = cfg.modules.theme.mode != .light;
-    if (cfg.modules.theme.mode == .auto) init_dark = detectWindowsDarkTheme();
-    applyDwmDarkMode(hwnd, init_dark);
-    if (cfg.modules.appearance.enabled and (cfg.blur or cfg.opacity < 1.0)) {
-        var backdrop: c_int = if (cfg.blur) 3 else 2;
-        _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(c_int));
-    }
-
-    const dpi = c.GetDpiForWindow(hwnd);
-    const font = try Font.initEx(gpa, init_font_family, cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, fontPixels(init_font_size, dpi), cfg.font_offset_x, cfg.font_offset_y);
-    const pad_x = @divTrunc(cfg.pad_x * @as(i32, @intCast(dpi)), 96) * 2;
-    const pad_y = @divTrunc(cfg.pad_y * @as(i32, @intCast(dpi)), 96) * 2;
-    var rect: c.RECT = .{
-        .left = 0,
-        .top = 0,
-        .right = @as(i32, @intCast(cfg.cols * font.cell_w)) + pad_x,
-        .bottom = @as(i32, @intCast(cfg.lines * font.cell_h)) + pad_y,
-    };
-    const width: u32 = @intCast(rect.right);
-    const height: u32 = @intCast(rect.bottom);
-    _ = c.AdjustWindowRectExForDpi(&rect, style, 0, 0, dpi);
-    _ = c.SetWindowPos(hwnd, null, 0, 0, rect.right - rect.left, rect.bottom - rect.top, c.SWP_NOMOVE | c.SWP_NOZORDER);
-
-    const command = if (has_command) cmd.items else if (selected_prof) |pr| (pr.shell orelse cfg.shell) else cfg.shell;
-    const init_cwd = wd_override orelse if (selected_prof) |pr| (pr.cwd orelse cfg.cwd) else cfg.cwd;
-    const prof_env: []const [2][]const u8 = if (selected_prof) |pr| pr.env else &.{};
     var qpc_freq_li: c.LARGE_INTEGER = std.mem.zeroes(c.LARGE_INTEGER);
     _ = c.QueryPerformanceFrequency(&qpc_freq_li);
 
-    app = .{
+    var host: Host = .{
         .gpa = gpa,
         .env = init.environ_map,
-        .cfg = cfg,
-        .cfg_arena = arena,
-        .cfg_path = path,
-        .cfg_time = config.modified(sys, path),
         .sys = sys,
-        .hwnd = hwnd,
-        .font = font,
-        .font_size = init_font_size,
-        .renderer = .{ .gpa = gpa, .gpu = try Gpu.init(gpa, cfg.renderer, hwnd, width, height) },
-        .workspace = try mux.Workspace.init(gpa, 1),
-        .runs_command = has_command,
-        .session_path_override = session_override,
-        .last_activity_ms = c.GetTickCount64(),
-        .log_latency = log_latency,
-        .qpc_freq = qpc_freq_li.QuadPart,
+        .cfg_path = path,
+        .instance = instance,
+        .class_name = wc.lpszClassName,
+        .icon_sm = icon_sm,
         .wake = c.CreateEventW(null, 0, 0, null),
-        .dpi = dpi,
+        .qpc_freq = qpc_freq_li.QuadPart,
+        .server_mode = server_mode,
+        .log_latency = log_latency,
+        .default_renderer = renderer_override,
+        .default_theme = theme_override,
+        .default_shell = shell_override,
+        .default_opacity = opacity_override,
+        .default_opacity_cells = opacity_cells_override,
+        .default_blur = blur_override,
+        .class_registered = true,
     };
-    app.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
-    app.syncGpuAndFont();
+    defer host.deinit();
 
-    const first = try app.spawnPane(command, init_cwd, prof_env, cfg.cols, cfg.lines);
-    if (cfg.modules.theme.mode == .auto) {
-        first.state.setTheme(init_dark, null);
+    if (server_mode) {
+        const pn = if (pipe_override) |p|
+            try win_server.normalizePipeName(gpa, p)
+        else
+            try win_server.defaultPipeName(gpa, init.environ_map);
+        host.pipe_name = pn;
+        host.pipe_server = try win_server.PipeServer.start(gpa, pn, host.wake);
+    } else if (base_cfg.modules.ipc.enabled and base_cfg.modules.ipc.standalone_socket) {
+        const pn = try win_server.defaultPidPipeName(gpa);
+        if (win_server.PipeServer.start(gpa, pn, host.wake)) |ps| {
+            host.pipe_name = pn;
+            host.pipe_server = ps;
+        } else |_| {
+            gpa.free(pn);
+        }
     }
-    app.workspace.tabs.items[0].root.leaf = first.id;
-    app.workspace.tabs.items[0].active_pane = first.id;
-    if (selected_prof) |pr| app.applyProfileToPane(first, pr, 0);
 
-    app_live = true;
-    app.applyOpacity();
-    app.relayout();
-    if (appmod.session.shouldRestore(restore_session, cfg.save_session, has_command)) {
-        app.restoreSession(session_override) catch {};
+    if (!server_mode) {
+        _ = try host.createWindow(.{
+            .cfg_override = cfg_override,
+            .profile_name = profile_name,
+            .shell_override = shell_override,
+            .cwd_override = wd_override,
+            .cols_override = cols_override,
+            .lines_override = lines_override,
+            .history_override = history_override,
+            .theme_override = theme_override,
+            .renderer_override = renderer_override,
+            .opacity_override = opacity_override,
+            .opacity_cells_override = opacity_cells_override,
+            .blur_override = blur_override,
+            .restore_session = restore_session,
+            .session_override = session_override,
+            .open_editor = open_editor,
+            .argv = cmd.items,
+            .session_name = attach_name,
+        });
     }
-    if (open_editor) app.openConfigEditor();
-    _ = c.ShowWindow(hwnd, if (cfg.start_maximized) c.SW_MAXIMIZE else c.SW_SHOWDEFAULT);
-    if (cfg.start_fullscreen) app.toggleFullscreen();
-    _ = c.SetTimer(hwnd, 1, cfg.blink_interval, null);
-    app.run();
-    app_live = false;
-    for (app.panes.items) |p| p.destroy();
-    app.panes.deinit(gpa);
-    app.workspace.deinit();
-    app.pane_rects.deinit(gpa);
-    app.tab_infos.deinit(gpa);
-    app.draw_images.deinit(gpa);
-    app.ime_preedit.deinit(gpa);
-    app.renderer.gpu.deinit();
-    _ = c.DestroyWindow(hwnd);
-    app.font.deinit();
+
+    host.run();
+    host.deinit();
     c.ExitProcess(0);
 }

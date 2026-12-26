@@ -3,41 +3,27 @@ const std = @import("std");
 const c = @import("c");
 const config = @import("config");
 const render = @import("render");
-const vulkan = @import("vulkan.zig");
+const vk = @import("vk");
 const opengl = @import("opengl.zig");
 const Quad = render.Quad;
 const Rgb = @import("core").palette.Rgb;
 
-pub const DrawImage = struct {
-    id: u32,
-    gen: u64,
-    dst_x: i32,
-    dst_y: i32,
-    dst_w: i32,
-    dst_h: i32,
-    src_x: u32,
-    src_y: u32,
-    src_w: u32,
-    src_h: u32,
-    img_w: u32,
-    img_h: u32,
-    rgba: []const u8,
-    z_index: i32 = 0,
-};
+pub const DrawImage = render.DrawImage;
 
 pub const Gpu = union(enum) {
-    vulkan: vulkan.VulkanGpu,
+    vulkan: vk.VulkanGpu,
     opengl: opengl.OpenGlGpu,
 
     pub fn init(gpa: std.mem.Allocator, mode: config.RendererMode, hwnd: c.HWND, width: u32, height: u32) !Gpu {
+        const target: vk.SurfaceTarget = .{ .win32 = .{ .hinstance = c.GetModuleHandleW(null), .hwnd = hwnd } };
         switch (mode) {
-            .vulkan => return .{ .vulkan = try vulkan.VulkanGpu.init(gpa, hwnd, width, height) },
+            .vulkan => return .{ .vulkan = try vk.VulkanGpu.init(gpa, target, width, height) },
             .opengl, .auto, .gpu, .shm => {
                 if (opengl.OpenGlGpu.init(gpa, hwnd, width, height)) |gl_gpu| {
                     return .{ .opengl = gl_gpu };
                 } else |err| {
                     std.log.warn("OpenGL 3.3 Core backend unavailable ({t}), falling back to Vulkan", .{err});
-                    return .{ .vulkan = try vulkan.VulkanGpu.init(gpa, hwnd, width, height) };
+                    return .{ .vulkan = try vk.VulkanGpu.init(gpa, target, width, height) };
                 }
             },
         }

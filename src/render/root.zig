@@ -43,6 +43,23 @@ pub const ShapedGlyph = struct {
     y_off: i16,
 };
 
+pub const DrawImage = struct {
+    id: u32,
+    gen: u64,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+    rgba: []const u8,
+    z_index: i32 = 0,
+};
+
 pub const OverlayItem = struct {
     label: []const u8,
     shortcut: []const u8 = "",
@@ -355,6 +372,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
         ascii: [4][128]?Glyph = @splat(@splat(null)),
         glyphs: std.AutoHashMapUnmanaged(u32, Glyph) = .empty,
         shaped_glyphs: std.AutoHashMapUnmanaged(u64, Glyph) = .empty,
+        cluster_glyphs: std.AutoHashMapUnmanaged(u64, Glyph) = .empty,
         shaped_buf: std.ArrayList(ShapedGlyph) = .empty,
         run_cps: std.ArrayList(u21) = .empty,
         shelf_x: u32 = 0,
@@ -400,6 +418,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.rows.deinit(r.gpa);
             r.glyphs.deinit(r.gpa);
             r.shaped_glyphs.deinit(r.gpa);
+            r.cluster_glyphs.deinit(r.gpa);
             r.shaped_buf.deinit(r.gpa);
             r.run_cps.deinit(r.gpa);
             r.rgba_buf.deinit(r.gpa);
@@ -418,6 +437,7 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             r.ascii = @splat(@splat(null));
             r.glyphs.clearRetainingCapacity();
             r.shaped_glyphs.clearRetainingCapacity();
+            r.cluster_glyphs.clearRetainingCapacity();
             r.shelf_x = 0;
             r.shelf_y = 0;
             r.shelf_h = 0;
@@ -477,6 +497,55 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
             const g = r.packBitmap(b);
             if (!r.atlas_full) r.shaped_glyphs.put(r.gpa, key, g) catch {};
             return g;
+        }
+
+        fn putCluster(
+            r: *Renderer,
+            list: *std.ArrayList(Quad),
+            font: *Font,
+            cp: u21,
+            comb: [8]u32,
+            style: FontStyle,
+            span: u32,
+            gx: i32,
+            gy: i32,
+            fg: Rgb,
+        ) !bool {
+            if (comptime !@hasDecl(Font, "rasterizeCluster")) return false;
+            if (comb[0] == 0) return false;
+            var cps: [9]u21 = undefined;
+            cps[0] = cp;
+            var n: usize = 1;
+            for (comb) |m| {
+                if (m == 0) break;
+                cps[n] = @intCast(m);
+                n += 1;
+            }
+            if (n < 2) return false;
+            var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+            h.update(&.{ @backingInt(style), @intCast(@min(span, 255)) });
+            h.update(std.mem.sliceAsBytes(cps[0..n]));
+            const key = h.final();
+            const g: Glyph = if (r.cluster_glyphs.get(key)) |cached|
+                cached
+            else blk: {
+                const b_opt = font.rasterizeCluster(cps[0..n], style, span) catch null;
+                const packed_g = if (b_opt) |b| r.packBitmap(b) else Glyph{};
+                if (!r.atlas_full) r.cluster_glyphs.put(r.gpa, key, packed_g) catch {};
+                break :blk packed_g;
+            };
+            if (g.w == 0) return false;
+            try list.append(r.gpa, .{
+                .x = @intCast(gx + g.x),
+                .y = @intCast(gy + font.baseline + g.y),
+                .w = g.w,
+                .h = g.h,
+                .u = g.u,
+                .v = g.v,
+                .kind = if (g.color) .color_glyph else .glyph,
+                .color = rgba(fg),
+            });
+            return true;
         }
 
         fn glyph(r: *Renderer, font: *Font, cp: u21, style: FontStyle, cells: u32) Glyph {
@@ -1208,11 +1277,14 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         const is_bd = f.boxdraw_opts.enabled and boxdraw.isBox(@intCast(cell.cp));
                         const gx = if (is_bd) px else px + f.glyph_offset_x;
                         const gy = if (is_bd) py else py + f.glyph_offset_y;
-                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
-                        if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
-                            if (m == 0) break;
-                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
-                        };
+                        const comb: [8]u32 = if (cell.extra != 0) t.extras.get(cell.extra).combining else @splat(0);
+                        if (!(cell.extra != 0 and try r.putCluster(&out.front, font, @intCast(cell.cp), comb, style, span, gx, gy, fg))) {
+                            try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
+                            if (cell.extra != 0) for (comb) |m| {
+                                if (m == 0) break;
+                                if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
+                            };
+                        }
                     }
                     if (cell.flags.underline != .none or cell.flags.strike or cell.flags.overline or cell.extra != 0) {
                         try r.decorate(&out.front, t, font, cell, px, py, cw * @as(i32, @intCast(span)), fg);
@@ -1325,11 +1397,14 @@ pub fn RendererFor(comptime Gpu: type, comptime Font: type) type {
                         }
                     }
                     if (!emitted_shaped) {
-                        try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
-                        if (cell.extra != 0) for (t.extras.get(cell.extra).combining) |m| {
-                            if (m == 0) break;
-                            if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
-                        };
+                        const comb: [8]u32 = if (cell.extra != 0) t.extras.get(cell.extra).combining else @splat(0);
+                        if (!(cell.extra != 0 and try r.putCluster(&out.front, font, @intCast(cell.cp), comb, style, span, gx, gy, fg))) {
+                            try r.putGlyph(&out.front, font, @intCast(cell.cp), style, span, gx, gy, fg);
+                            if (cell.extra != 0) for (comb) |m| {
+                                if (m == 0) break;
+                                if (m != 0x200d and (m < 0xfe00 or m > 0xfe0f)) try r.putGlyph(&out.front, font, @intCast(m), style, span, gx, gy, fg);
+                            };
+                        }
                     }
                 }
                 if (cell.flags.underline != .none or cell.flags.strike or cell.flags.overline or cell.extra != 0) {
@@ -2001,4 +2076,54 @@ test "scrollbar geometry, offset mapping, and unfocused split dimming" {
         }
     }
     try std.testing.expect(!found_dim);
+}
+
+test "putCluster emits a single color_glyph quad and caches it" {
+    const FakeGpu = struct {
+        width: u32 = 160,
+        height: u32 = 80,
+        uploads: usize = 0,
+        pub fn upload(self: *@This(), _: u32, _: u32, _: u32, _: u32, _: []const u8) void {
+            self.uploads += 1;
+        }
+        pub fn present(_: *@This(), _: Rgb, _: []const Quad, _: []const Quad) !void {}
+        pub fn resize(_: *@This(), _: u32, _: u32) !void {}
+    };
+    const FakeFont = struct {
+        cell_w: u32 = 8,
+        cell_h: u32 = 16,
+        baseline: i32 = 12,
+        underline_y: i32 = 14,
+        strike_y: i32 = 8,
+        line_h: u32 = 1,
+        cluster_calls: usize = 0,
+        px: [4]u8 = .{ 255, 128, 0, 255 },
+        pub fn rasterize(_: *@This(), _: u21, _: FontStyle, _: u32) !?Bitmap {
+            return null;
+        }
+        pub fn rasterizeCluster(self: *@This(), cps: []const u21, _: FontStyle, _: u32) !?Bitmap {
+            self.cluster_calls += 1;
+            if (cps.len == 3 and cps[1] == 0x200D) {
+                return .{ .x = 0, .y = -12, .w = 1, .h = 1, .color = true, .data = &self.px };
+            }
+            return null;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var r: RendererFor(FakeGpu, FakeFont) = .{ .gpa = gpa, .gpu = .{} };
+    defer r.deinit();
+    var font: FakeFont = .{};
+    var comb: [8]u32 = @splat(0);
+    comb[0] = 0x200D;
+    comb[1] = 0x1F4BB;
+    var list: std.ArrayList(Quad) = .empty;
+    defer list.deinit(gpa);
+    try std.testing.expect(try r.putCluster(&list, &font, 0x1F469, comb, .regular, 2, 0, 0, palette.hex(0xffffff)));
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqual(Kind.color_glyph, list.items[0].kind);
+    try std.testing.expectEqual(@as(usize, 1), font.cluster_calls);
+    // Second call must hit cache.
+    try std.testing.expect(try r.putCluster(&list, &font, 0x1F469, comb, .regular, 2, 16, 0, palette.hex(0xffffff)));
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqual(@as(usize, 1), font.cluster_calls);
 }

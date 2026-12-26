@@ -23,11 +23,12 @@ zterm, zterm-client \- fast, modular Wayland terminal emulator written in Zig
 .B zterm
 is a fast, modular Wayland terminal emulator written in Zig featuring a SIMD VT parser,
 incremental row caching, 23 independently toggleable modules, tabs and splits,
-server/client daemon mode with shared font cache, optional EGL/GLES2 rendering,
+server/client daemon mode (Unix sockets on Linux, Named Pipes on Windows),
+OpenGL, Vulkan 1.0, and software \fIwl_shm\fR rendering,
 and Alacritty-compatible TOML configuration.
 .PP
 .B zterm-client
-is a zero-libc static launcher that connects to a running \fBzterm --server\fR daemon
+is a lightweight launcher (zero-libc static on Linux, console-only on Windows) that connects to a running \fBzterm --server\fR daemon
 or sends IPC commands via \fBzterm-client msg\fR.
 .SH OPTIONS
 .TP
@@ -101,7 +102,7 @@ Launch using a named \fB[profiles.NAME]\fR section from the config file.
 List configured profiles and exit.
 .TP
 .BR \-s ", " \-\-socket= \fIPATH\fR
-(\fBzterm-client\fR) Specify the Unix IPC socket path.
+(\fBzterm-client\fR) Specify the Unix IPC socket path (Linux) or Named Pipe name/path (Windows).
 .SH SUBCOMMANDS
 .TP
 .B init-config

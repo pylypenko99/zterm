@@ -154,7 +154,7 @@ blur = false
 
 # Бекенд рендерингу:
 #   "opengl" — апаратне прискорення OpenGL (за замовчуванням: EGL/GLES2 на Linux, OpenGL 3.3 Core на Windows)
-#   "vulkan" — апаратне прискорення Vulkan 1.0 (Windows)
+#   "vulkan" — апаратне прискорення Vulkan 1.0 (Linux Wayland + Windows)
 #   "shm"    — програмний wl_shm (Linux; fallback якщо OpenGL/EGL недоступний)
 #   "gpu"    — апаратне прискорення (EGL/GLES2 на Linux, OpenGL 3.3 Core на Windows)
 #   "auto"   — апаратний бекенд з автоматичним fallback (OpenGL -> wl_shm / Vulkan)
@@ -210,7 +210,7 @@ normal = { family = "monospace" }
 # За замовчуванням: { x = 0, y = 0 }
 offset = { x = 0, y = 0 }
 
-# Згладжування звичайних гліфів (Linux; на Windows не впливає). Кольорові емодзі не змінюються.
+# Згладжування звичайних гліфів (Linux FreeType та Windows DirectWrite). Кольорові емодзі не змінюються.
 #   "lcd"       — субпіксельне: чіткіше, але на краях літер може бути кольорова облямівка,
 #                 особливо з дробовим масштабом (125%, 150%)
 #   "grayscale" — відтінками сірого: нейтральні контури, вигляд близький до foot
@@ -218,7 +218,7 @@ offset = { x = 0, y = 0 }
 # За замовчуванням: "grayscale". Не залежить від gamma_blending.
 antialias = "grayscale"
 
-# Рівень хінтингу контурів шрифту (Linux / FreeType):
+# Рівень хінтингу контурів шрифту (Linux FreeType та Windows DirectWrite):
 #   "none"   — без хінтингу (зберігає оригінальну форму шрифту)
 #   "slight" — легкий авто-хінтинг по вертикалі
 #   "medium" — стандартний авто-хінтинг
@@ -226,7 +226,7 @@ antialias = "grayscale"
 # За замовчуванням: "full"
 hinting = "full"
 
-# Корекція товщини штрихів шрифту в пікселях (Linux / FreeType outline embolden).
+# Корекція товщини штрихів шрифту (Linux FreeType та Windows DirectWrite).
 # Від'ємне значення робить штрихи тоншими, додатне — товстішими.
 # Тип: float | Діапазон: -1.0..2.0 | За замовчуванням: 0.0
 thickness = 0.0

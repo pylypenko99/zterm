@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string (defaults to src/core/terminal.zig version)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            wayland-protocols \
+            libegl-dev \
+            libgles-dev \
+            libxkbcommon-dev \
+            libfreetype-dev \
+            libfontconfig-dev \
+            libharfbuzz-dev \
+            desktop-file-utils \
+            fonts-noto-color-emoji
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run tests
+        run: zig build test
+
+      - name: Package Linux archive
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VER="${INPUT_VERSION:-}"
+          if [[ -z "$VER" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ -n "$VER" ]]; then
+            bash scripts/package-linux.sh --version="$VER"
+          else
+            bash scripts/package-linux.sh
+          fi
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: zterm-linux
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run tests
+        run: zig build test
+
+      - name: Package Windows archive
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: powershell
+        run: |
+          $ver = "$env:INPUT_VERSION"
+          if (-not $ver -and "$env:GITHUB_REF" -like 'refs/tags/v*') {
+            $ver = "$env:GITHUB_REF_NAME".TrimStart('v')
+          }
+          if ($ver) {
+            & .\scripts\package-windows.ps1 -Version $ver
+          } else {
+            & .\scripts\package-windows.ps1
+          }
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: zterm-windows
+          path: dist/*.zip*
+          if-no-files-found: error
+
+  release:
+    needs: [package-linux, package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA256 checksums
+        run: |
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          ls -lh artifacts/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt

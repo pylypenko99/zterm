@@ -455,6 +455,7 @@ pub const OpenGlGpu = struct {
         if (w == 0 or h == 0) return;
         const need = @as(usize, w) * @as(usize, h) * 4;
         if (rgba.len < need) return;
+        if (c.wglGetCurrentContext() != r.rc) _ = c.wglMakeCurrent(r.hdc, r.rc);
         r.gl.activeTexture(GL_TEXTURE0);
         c.glBindTexture(c.GL_TEXTURE_2D, r.atlas);
         c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
@@ -597,6 +598,7 @@ pub const OpenGlGpu = struct {
     }
 
     pub fn presentWithImages(r: *OpenGlGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
+        if (c.wglGetCurrentContext() != r.rc) _ = c.wglMakeCurrent(r.hdc, r.rc);
         r.frame_seq +%= 1;
         c.glViewport(0, 0, @intCast(r.width), @intCast(r.height));
         c.glClearColor(

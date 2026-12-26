@@ -173,15 +173,30 @@ max_memory_mb = 32
    - [x] Windows-паритет у `src/main.zig`: `mux`, `ConfigEditor`, профілі, теми, сесії, скролбар, приглушення сплітів, broadcast input, Drag-and-Drop (`WM_DROPFILES`).
    - [x] Оновлені completions (`zterm` + `zterm-client`), `zterm.desktop` (`zterm-client`), man-сторінки (`zterm(1)`, `zterm.toml(5)`), `README.md`, `docs/CONFIG.md`, `docs/zterm.example.toml` і `aur/PKGBUILD`.
 
+8. **Кросплатформний паритет, спільний Vulkan і релізні архіви**
+   - [x] PowerShell `shell-integration` (`extra/shell-integration/zterm.ps1` для Windows PowerShell 5.1 та `pwsh` 7+), Windows `auto_inject`, декодування `OSC 7` і наслідування CWD у нових вкладках/сплітах.
+   - [x] Нативний Windows UI: багаторозмірна іконка `extra/zterm.ico` (`scripts/gen-ico.py` + `src/win/zterm.rc`), Taskbar Progress (`OSC 9;4` через `ITaskbarList3`) і сповіщення (`Shell_NotifyIconW`).
+   - [x] ZWJ/skin-tone кластери емодзі DirectWrite (`rasterizeCluster` + спільний `render.putCluster` з кешем) і налаштування `font.antialias` / `font.hinting` / `font.thickness` на Windows.
+   - [x] Windows Named Pipe IPC (`src/win/server.zig`, `--server`, `--client`, `--attach`, `zterm msg`, standalone `ZTERM_LISTEN_SOCKET`) та легкий консольний `zterm-client.exe` (`src/win/client_main.zig`).
+   - [x] Спільний бекенд Vulkan 1.0 (`src/vk/api.zig`, `src/vk/renderer.zig`, SPIR-V шейдери) для Windows (`VK_KHR_win32_surface`) і Linux Wayland (`VK_KHR_wayland_surface`, динамічний `libvulkan.so.1`, `--renderer=vulkan`).
+   - [x] Релізні архіви для **Windows** (`scripts/package-windows.ps1`: `.zip` із `zterm.exe`, `zterm-client.exe`, свіжим `OpenConsole`, `shell-integration/zterm.ps1` і `.sha256`) та **Linux** (`scripts/package-linux.sh`: `.tar.gz` із `zterm`, `zterm-client`, `install.sh`, completions, man-сторінками, `terminfo` і `.sha256`), автоматизовані через `.github/workflows/release.yml`.
+   - [x] Windows DSR-бар'єрний бенчмарк (`scripts/bench-win.ps1`) і Windows soak-тест (`scripts/soak-win.ps1` для OpenGL і Vulkan + `VK_LAYER_KHRONOS_validation`).
+
 ## Заміри
 
-Ryzen 7 9700X, RX 6800 XT, Windows 11, грудень 2026, медіани.
+Ryzen 7 9700X, RX 6800 XT, Windows 11, грудень 2026, медіани 5 прогонів (`scripts/bench-win.ps1`, 64 КіБ потоки з `CSI 6n` DSR-бар'єром, `dsr_ok = 5/5`):
 
-| Вивід | zterm | Alacritty 0.17.0 | Стеля ConPTY |
-|---|---|---|---|
-| Звичайний текст, 6 МіБ | 284 мс | 410 мс | 293 мс |
-| Кольоровий текст, 3,1 МіБ | 263 мс | 299 мс | 247 мс |
-| Запуск і закриття | 91 мс | 280 мс | |
+| Конфігурація | Запуск `cmd` / `ps5` | `plain` 6 МіБ (DSR) | `sgr` 3,1 МіБ (DSR) | `short` 1 МіБ (DSR) |
+|---|---:|---:|---:|---:|
+| **`zterm` OpenGL + OpenConsole 1.25** | **231,4 / 340,8 мс** | **23,0 мс (262,3 МіБ/с)** | **27,5 мс (113,4 МіБ/с)** | **41,0 мс (25,1 МіБ/с)** |
+| `zterm` Vulkan + OpenConsole 1.25 | 262,3 / 373,1 мс | 22,9 мс (263,2 МіБ/с) | 27,8 мс (112,4 МіБ/с) | 40,1 мс (25,8 МіБ/с) |
+| `zterm` OpenGL + inbox ConHost | 231,4 / 341,7 мс | 246,3 мс (24,5 МіБ/с) | 188,8 мс (16,5 МіБ/с) | 1044,9 мс (1,0 МіБ/с) |
+
+Свіжий OpenConsole `1.25.2612.18001` прискорює потік у **10,7×** на `plain`, **6,9×** на `sgr` і **25,5×** на коротких рядках `short` порівняно зі стандартним ConHost Windows 11 (історичний замір D3D11 + inbox ConHost: 284 мс / 263 мс, Alacritty 0.17.0: 410 мс / 299 мс).
+
+Windows soak-тест (`scripts/soak-win.ps1`, 16 с, потік 24-bit SGR + кирилиця + ZWJ-емодзі + лігатури + `OSC 8/133/9;4`, циклічні IPC `split`/`close-pane`/`set-theme`/`reload-config`):
+- **OpenGL**: `exit=0`, `WS 83,46 -> 105,77 MiB`, `Handles 326 -> 319 (−7)`, `GDI 18 -> 18 (0)`, `USER 20 -> 20 (0)`.
+- **Vulkan (+ `VK_LAYER_KHRONOS_validation`)**: `exit=0`, `0` помилок валідації, `WS 96,07 -> 104,94 MiB`, `Handles 356 -> 349 (−7)`, `GDI 16 -> 16 (0)`, `USER 17 -> 16 (−1)`.
 
 Linux (headless `cage`, i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).
 

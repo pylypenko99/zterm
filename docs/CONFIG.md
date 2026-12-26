@@ -126,7 +126,7 @@ blur = true
 | `opacity` | float | `1.0` | Непрозорість фону (`0.0..1.0`) |
 | `opacity_cells` | bool | `false` | Застосовувати `opacity` до кольорових фонів клітинок |
 | `blur` | bool | `false` | Увімкнути розмиття фону |
-| `renderer` | string | `"opengl"` | Бекенд: `"opengl"` (за замовчуванням), `"vulkan"` (Windows), `"shm"` (Linux), `"gpu"`, `"auto"` |
+| `renderer` | string | `"opengl"` | Бекенд: `"opengl"` (за замовчуванням), `"vulkan"` (Linux Wayland + Windows), `"shm"` (Linux), `"gpu"`, `"auto"` |
 | `gamma_blending` | bool | `false` | Гамма-коректне змішування шрифтів (linear light) |
 | `title` | string | `"zterm"` | Початковий заголовок вікна |
 | `dynamic_title` | bool | `true` | Дозволити програмам змінювати заголовок через OSC 0/2 |
@@ -143,9 +143,9 @@ blur = true
 | `italic.family` | string | — | Окреме сімейство шрифту для курсиву |
 | `bold_italic.family` | string | — | Окреме сімейство шрифту для жирного курсиву |
 | `offset.x` / `offset.y` | int | `0` / `0` | Зміщення розміру комірки шрифту в px (`-64..64`) |
-| `antialias` | string | `"grayscale"` | Згладжування гліфів на Linux: `"lcd"` — субпіксельне, можлива кольорова облямівка; `"grayscale"` — нейтральні контури, як у foot; `"none"` — без згладжування. Невідоме значення дає попередження і `"grayscale"`. Не залежить від `gamma_blending` |
-| `hinting` | string | `"full"` | Рівень хінтингу FreeType на Linux: `"none"`, `"slight"`, `"medium"`, `"full"`. Невідоме значення дає попередження і `"full"` |
-| `thickness` | float | `0.0` | Корекція товщини штрихів контурів у пікселях (`-1.0..2.0`, Linux FreeType) |
+| `antialias` | string | `"grayscale"` | Згладжування гліфів (Linux FreeType та Windows DirectWrite): `"lcd"` — субпіксельне, можлива кольорова облямівка; `"grayscale"` — нейтральні контури, як у foot; `"none"` — без згладжування. Невідоме значення дає попередження і `"grayscale"`. Не залежить від `gamma_blending` |
+| `hinting` | string | `"full"` | Рівень хінтингу (Linux FreeType та Windows DirectWrite): `"none"`, `"slight"`, `"medium"`, `"full"`. Невідоме значення дає попередження і `"full"` |
+| `thickness` | float | `0.0` | Корекція товщини штрихів контурів (`-1.0..2.0`, Linux FreeType та Windows DirectWrite) |
 | `contrast` | float | `1.0` | Контрастність покриття гліфів (`0.1..4.0`, степенева крива `1 / contrast`; працює разом із `antialias` та `gamma_blending`, не чіпає кольорові емодзі) |
 | `size` | float | `11.25` | Розмір у пунктах (`1..200`) |
 | `ligatures` | bool | `true` | Лігатури HarfBuzz (із fast-path для звичайного тексту) |
@@ -336,8 +336,8 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `command_palette` | `enabled=true`, `max_items=10` | Палітра команд (`Ctrl+Shift+P`) |
 | `mux` | `enabled=true`, `tabs=true`, `splits=true`, `show_tab_bar="auto"`, `split_gap=2`, `unfocused_split_opacity=1.0` | Вкладки, спліт-панелі, zoom (`auto`/`always`/`never`) та приглушення неактивних сплітів |
 | `scrollbar` | `enabled=false`, `width=6`, `auto_hide=true`, `min_thumb_px=24` | Опційна тонка смуга прокручування для історії (із перетягуванням мишею) |
-| `shell_integration` | `enabled=true`, `prompt_jumps=true`, `copy_last_output=true`, `pipe_pager=""`, `auto_inject=false` | Мітки OSC 133, стрибки між промптами, копіювання/пейджер виводу й автоінжекція скриптів (`/usr/share/zterm/shell-integration/`) |
-| `notifications` | `enabled=true`, `osc9=true`, `osc99=true`, `osc777=true`, `progress_bar=true`, `long_command_sec=10`, `only_unfocused=true` | Desktop-сповіщення та смужка прогресу `OSC 9;4` |
+| `shell_integration` | `enabled=true`, `prompt_jumps=true`, `copy_last_output=true`, `pipe_pager=""`, `auto_inject=false` | Мітки OSC 133 / OSC 7, стрибки між промптами, копіювання/пейджер виводу й автоінжекція скриптів (`bash`, `zsh`, `fish`, PowerShell `zterm.ps1`) |
+| `notifications` | `enabled=true`, `osc9=true`, `osc99=true`, `osc777=true`, `progress_bar=true`, `long_command_sec=10`, `only_unfocused=true` | Системні сповіщення та смужка прогресу `OSC 9;4` (включно з Windows Taskbar `ITaskbarList3`) |
 | `paste_guard` | `enabled=true`, `confirm_multiline=true`, `strip_escape=true` | Захист від небезпечної багаторядкової вставки |
 | `graphics` | `enabled=true`, `kitty=true`, `sixel=true`, `max_memory_mb=64` | Kitty Graphics Protocol та Sixel |
 | `boxdraw` | `enabled=true`, `box_drawing=true`, `block_elements=true`, `powerline=true` | Вбудовані рамки (`U+2500..257F`), блоки (`U+2580..259F`) і Powerline (`U+E0B0..E0BF`) |
@@ -348,7 +348,7 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `ime` | `enabled=true` | Введення IME (`zwp_text_input_v3`) |
 | `appearance` | `enabled=true`, `opacity=1.0`, `opacity_cells=false`, `blur=false` | Прозорість та розмиття фону |
 | `theme` | `enabled=true`, `mode="dark"`, `color_scheme_reporting=true` | Тема `dark`/`light`/`auto` (`org.freedesktop.portal.Settings`) та `CSI ?2031` / `CSI ?996n` |
-| `ipc` | `enabled=true`, `standalone_socket=true` | Unix-сокет для `zterm msg` |
+| `ipc` | `enabled=true`, `standalone_socket=true` | IPC (Linux Unix-сокет / Windows Named Pipe) для `zterm msg` та `zterm-client` |
 | `font_cache` | `enabled=true`, `max_idle_fonts=4`, `max_cached_glyphs=8192` | Спільний кеш шрифтів і гліфів між вікнами в `--server` |
 | `renderer` | `enabled=true`, `backend="opengl"`, `row_cache=true`, `gamma_blending=false`, `frame_coalesce_lower_us=500`, `frame_coalesce_upper_us=8000` | Бекенд рендеру (`opengl`/`vulkan`/`shm`/`gpu`/`auto`), кеш рядків, гамма-змішування і коалесинг кадрів |
 | `kitty_keyboard` | `enabled=true` | Протокол клавіатури Kitty (`CSI >u / <u / =u / ?u`) |

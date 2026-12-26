@@ -1,15 +1,19 @@
-//! Vulkan 1.0 renderer backend for Windows: instanced quad draw calls with
-//! dual-source ClearType blending, gamma/contrast tuning, and cached image
-//! textures for Kitty Graphics / Sixel.
+//! Shared Vulkan 1.0 renderer backend (Windows Win32 & Linux Wayland):
+//! instanced quad draw calls with dual-source ClearType blending,
+//! gamma/contrast tuning, and cached image textures for Kitty Graphics / Sixel.
 const std = @import("std");
-const c = @import("c");
-const vk = @import("vk.zig");
+pub const api = @import("api.zig");
+const vk = api;
 const render = @import("render");
-const gpu_mod = @import("gpu.zig");
 const Quad = render.Quad;
-const DrawImage = gpu_mod.DrawImage;
+pub const DrawImage = render.DrawImage;
 const Rgb = @import("core").palette.Rgb;
 const atlas_size = render.atlas_size;
+
+pub const SurfaceTarget = union(enum) {
+    win32: struct { hinstance: ?*anyopaque, hwnd: ?*anyopaque },
+    wayland: struct { display: *anyopaque, surface: *anyopaque },
+};
 
 const max_frames_in_flight = 2;
 const max_img_sets = 64;
@@ -87,13 +91,15 @@ fn cStrEq(bytes: *const [256]u8, target: [*:0]const u8) bool {
 
 pub const VulkanGpu = struct {
     gpa: std.mem.Allocator,
-    hwnd: c.HWND,
+    target: SurfaceTarget,
     width: u32,
     height: u32,
     opacity: f32 = 1.0,
     opacity_cells: bool = false,
     gamma_blending: bool = false,
     text_contrast: f32 = 1.0,
+    last_frame_hash: u64 = 0,
+    has_frame_hash: bool = false,
 
     vk_loader: vk.Loader,
     instance: vk.Instance = null,
@@ -144,13 +150,13 @@ pub const VulkanGpu = struct {
     pending_pixels: std.ArrayList(u8) = .empty,
     back_scratch: std.ArrayList(Quad) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, hwnd: c.HWND, width: u32, height: u32) !VulkanGpu {
+    pub fn init(gpa: std.mem.Allocator, target: SurfaceTarget, width: u32, height: u32) !VulkanGpu {
         var loader = try vk.Loader.load();
         errdefer loader.unload();
 
         var r: VulkanGpu = .{
             .gpa = gpa,
-            .hwnd = hwnd,
+            .target = target,
             .width = @max(width, 1),
             .height = @max(height, 1),
             .vk_loader = loader,
@@ -268,9 +274,13 @@ pub const VulkanGpu = struct {
             .engine_version = 1,
             .api_version = vk.API_VERSION_1_0,
         };
+        const wsi_ext: [*:0]const u8 = switch (r.target) {
+            .win32 => vk.KHR_WIN32_SURFACE_EXTENSION_NAME,
+            .wayland => vk.KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+        };
         const exts = [_][*:0]const u8{
             vk.KHR_SURFACE_EXTENSION_NAME,
-            vk.KHR_WIN32_SURFACE_EXTENSION_NAME,
+            wsi_ext,
         };
         const ci: vk.InstanceCreateInfo = .{
             .p_application_info = &app_info,
@@ -282,11 +292,24 @@ pub const VulkanGpu = struct {
     }
 
     fn createSurface(r: *VulkanGpu) !void {
-        const ci: vk.Win32SurfaceCreateInfoKHR = .{
-            .hinstance = c.GetModuleHandleW(null),
-            .hwnd = r.hwnd,
-        };
-        try check(r.vk_loader.createWin32SurfaceKHR(r.instance, &ci, null, &r.surface));
+        switch (r.target) {
+            .win32 => |w| {
+                const fn_ptr = r.vk_loader.createWin32SurfaceKHR orelse return error.VulkanProcMissing;
+                const ci: vk.Win32SurfaceCreateInfoKHR = .{
+                    .hinstance = w.hinstance,
+                    .hwnd = w.hwnd,
+                };
+                try check(fn_ptr(r.instance, &ci, null, &r.surface));
+            },
+            .wayland => |wl| {
+                const fn_ptr = r.vk_loader.createWaylandSurfaceKHR orelse return error.VulkanProcMissing;
+                const ci: vk.WaylandSurfaceCreateInfoKHR = .{
+                    .display = wl.display,
+                    .surface = wl.surface,
+                };
+                try check(fn_ptr(r.instance, &ci, null, &r.surface));
+            },
+        }
     }
 
     fn supportsSwapchain(r: *VulkanGpu, pd: vk.PhysicalDevice) !bool {
@@ -580,7 +603,10 @@ pub const VulkanGpu = struct {
             img_count = caps.max_image_count;
         }
 
-        const comp_alpha: vk.Flags = if ((caps.supported_composite_alpha & vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0)
+        const prefer_premult = r.target == .wayland and r.opacity < 0.999;
+        const comp_alpha: vk.Flags = if (prefer_premult and (caps.supported_composite_alpha & vk.COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0)
+            vk.COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+        else if ((caps.supported_composite_alpha & vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0)
             vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR
         else if ((caps.supported_composite_alpha & vk.COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0)
             vk.COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
@@ -1036,11 +1062,54 @@ pub const VulkanGpu = struct {
         r.vk_loader.cmdDraw(cmd, 4, 1, 0, 0);
     }
 
+    pub fn setOpacity(r: *VulkanGpu, opacity: f32, opacity_cells: bool) void {
+        r.opacity = opacity;
+        r.opacity_cells = opacity_cells;
+        r.has_frame_hash = false;
+    }
+
+    pub fn setGammaBlending(r: *VulkanGpu, enabled: bool) void {
+        r.gamma_blending = enabled;
+        r.has_frame_hash = false;
+    }
+
+    pub fn setTextContrast(r: *VulkanGpu, contrast: f32) void {
+        r.text_contrast = std.math.clamp(contrast, 0.1, 4.0);
+        r.has_frame_hash = false;
+    }
+
+    pub fn frameHash(r: *const VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) u64 {
+        var h = std.hash.Wyhash.init(0x517cc1b727220a95);
+        h.update(&.{ bg.r, bg.g, bg.b, @intFromBool(r.opacity_cells), @intFromBool(r.gamma_blending) });
+        h.update(std.mem.asBytes(&r.opacity));
+        h.update(std.mem.asBytes(&r.text_contrast));
+        h.update(std.mem.asBytes(&r.width));
+        h.update(std.mem.asBytes(&r.height));
+        h.update(std.mem.sliceAsBytes(back));
+        h.update(std.mem.sliceAsBytes(front));
+        for (images) |im| {
+            h.update(std.mem.asBytes(&im.id));
+            h.update(std.mem.asBytes(&im.gen));
+            h.update(std.mem.asBytes(&im.dst_x));
+            h.update(std.mem.asBytes(&im.dst_y));
+            h.update(std.mem.asBytes(&im.dst_w));
+            h.update(std.mem.asBytes(&im.dst_h));
+            h.update(std.mem.asBytes(&im.z_index));
+        }
+        return h.final();
+    }
+
+    pub fn isUnchanged(r: *const VulkanGpu, fhash: u64) bool {
+        return r.has_frame_hash and r.last_frame_hash == fhash;
+    }
+
     pub fn present(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
         return r.presentWithImages(bg, back, front, &.{});
     }
 
     pub fn presentWithImages(r: *VulkanGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const DrawImage) !void {
+        r.last_frame_hash = r.frameHash(bg, back, front, images);
+        r.has_frame_hash = true;
         const l = &r.vk_loader;
         r.frame_seq +%= 1;
         if (r.need_recreate) {
