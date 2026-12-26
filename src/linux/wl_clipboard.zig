@@ -38,9 +38,15 @@ pub fn setPrimary(app: *WaylandApp, text: []const u8) void {
 }
 
 pub fn requestPaste(app: *WaylandApp, w: *Window, p: *Pane, use_primary: bool) void {
+    // While zterm owns the selection, its own event loop would have to serve the pipe: reading it here
+    // would deadlock, so take the text directly.
+    if (use_primary and app.prim_src != null) return pasteText(w, p, app.primary_text.items);
+    const from_primary = use_primary and app.prim_offer != null;
+    if (!from_primary and app.data_src != null) return pasteText(w, p, app.clipboard_text.items);
+
     var fds: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return;
-    if (use_primary and app.prim_offer != null) {
+    if (from_primary) {
         c.zwp_primary_selection_offer_v1_receive(app.prim_offer.?, "text/plain;charset=utf-8", fds[1]);
     } else if (app.current_offer != null) {
         c.wl_data_offer_receive(app.current_offer.?, "text/plain;charset=utf-8", fds[1]);
@@ -52,19 +58,17 @@ pub fn requestPaste(app: *WaylandApp, w: *Window, p: *Pane, use_primary: bool) v
     _ = linux.close(fds[1]);
     _ = c.wl_display_flush(app.display);
 
-    var text: std.ArrayList(u8) = .empty;
+    // Bounded wait: an unresponsive selection owner must not freeze the terminal.
+    var text = readPipeWithTimeout(app.gpa, fds[0], 64 << 20);
     defer text.deinit(app.gpa);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const rc = linux.read(fds[0], &buf, buf.len);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-        text.appendSlice(app.gpa, buf[0..rc]) catch break;
-    }
     _ = linux.close(fds[0]);
-    if (text.items.len == 0) return;
+    pasteText(w, p, text.items);
+}
 
+fn pasteText(w: *Window, p: *Pane, text: []const u8) void {
+    if (text.len == 0) return;
     p.lock();
-    const safe = p.state.submitPaste(text.items);
+    const safe = p.state.submitPaste(text);
     const bracketed = p.state.term.modes.bracketed_paste;
     if (safe) p.state.resetToBottom();
     p.unlock();
@@ -74,7 +78,7 @@ pub fn requestPaste(app: *WaylandApp, w: *Window, p: *Pane, use_primary: bool) v
     }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(w.gpa);
-    appmod.State.formatPaste(w.gpa, text.items, bracketed, &out) catch return;
+    appmod.State.formatPaste(w.gpa, text, bracketed, &out) catch return;
     w.writeInput(p, out.items);
     w.scheduleRender();
 }

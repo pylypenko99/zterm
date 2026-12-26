@@ -1024,6 +1024,15 @@ const App = struct {
         }
     }
 
+    /// Another process (clipboard history, remote desktop) may hold the clipboard for a moment: retry briefly.
+    fn openClipboard(a: *App) bool {
+        for (0..10) |i| {
+            if (i > 0) c.Sleep(5);
+            if (c.OpenClipboard(a.hwnd) != 0) return true;
+        }
+        return false;
+    }
+
     fn setClipboard(a: *App, text: []const u8) void {
         const w = std.unicode.utf8ToUtf16LeAllocZ(a.gpa, text) catch return;
         defer a.gpa.free(w);
@@ -1031,14 +1040,17 @@ const App = struct {
         const dst: [*]u16 = @ptrCast(@alignCast(c.GlobalLock(mem) orelse return));
         @memcpy(dst[0 .. w.len + 1], w[0 .. w.len + 1]);
         _ = c.GlobalUnlock(mem);
-        if (c.OpenClipboard(a.hwnd) == 0) return;
+        if (!a.openClipboard()) {
+            _ = c.GlobalFree(mem);
+            return;
+        }
         defer _ = c.CloseClipboard();
         _ = c.EmptyClipboard();
-        _ = c.SetClipboardData(c.CF_UNICODETEXT, mem);
+        if (c.SetClipboardData(c.CF_UNICODETEXT, mem) == null) _ = c.GlobalFree(mem);
     }
 
     fn paste(a: *App, p: *Pane) void {
-        if (c.OpenClipboard(a.hwnd) == 0) return;
+        if (!a.openClipboard()) return;
         defer _ = c.CloseClipboard();
         const h = c.GetClipboardData(c.CF_UNICODETEXT) orelse return;
         const src: [*:0]const u16 = @ptrCast(@alignCast(c.GlobalLock(h) orelse return));

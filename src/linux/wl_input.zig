@@ -82,6 +82,23 @@ fn keysymToKey(sym: c.xkb_keysym_t) ?input.Key {
     };
 }
 
+/// ASCII character `xkb_key` produces in the first layout that has one, at that layout's current shift level.
+/// Lets Ctrl shortcuts work while a non-Latin layout (e.g. Cyrillic) is active.
+fn latinChar(app: *WaylandApp, xkb_key: c.xkb_keycode_t) ?u21 {
+    const xs = app.xkb_state orelse return null;
+    const km = app.xkb_keymap orelse return null;
+    for (0..c.xkb_keymap_num_layouts_for_key(km, xkb_key)) |i| {
+        const layout: c.xkb_layout_index_t = @intCast(i);
+        const level = c.xkb_state_key_get_level(xs, xkb_key, layout);
+        if (level == c.XKB_LEVEL_INVALID) continue;
+        var syms: [*c]const c.xkb_keysym_t = null;
+        if (c.xkb_keymap_key_get_syms_by_level(km, xkb_key, layout, level, &syms) != 1) continue;
+        const cp = c.xkb_keysym_to_utf32(syms[0]);
+        if (cp >= 0x20 and cp < 0x7f) return @intCast(cp);
+    }
+    return null;
+}
+
 fn onKbKeymap(data: ?*anyopaque, _: ?*c.wl_keyboard, format: u32, fd: i32, size: u32) callconv(.c) void {
     defer _ = linux.close(fd);
     const app: *WaylandApp = @ptrCast(@alignCast(data.?));
@@ -153,19 +170,27 @@ fn onKbKey(data: ?*anyopaque, _: ?*c.wl_keyboard, serial: u32, _: u32, keycode: 
     const xkb_key = keycode + 8;
     const sym = c.xkb_state_key_get_one_sym(xs, xkb_key);
     const cp_raw = c.xkb_state_key_get_utf32(xs, xkb_key);
-    const text_cp: ?u21 = if (cp_raw >= 0x20 and cp_raw < 0x110000 and cp_raw != 0x7f) @intCast(cp_raw) else null;
-    const k = keysymToKey(sym) orelse return;
+    var text_cp: ?u21 = if (cp_raw >= 0x20 and cp_raw < 0x110000 and cp_raw != 0x7f) @intCast(cp_raw) else null;
+    var k = keysymToKey(sym) orelse return;
+    if (app.kb_mods.ctrl and c.xkb_keysym_to_utf32(sym) >= 0x80) {
+        if (latinChar(app, xkb_key)) |cp| {
+            k = .char(cp);
+            text_cp = cp;
+        }
+    }
 
     if (state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
         dispatchKey(app, w, k, text_cp, .press);
         if (app.repeat_rate > 0) {
             app.repeat_key = k;
+            app.repeat_code = keycode;
             app.repeat_cp = text_cp;
             const iv: u64 = @intCast(@divTrunc(std.time.ns_per_s, @as(i64, @max(1, app.repeat_rate))));
             wl_util.setTimerNs(app.repeat_fd, @as(u64, @intCast(@max(1, app.repeat_delay))) * 1_000_000, iv);
         }
     } else {
-        if (app.repeat_key == k) {
+        // Compare physical keys: the symbol changes if a modifier was released first.
+        if (app.repeat_key != null and app.repeat_code == keycode) {
             wl_util.disarmTimer(app.repeat_fd);
             app.repeat_key = null;
         }

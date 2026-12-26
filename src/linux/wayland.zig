@@ -140,6 +140,7 @@ pub const WaylandApp = struct {
     repeat_delay: i32 = 600,
     repeat_fd: linux.fd_t = -1,
     repeat_key: ?input.Key = null,
+    repeat_code: u32 = 0,
     repeat_cp: ?u21 = null,
 
     focused_win: ?*Window = null,
