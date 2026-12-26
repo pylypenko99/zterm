@@ -554,7 +554,8 @@ test "default shell selection and opacity_cells" {
     var env = std.process.Environ.Map.init(arena);
     try env.put("SHELL", "/usr/bin/zsh");
     const sys: System = .{ .io = std.testing.io, .env = &env };
-    try std.testing.expectEqualStrings("/usr/bin/zsh", defaultShell(arena, sys)[0]);
+    // Windows ignores SHELL, and without PATH there is no pwsh.exe to find.
+    try std.testing.expectEqualStrings(if (windows) "powershell.exe" else "/usr/bin/zsh", defaultShell(arena, sys)[0]);
 
     try env.put("ZTERM_SHELL", "/usr/bin/fish");
     try std.testing.expectEqualStrings("/usr/bin/fish", defaultShell(arena, sys)[0]);
