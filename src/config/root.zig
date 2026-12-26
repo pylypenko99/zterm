@@ -13,8 +13,26 @@ const Allocator = std.mem.Allocator;
 pub const RendererMode = modules.RendererMode;
 pub const Theme = modules.Theme;
 
+/// Full, categorized, documented TOML configuration template embedded from `docs/zterm.example.toml`.
+pub const template_toml = @embedFile("default_config");
+
+/// Path to the user-specific configuration file (`~/.config/zterm/zterm.toml` on Linux).
+pub fn userConfigPath(arena: Allocator, sys: System) ![]const u8 {
+    if (windows) {
+        const base = sys.env.get("APPDATA") orelse ".";
+        return std.mem.concat(arena, u8, &.{ base, "\\zterm\\zterm.toml" });
+    }
+    const base = sys.env.get("XDG_CONFIG_HOME") orelse try std.mem.concat(arena, u8, &.{ sys.env.get("HOME") orelse ".", "/.config" });
+    return std.mem.concat(arena, u8, &.{ base, "/zterm/zterm.toml" });
+}
+
 pub const Config = struct {
     font_family: []const u8 = if (windows) "Consolas" else "monospace",
+    font_bold: ?[]const u8 = null,
+    font_italic: ?[]const u8 = null,
+    font_bold_italic: ?[]const u8 = null,
+    font_offset_x: i32 = 0,
+    font_offset_y: i32 = 0,
     /// Points.
     font_size: f32 = 11.25,
     ligatures: bool = true,
@@ -27,6 +45,7 @@ pub const Config = struct {
     opacity_cells: bool = false,
     blur: bool = false,
     renderer: RendererMode = .shm,
+    gamma_blending: bool = false,
     title: []const u8 = "zterm",
     dynamic_title: bool = true,
     start_maximized: bool = false,
@@ -39,6 +58,9 @@ pub const Config = struct {
     copy_on_select: bool = false,
     confirm_multiline_paste: bool = true,
     notify_threshold_sec: u32 = 10,
+    bell_duration_ms: u32 = 0,
+    bell_color: palette.Rgb = palette.hex(0xffffff),
+    bell_command: []const []const u8 = &.{},
     separators: []const u8 = core.selection.default_separators,
     colors: palette.Palette = .{},
     colors_light: ?palette.Palette = null,
@@ -48,6 +70,8 @@ pub const Config = struct {
     shell_explicit: bool = false,
     cwd: ?[]const u8 = null,
     live_reload: bool = true,
+    save_session: bool = false,
+    session_file: []const u8 = "",
     env: []const [2][]const u8 = &.{},
     /// Earlier entries win.
     bindings: []const input.Binding = &input.default_bindings,
@@ -70,18 +94,33 @@ pub const System = struct {
     env: *const std.process.Environ.Map,
 };
 
-/// Path of the configuration file: prefers `zterm/zterm.toml` if present, else `alacritty/alacritty.toml`.
+/// Path of the configuration file: prefers `zterm/zterm.toml`, then `alacritty/alacritty.toml`,
+/// then `/etc/xdg/zterm/zterm.toml` on Linux, falling back to `userConfigPath`.
 pub fn defaultPath(arena: Allocator, sys: System) ![]const u8 {
+    const zp = try userConfigPath(arena, sys);
+    if (modified(sys, zp) != null) return zp;
     if (windows) {
         const base = sys.env.get("APPDATA") orelse ".";
-        const zp = try std.mem.concat(arena, u8, &.{ base, "\\zterm\\zterm.toml" });
-        if (modified(sys, zp) != null) return zp;
         return std.mem.concat(arena, u8, &.{ base, "\\alacritty\\alacritty.toml" });
     }
     const base = sys.env.get("XDG_CONFIG_HOME") orelse try std.mem.concat(arena, u8, &.{ sys.env.get("HOME") orelse ".", "/.config" });
-    const zp = try std.mem.concat(arena, u8, &.{ base, "/zterm/zterm.toml" });
-    if (modified(sys, zp) != null) return zp;
-    return std.mem.concat(arena, u8, &.{ base, "/alacritty/alacritty.toml" });
+    const ap = try std.mem.concat(arena, u8, &.{ base, "/alacritty/alacritty.toml" });
+    if (modified(sys, ap) != null) return ap;
+    const sys_cfg = "/etc/xdg/zterm/zterm.toml";
+    if (modified(sys, sys_cfg) != null) return sys_cfg;
+    return zp;
+}
+
+/// Writes the embedded full configuration template to `target_path` (or `userConfigPath`).
+/// Returns `error.AlreadyExists` if the file exists and `overwrite` is false.
+pub fn writeDefaultConfig(arena: Allocator, sys: System, target_path: ?[]const u8, overwrite: bool) ![]const u8 {
+    const path = target_path orelse try userConfigPath(arena, sys);
+    if (!overwrite and modified(sys, path) != null) return error.AlreadyExists;
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(sys.io, dir);
+    }
+    try std.Io.Dir.cwd().writeFile(sys.io, .{ .sub_path = path, .data = template_toml });
+    return path;
 }
 
 /// Last write time, null if the file does not exist.
@@ -183,6 +222,17 @@ fn int(comptime T: type, v: toml.Value, path: []const u8, min: f64, max: f64) ?T
 fn fromToml(arena: Allocator, v: toml.Value) !Config {
     var cfg: Config = .{};
     if (v.str("font.normal.family")) |s| cfg.font_family = s;
+    if (v.str("font.bold.family")) |s| if (s.len > 0) {
+        cfg.font_bold = s;
+    };
+    if (v.str("font.italic.family")) |s| if (s.len > 0) {
+        cfg.font_italic = s;
+    };
+    if (v.str("font.bold_italic.family")) |s| if (s.len > 0) {
+        cfg.font_bold_italic = s;
+    };
+    if (int(i32, v, "font.offset.x", -64, 64)) |n| cfg.font_offset_x = n;
+    if (int(i32, v, "font.offset.y", -64, 64)) |n| cfg.font_offset_y = n;
     if (v.num("font.size")) |n| if (n >= 1 and n <= 200) {
         cfg.font_size = @floatCast(n);
     };
@@ -204,6 +254,7 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (v.str("window.renderer")) |s| {
         if (std.mem.eql(u8, s, "gpu")) cfg.renderer = .gpu else if (std.mem.eql(u8, s, "auto")) cfg.renderer = .auto else if (std.mem.eql(u8, s, "shm")) cfg.renderer = .shm;
     }
+    if (v.boolAt("window.gamma_blending")) |b| cfg.gamma_blending = b;
     if (v.boolAt("window.dynamic_title")) |b| cfg.dynamic_title = b;
     if (v.str("window.title")) |s| cfg.title = s;
     if (v.str("window.startup_mode")) |s| {
@@ -217,11 +268,18 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (v.boolAt("terminal.confirm_multiline_paste")) |b| cfg.confirm_multiline_paste = b;
     if (v.boolAt("paste.confirm_multiline")) |b| cfg.confirm_multiline_paste = b;
     if (int(u32, v, "bell.notify_threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
+    if (int(u32, v, "bell.duration", 0, 5000)) |n| cfg.bell_duration_ms = n;
+    if (color(v, "bell.color")) |x| cfg.bell_color = x;
+    if (v.get("bell.command")) |bc| if (try command(arena, bc)) |argv| {
+        cfg.bell_command = argv;
+    };
     if (int(u32, v, "notifications.threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
     if (v.str("colors.theme")) |s| {
         if (std.mem.eql(u8, s, "light")) cfg.theme = .light else if (std.mem.eql(u8, s, "dark")) cfg.theme = .dark;
     }
     if (v.boolAt("general.live_config_reload")) |b| cfg.live_reload = b;
+    if (v.boolAt("general.save_session")) |b| cfg.save_session = b;
+    if (v.str("general.session_file")) |s| cfg.session_file = s;
     if (v.str("general.working_directory")) |s| {
         if (!std.mem.eql(u8, s, "None")) cfg.cwd = s;
     }
@@ -299,11 +357,12 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     cfg.modules.appearance.opacity_cells = cfg.opacity_cells;
     cfg.modules.appearance.blur = cfg.blur;
     cfg.modules.renderer.backend = cfg.renderer;
+    cfg.modules.renderer.gamma_blending = cfg.gamma_blending;
     cfg.modules.paste_guard.confirm_multiline = cfg.confirm_multiline_paste;
     cfg.modules.notifications.long_command_sec = cfg.notify_threshold_sec;
     cfg.modules.theme.mode = cfg.theme;
 
-    cfg.modules = modules.parseFromToml(v, cfg.modules);
+    cfg.modules = modules.parseFromToml(arena, v, cfg.modules);
 
     // Sync convenience top-level mirrors from resolved module config.
     cfg.ligatures = cfg.modules.ligatures.enabled;
@@ -311,6 +370,7 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     cfg.opacity_cells = cfg.modules.appearance.enabled and cfg.modules.appearance.opacity_cells;
     cfg.blur = cfg.modules.appearance.enabled and cfg.modules.appearance.blur;
     cfg.renderer = cfg.modules.renderer.backend;
+    cfg.gamma_blending = cfg.modules.renderer.gamma_blending;
     cfg.confirm_multiline_paste = cfg.modules.paste_guard.enabled and cfg.modules.paste_guard.confirm_multiline;
     cfg.notify_threshold_sec = cfg.modules.notifications.long_command_sec;
     cfg.theme = cfg.modules.theme.mode;
@@ -500,4 +560,65 @@ test "default shell selection and opacity_cells" {
     try std.testing.expectEqualStrings("nu", cfg.shell[0]);
     try std.testing.expect(cfg.opacity_cells);
     try std.testing.expect(cfg.modules.appearance.opacity_cells);
+}
+
+test "embedded default config template parses cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{ .arena = arena, .s = template_toml };
+    const cfg = try fromToml(arena, try p.parse());
+    try std.testing.expectEqual(@as(usize, 80), cfg.cols);
+    try std.testing.expectEqual(@as(usize, 24), cfg.lines);
+    try std.testing.expectEqual(@as(usize, 10_000), cfg.history);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.opacity, 0.001);
+    try std.testing.expectEqual(RendererMode.shm, cfg.renderer);
+    try std.testing.expect(cfg.modules.links.enabled);
+    try std.testing.expect(cfg.modules.kitty_keyboard.enabled);
+    try std.testing.expect(cfg.colors_light != null);
+    try std.testing.expectEqualStrings(core.selection.default_separators, cfg.separators);
+}
+
+test "font overrides, font offset, bell, gamma_blending, session, and custom hint rules" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[general]
+        \\save_session = true
+        \\session_file = "/tmp/my-session.txt"
+        \\[font]
+        \\normal = { family = "Mono Base" }
+        \\bold = { family = "Mono Bold" }
+        \\italic = { family = "Mono Italic" }
+        \\bold_italic = { family = "Mono BI" }
+        \\offset = { x = 1, y = 2 }
+        \\[bell]
+        \\duration = 120
+        \\color = "#ff5500"
+        \\command = { program = "echo", args = ["ding"] }
+        \\[window]
+        \\gamma_blending = true
+        \\[[modules.hints.rules]]
+        \\regex = "JIRA-[0-9]+"
+        \\action = "command"
+        \\command = { program = "xdg-open", args = ["https://jira/{}"] }
+    };
+    const cfg = try fromToml(arena, try p.parse());
+    try std.testing.expect(cfg.save_session);
+    try std.testing.expectEqualStrings("/tmp/my-session.txt", cfg.session_file);
+    try std.testing.expectEqualStrings("Mono Bold", cfg.font_bold.?);
+    try std.testing.expectEqualStrings("Mono Italic", cfg.font_italic.?);
+    try std.testing.expectEqualStrings("Mono BI", cfg.font_bold_italic.?);
+    try std.testing.expectEqual(@as(i32, 1), cfg.font_offset_x);
+    try std.testing.expectEqual(@as(i32, 2), cfg.font_offset_y);
+    try std.testing.expectEqual(@as(u32, 120), cfg.bell_duration_ms);
+    try std.testing.expectEqual(palette.hex(0xff5500), cfg.bell_color);
+    try std.testing.expectEqual(@as(usize, 2), cfg.bell_command.len);
+    try std.testing.expect(cfg.gamma_blending);
+    try std.testing.expect(cfg.modules.renderer.gamma_blending);
+    try std.testing.expectEqual(@as(usize, 1), cfg.modules.hints.rules.len);
+    try std.testing.expectEqualStrings("JIRA-[0-9]+", cfg.modules.hints.rules[0].regex);
+    try std.testing.expectEqual(core.hints.RuleAction.command, cfg.modules.hints.rules[0].action);
+    try std.testing.expectEqual(@as(usize, 2), cfg.modules.hints.rules[0].command.len);
 }

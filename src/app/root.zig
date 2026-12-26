@@ -7,6 +7,7 @@ const config = @import("config");
 const render = @import("render");
 pub const mux = @import("mux.zig");
 pub const palette_ui = @import("palette_ui.zig");
+pub const session = @import("session.zig");
 
 const Terminal = core.terminal.Terminal;
 const Parser = core.parser.Parser;
@@ -47,6 +48,8 @@ pub const Effects = struct {
     maximize: bool = false,
     minimize: bool = false,
     new_window: bool = false,
+    save_session: bool = false,
+    restore_session: bool = false,
     quit: bool = false,
     url_buf: [2048]u8 = undefined,
     url_len: usize = 0,
@@ -54,6 +57,9 @@ pub const Effects = struct {
     copy_len: usize = 0,
     path_buf: [512]u8 = undefined,
     path_len: usize = 0,
+    hint_cmd: ?[]const []const u8 = null,
+    hint_arg_buf: [2048]u8 = undefined,
+    hint_arg_len: usize = 0,
     command: ?[]const []const u8 = null,
     chars: ?[]const u8 = null,
     /// True if the input should be forwarded to the OS text-input path (e.g. IME / char event).
@@ -87,6 +93,17 @@ pub const Effects = struct {
         if (p.len == 0 or p.len > e.path_buf.len) return;
         @memcpy(e.path_buf[0..p.len], p);
         e.path_len = p.len;
+    }
+
+    pub fn hintArg(e: *const Effects) []const u8 {
+        return e.hint_arg_buf[0..e.hint_arg_len];
+    }
+
+    pub fn setHintCommand(e: *Effects, cmd: []const []const u8, arg: []const u8) void {
+        if (cmd.len == 0 or arg.len > e.hint_arg_buf.len) return;
+        e.hint_cmd = cmd;
+        @memcpy(e.hint_arg_buf[0..arg.len], arg);
+        e.hint_arg_len = arg.len;
     }
 
     pub fn writeSlice(e: *Effects) []const u8 {
@@ -272,6 +289,7 @@ pub const State = struct {
             .ips = hm.ips,
             .uuids = hm.uuids,
             .alphabet = hm.alphabet,
+            .rules = hm.rules,
         };
         core.hints.collectWithOptions(s.gpa, &s.term, first_abs, g.lines, filter, opts, &s.visible_hits) catch return;
         if (s.visible_hits.items.len == 0) {
@@ -630,6 +648,8 @@ pub const State = struct {
             .maximize => out.maximize = true,
             .minimize => out.minimize = true,
             .new_window => out.new_window = true,
+            .save_session => out.save_session = true,
+            .restore_session => out.restore_session = true,
             .quit => out.quit = true,
             .chars => |bytes| {
                 out.appendWrite(bytes);
@@ -834,6 +854,14 @@ pub const State = struct {
                     if (hit.label == label) {
                         if (s.hints_mode == .urls) {
                             out.setOpenUrl(hit.text);
+                        } else if (hit.kind == .custom and !mods.shift) {
+                            switch (hit.action) {
+                                .copy => out.setCopyText(hit.text),
+                                .open => {
+                                    if (core.url.isAllowedScheme(hit.text)) out.setOpenUrl(hit.text) else out.setOpenPath(hit.text);
+                                },
+                                .command => out.setHintCommand(hit.command, hit.text),
+                            }
                         } else if (mods.ctrl) {
                             switch (hit.kind) {
                                 .url => out.setOpenUrl(hit.text),
@@ -1375,4 +1403,5 @@ test "app state: disabled modules suppress all corresponding features" {
 test {
     _ = @import("mux.zig");
     _ = @import("palette_ui.zig");
+    _ = @import("session.zig");
 }

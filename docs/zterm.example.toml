@@ -1,125 +1,643 @@
-# Приклад конфігурації zterm (~/.config/zterm/zterm.toml)
-# Повна документація: docs/CONFIG.md
+# ==============================================================================
+#  zterm — повна конфігурація з усіма підтримуваними параметрами
+# ==============================================================================
+#
+#  Згенерувати цей файл у домашній каталог:
+#    zterm init-config                  # створює ~/.config/zterm/zterm.toml
+#    zterm init-config --force          # перезаписує наявний файл
+#    zterm init-config --config=PATH    # записує у довільний шлях
+#
+#  Порядок пошуку конфігурації:
+#    1. Прапор командного рядка: --config=/шлях/до/файлу.toml
+#    2. Linux:
+#         - $XDG_CONFIG_HOME/zterm/zterm.toml  (або ~/.config/zterm/zterm.toml)
+#         - $XDG_CONFIG_HOME/alacritty/alacritty.toml
+#         - /etc/xdg/zterm/zterm.toml          (системний конфіг із пакета AUR)
+#    3. Windows:
+#         - %APPDATA%\zterm\zterm.toml
+#         - %APPDATA%\alacritty\alacritty.toml
+#
+#  Формат: TOML (сумісний з alacritty.toml). Усі значення нижче відповідають
+#  вбудованим значенням за замовчуванням — можна сміливо змінювати потрібні.
+#  Докладна документація: docs/CONFIG.md (або /usr/share/doc/zterm-git/CONFIG.md)
+# ==============================================================================
 
+
+# ==============================================================================
+#  1. Загальні налаштування
+# ==============================================================================
 [general]
-live_config_reload = true
-# import = ["~/.config/zterm/colors.toml"]
 
+# Автоматичне перезавантаження конфігурації при збереженні файлу.
+# Тип: bool | За замовчуванням: true
+# Примітка: на Windows працює автоматичне відстеження файлу; на Linux також
+# можна викликати `zterm msg reload-config` або дію ReloadConfig.
+live_config_reload = true
+
+# Початковий робочий каталог для нових вікон/вкладок.
+# Тип: string | "None" — спадкувати каталог запуску (або домашній каталог)
+# Приклад: working_directory = "/home/user/Projects"
+working_directory = "None"
+
+# Список додаткових TOML-файлів, які підключаються перед основним конфігом.
+# Підтримуються `~/`, абсолютні шляхи та відносні шляхи.
+# Глибина вкладеності — до 5 рівнів; відсутні файли пропускаються без помилок.
+# Значення в цьому файлі мають вищий пріоритет за імпортовані.
+# Також підтримується застарілий ключ `import` у корені файлу.
+# Приклад: import = ["~/.config/zterm/colors.toml", "keys.toml"]
+import = []
+
+# Автоматично зберігати сесію (вкладки, спліти, пропорції, робочі теки)
+# при закритті останнього вікна та відновлювати при наступному запуску.
+# Тип: bool | За замовчуванням: false
+# Також доступно вручну: `zterm msg save-session [PATH]`, `restore-session [PATH]`
+# або через прапор `--restore-session[=PATH]`.
+save_session = false
+
+# Власний шлях до файлу сесії (порожній рядок — системний типовий шлях:
+# Linux: `$XDG_STATE_HOME/zterm/session.txt` або `~/.local/state/zterm/session.txt`).
+session_file = ""
+
+
+# ==============================================================================
+#  2. Оболонка, вставка та змінні середовища
+# ==============================================================================
 [terminal]
-# Якщо не вказано, zterm автоматично використовує $ZTERM_SHELL -> $SHELL -> /bin/sh
-# (на Windows: ZTERM_SHELL -> pwsh.exe -> powershell.exe).
+
+# Пріоритет вибору оболонки за замовчуванням:
+#   1. Команда після `--` або `-e` (напр. `zterm -- htop`)
+#   2. Прапор командного рядка `--shell=/шлях/до/оболонки`
+#   3. Цей параметр `[terminal.shell]` (або застарілий `[shell]`)
+#   4. Змінна середовища `ZTERM_SHELL`
+#   5. Системна оболонка: Linux — `$SHELL` (або `/bin/sh`);
+#      Windows — `pwsh.exe` (якщо є в PATH) або `powershell.exe`.
+#
+# Простий варіант (розкоментуйте для фіксації оболонки):
 # shell = "/usr/bin/fish"
 
-# Або з аргументами (наприклад, login shell):
+# Запитувати підтвердження перед вставкою багаторядкового тексту (захист від
+# випадкового виконання команд із буфера обміну).
+# Тип: bool | За замовчуванням: true
+# Синонім: [paste] confirm_multiline
+# Також керується модулем [modules.paste_guard].
+confirm_multiline_paste = true
+
+# Розширений варіант вибору оболонки з аргументами (наприклад, login shell).
+# Замініть або розкоментуйте блок нижче (не задавайте разом із `terminal.shell`
+# вище, щоб уникнути дублювання ключа TOML).
 # [terminal.shell]
 # program = "/usr/bin/zsh"
 # args = ["-l"]
+#
+# Приклад для Windows PowerShell 7:
+# [terminal.shell]
+# program = "pwsh.exe"
+# args = ["-NoLogo"]
 
-confirm_multiline_paste = true
+# Додаткові змінні середовища для дочірніх процесів оболонки.
+# Формат: КЛЮЧ = "значення" (лише рядкові значення).
+[env]
+# EDITOR = "nvim"
+# PAGER = "less -R"
+# WINIT_UNIX_BACKEND = "wayland"
 
+
+# ==============================================================================
+#  3. Вікно, розміри, відступи, прозорість і рендер
+# ==============================================================================
 [window]
-dimensions = { columns = 100, lines = 30 }
-padding = { x = 6, y = 6 }
-opacity = 0.90
+
+# Початковий розмір вікна у символах (стовпці x рядки).
+# Діапазони: columns = 2..1000, lines = 1..1000
+# За замовчуванням: { columns = 80, lines = 24 }
+# Перевизначається прапором `-W 120x35` або `--window-size-chars=120x35`.
+dimensions = { columns = 80, lines = 24 }
+
+# Внутрішні відступи від країв вікна до сітки тексту (у пікселях).
+# Діапазон: 0..500 | За замовчуванням: { x = 0, y = 0 }
+padding = { x = 0, y = 0 }
+
+# Автоматично розподіляти залишкові пікселі рівномірно навколо сітки тексту.
+# Тип: bool | За замовчуванням: false
+dynamic_padding = false
+
+# Прозорість фону вікна: від 0.0 (повністю прозоре) до 1.0 (непрозоре).
+# Тип: float | Діапазон: 0.0..1.0 | За замовчуванням: 1.0
+# Приклад: opacity = 0.88
+# Прапор CLI: `--opacity=0.88` | Гарячі клавіші: Ctrl+Shift+PageUp / PageDown
+# IPC: `zterm msg set-opacity 0.85`
+# Також керується модулем [modules.appearance].
+opacity = 1.0
+
+# Застосовувати прозорість також до клітинок із явним кольором фону
+# (наприклад, статусні рядки tmux, інтерфейс nvim/htop).
+# Тип: bool | За замовчуванням: false
+# Прапор CLI: `--opacity-cells`
 opacity_cells = false
+
+# Запитувати розмиття фону у Wayland-композитора (ext-background-effect-v1).
+# Потребує opacity < 1.0 та підтримки композитора (KDE, Hyprland, SwayFX тощо).
+# Тип: bool | За замовчуванням: false
+# Прапор CLI: `--blur`
 blur = false
-renderer = "shm"        # "shm" (найлегший) | "gpu" (EGL/GLES2) | "auto"
-dynamic_title = true
+
+# Бекенд рендерингу на Linux:
+#   "shm"  — програмний wl_shm (найлегший по пам'яті та швидкий старт)
+#   "gpu"  — апаратне прискорення EGL/GLES2
+#   "auto" — EGL/GLES2 з автоматичним fallback на wl_shm
+# За замовчуванням: "shm"
+# Прапор CLI: `--renderer=shm|gpu|auto`
+# Також керується модулем [modules.renderer].
+renderer = "shm"
+
+# Гамма-коректне змішування шрифтів (linear light blending).
+# Тип: bool | За замовчуванням: false
+# Також керується у [modules.renderer].
+gamma_blending = false
+
+# Заголовок вікна за замовчуванням.
+# Тип: string | За замовчуванням: "zterm"
 title = "zterm"
+
+# Дозволити програмам у терміналі змінювати заголовок вікна (OSC 0 / OSC 2).
+# Тип: bool | За замовчуванням: true
+dynamic_title = true
+
+# Початковий режим відображення вікна:
+#   "Windowed"   — звичайне вікно
+#   "Maximized"  — розгорнуте на весь екран із панеллю
+#   "Fullscreen" — повноекранний режим
+# За замовчуванням: "Windowed"
 startup_mode = "Windowed"
 
+
+# ==============================================================================
+#  4. Шрифт і типографіка
+# ==============================================================================
 [font]
+
+# Сімейство основного шрифту (на Linux підбирається через fontconfig).
+# За замовчуванням: "monospace" на Linux, "Consolas" на Windows.
+# Приклад: normal = { family = "JetBrainsMono Nerd Font" }
 normal = { family = "monospace" }
+
+# Окремі сімейства шрифтів для накреслень (необов'язково, як в Alacritty).
+# Якщо не задані — використовується основний шрифт із відповідним стилем.
+# bold = { family = "JetBrainsMono Nerd Font" }
+# italic = { family = "JetBrainsMono Nerd Font" }
+# bold_italic = { family = "JetBrainsMono Nerd Font" }
+
+# Зміщення розміру комірки шрифту в пікселях (діапазон: -64..64).
+# За замовчуванням: { x = 0, y = 0 }
+offset = { x = 0, y = 0 }
+
+# Розмір шрифту у пунктах (pt).
+# Тип: float | Діапазон: 1.0..200.0 | За замовчуванням: 11.25
+# Гарячі клавіші: Ctrl+= / Ctrl+- / Ctrl+0
+# IPC: `zterm msg set-font-size 12.5`
 size = 11.25
+
+# Вмикати шрифтові лігатури (HarfBuzz), наприклад `->`, `!=`, `===`.
+# Тип: bool | За замовчуванням: true
+# Також керується модулем [modules.ligatures].
 ligatures = true
 
+
+# ==============================================================================
+#  5. Прокручування та історія (scrollback)
+# ==============================================================================
 [scrolling]
+
+# Максимальна кількість рядків, що зберігаються в історії прокрутки.
+# Тип: int | Діапазон: 0..1000000 | За замовчуванням: 10000
+# Прапор CLI: `--history=50000`
 history = 10000
+
+# Кількість рядків прокручування за один оберт колеса миші.
+# Тип: int | Діапазон: 0..1000 | За замовчуванням: 3
 multiplier = 3
 
+
+# ==============================================================================
+#  6. Курсор
+# ==============================================================================
 [cursor]
+
+# Форма і поведінка миготіння курсора:
+#   shape:    "Block" | "Beam" | "Underline"
+#   blinking: "Off" | "On" | "Always"
+# За замовчуванням: { shape = "Block", blinking = "Off" }
 style = { shape = "Block", blinking = "Off" }
+
+# Інтервал миготіння курсора (у мілісекундах).
+# Тип: int | Діапазон: 10..60000 | За замовчуванням: 750
 blink_interval = 750
+
+# Відображати курсор порожнистим контуром, коли вікно не у фокусі.
+# Тип: bool | За замовчуванням: true
 unfocused_hollow = true
 
+
+# ==============================================================================
+#  7. Виділення тексту
+# ==============================================================================
 [selection]
+
+# Автоматично копіювати виділений текст у системний буфер обміну (Clipboard).
+# Тип: bool | За замовчуванням: false
+# Примітка: Wayland Primary Selection налаштовується у [modules.primary_selection].
 save_to_clipboard = false
 
+# Символи-роздільники слів для подвійного кліку миші.
+# За замовчуванням: ",│`|:\"' ()[]{}<>\t"
+semantic_escape_chars = ",\u2502`|:\"' ()[]{}<>\t"
+
+
+# ==============================================================================
+#  8. Дзвінок (bell) та сповіщення
+# ==============================================================================
+[bell]
+
+# Тривалість візуального спалаху вікна при отриманні BEL (0x07), у мс.
+# 0 — вимкнено | Діапазон: 0..5000 | За замовчуванням: 0
+duration = 0
+
+# Колір візуального спалаху (формат #rrggbb / 0xrrggbb / rgb:r/g/b).
+# За замовчуванням: "#ffffff"
+color = "#ffffff"
+
+# Зовнішня команда, що запускається при BEL (рядок або { program, args }).
+# Приклад: command = { program = "paplay", args = ["/usr/share/sounds/bell.oga"] }
+
 [notifications]
+
+# Мінімальна тривалість команди (у секундах), після якої надсилається сповіщення
+# про її завершення (потребує shell integration / OSC 133 і notify-send).
+# 0 — вимкнути автоматичні сповіщення про довгі команди.
+# Тип: int | Діапазон: 0..3600 | За замовчуванням: 10
+# Синонім: [bell] notify_threshold_sec
+# Розширені параметри (OSC 9/99/777, progress bar): [modules.notifications].
 threshold_sec = 10
 
-[colors]
-theme = "dark"          # "dark" | "light"
 
+# ==============================================================================
+#  9. Кольори та теми
+# ==============================================================================
+#  Підтримувані формати кольорів:
+#    "#rrggbb"       (напр. "#1e1e2e")
+#    "#rgb"          (напр. "#fff")
+#    "0xrrggbb"      (напр. "0x1e1e2e")
+#    "rgb:rr/gg/bb"  (X11-формат, 1–4 шістнадцяткові цифри на канал)
+# ==============================================================================
+[colors]
+
+# Активна колірна тема: "dark" | "light".
+# За замовчуванням: "dark"
+# Прапор CLI: `--theme=dark|light` | Гаряча клавіша: Ctrl+Shift+L
+# IPC: `zterm msg set-theme light|dark`
+# Також керується модулем [modules.theme].
+theme = "dark"
+
+# Основні кольори темної теми
 [colors.primary]
 foreground = "#d8d8d8"
 background = "#181818"
 
+# Колір курсора (якщо закоментовано — інвертує кольори клітинки під курсором)
+[colors.cursor]
+# cursor = "#ffffff"
+
+# Звичайна палітра ANSI (індекси 0–7) для темної теми
+[colors.normal]
+black   = "#181818"
+red     = "#ac4242"
+green   = "#90a959"
+yellow  = "#f4bf75"
+blue    = "#6a9fb5"
+magenta = "#aa759f"
+cyan    = "#75b5aa"
+white   = "#d8d8d8"
+
+# Яскрава палітра ANSI (індекси 8–15) для темної теми
+[colors.bright]
+black   = "#6b6b6b"
+red     = "#c55555"
+green   = "#aac474"
+yellow  = "#feca88"
+blue    = "#82b8c8"
+magenta = "#c28cb8"
+cyan    = "#93d3c3"
+white   = "#f8f8f8"
+
+# Перевизначення окремих кольорів 256-кольорової палітри (індекси 0–255)
+# [[colors.indexed_colors]]
+# index = 16
+# color = "#ff8700"
+
+# --- Світла тема (використовується при theme = "light" або Ctrl+Shift+L) ---
 [colors.light.primary]
 foreground = "#1e1e2e"
 background = "#f7f7f7"
 
-# --- Модульна архітектура ---
-# preset = "full" (усі увімкнені) або "minimal" (лише VT-ядро + SHM-рендер).
-# Будь-який модуль можна окремо увімкнути/вимкнути та налаштувати нижче.
+[colors.light.cursor]
+cursor = "#1e66f5"
+
+[colors.light.normal]
+black   = "#eff1f5"
+red     = "#d20f39"
+green   = "#40a02b"
+yellow  = "#df8e1d"
+blue    = "#1e66f5"
+magenta = "#8839ef"
+cyan    = "#179299"
+white   = "#4c4f69"
+
+[colors.light.bright]
+black   = "#9ca0b0"
+red     = "#e64553"
+green   = "#3a9126"
+yellow  = "#c7770d"
+blue    = "#2a6ff7"
+magenta = "#994ff2"
+cyan    = "#0f8087"
+white   = "#1e1e2e"
+
+
+# ==============================================================================
+#  10. Модульна архітектура (усі 22 модулі)
+# ==============================================================================
+#  Кожну підсистему zterm можна окремо вимкнути або тонко налаштувати.
+#  Стан на льоту: `zterm msg modules`
+#  Перемикання:   `zterm msg module <назва> on|off|toggle`
+#
+#  Пресет:
+#    "full"    — усі 22 модулі увімкнені за замовчуванням
+#    "minimal" — вимикає все, окрім базового VT-ядра та рендерера
+#                (окремі модулі нижче можуть явно ввімкнутись назад)
+#
+#  Примітка: параметри у [modules.*] перевизначають відповідні ключі вище
+#  (напр. [modules.appearance].opacity має пріоритет над [window].opacity).
+# ==============================================================================
 [modules]
 preset = "full"
 
+# 10.1. Клікабельні посилання (OSC 8 та звичайні URL у багаторядковому тексті)
 [modules.links]
 enabled = true
-direct_click = true
-ctrl_click = true
-underline_on_hover = true
-osc8 = true
-plain_urls = true
+direct_click = true        # відкриття посилання прямим лівим кліком
+ctrl_click = true          # відкриття посилання через Ctrl+Click
+underline_on_hover = true  # підкреслювати посилання під курсором миші
+osc8 = true                # гіперпосилання OSC 8
+plain_urls = true          # автовизначення URL (https://, http://, ftp:// тощо)
 
+# 10.2. Клавіатурні підказки QuickSelect та запуск URL (Ctrl+Shift+U / Ctrl+Shift+O)
 [modules.hints]
 enabled = true
-urls = true
-paths = true
-git_sha = true
-ips = true
-uuids = true
+urls = true                # URL-адреси
+paths = true               # шляхи до файлів (включно з file:line:col)
+git_sha = true             # хеші комітів git (SHA)
+ips = true                 # IPv4-адреси
+uuids = true               # ідентифікатори UUID
+# Набір символів для міток підказок (має бути непорожнім)
+alphabet = "asdfjklewcmpghruioqvbnxyz"
 
-[modules.appearance]
+# Власні regex-правила QuickSelect із дією: "copy" | "open" | "command".
+# Підтримуються класи символів ([a-z], [^ ]), скорочення (\d, \w, \s), *, +, ?, ^, $.
+# Для action = "command" плейсхолдер "{}" замінюється на знайдений фрагмент.
+# [[modules.hints.rules]]
+# regex = "JIRA-[0-9]+"
+# action = "command"
+# command = { program = "xdg-open", args = ["https://jira.example.com/browse/{}"] }
+
+# 10.3. Пошук по історії та екрану (Ctrl+Shift+F / Ctrl+Shift+B)
+[modules.search]
 enabled = true
-opacity = 0.90
-opacity_cells = false
-blur = false
+regex = true               # підтримка регулярних виразів
+smart_case = true          # нечутливий до регістру, якщо немає великих літер
 
-[modules.graphics]
+# 10.4. Vi-режим навігації й виділення з клавіатури (Ctrl+Shift+Space)
+[modules.vi_mode]
 enabled = true
-kitty = true
-sixel = true
-max_memory_mb = 64
 
+# 10.5. Палітра команд (Ctrl+Shift+P)
+[modules.command_palette]
+enabled = true
+max_items = 10             # максимум видимих пунктів (діапазон: 1..50)
+
+# 10.6. Вбудований мультиплексор: вкладки та спліти (Ctrl+Shift+T/D/R/W/M)
 [modules.mux]
 enabled = true
-tabs = true
-splits = true
-show_tab_bar = "auto"   # "auto" | "always" | "never"
-split_gap = 2
+tabs = true                # вкладки
+splits = true              # горизонтальні/вертикальні спліти панелей
+# Видимість панелі вкладок: "auto" | "always" | "never"
+show_tab_bar = "auto"
+split_gap = 2              # проміжок між панелями у пікселях (діапазон: 0..24)
 
+# 10.7. Інтеграція з оболонкою (OSC 133: маркери промптів та вивід команд)
+[modules.shell_integration]
+enabled = true
+prompt_jumps = true        # перехід між промптами (Ctrl+Shift+Z / Ctrl+Shift+X)
+copy_last_output = true    # копіювати вивід останньої команди (Ctrl+Shift+Y)
+# Зовнішній пейджер для PipeLastOutput (Ctrl+Shift+G) / PipeScrollback (Ctrl+Shift+E).
+# Порожній рядок — системний типовий варіант.
+pipe_pager = ""
+
+# 10.8. Системні сповіщення та індикатор прогресу
+[modules.notifications]
+enabled = true
+osc9 = true                # OSC 9 (iTerm2/ConEmu)
+osc99 = true               # OSC 99 (Kitty notifications)
+osc777 = true              # OSC 777 (urxvt/rxvt)
+progress_bar = true        # OSC 9;4 прогрес-бар виконання
+long_command_sec = 10      # поріг для довгих команд, с (0..3600; 0 — вимкнено)
+only_unfocused = true      # сповіщати лише коли вікно термінала не у фокусі
+
+# 10.9. Захист вставки з буфера обміну
+[modules.paste_guard]
+enabled = true
+confirm_multiline = true   # запитувати підтвердження при багаторядковій вставці
+strip_escape = true        # вирізати небезпечні escape-послідовності
+
+# 10.10. Вбудована графіка (Kitty Graphics Protocol + Sixel)
+[modules.graphics]
+enabled = true
+kitty = true               # Kitty Graphics Protocol
+sixel = true               # Sixel-графіка
+max_memory_mb = 64         # ліміт пам'яті на зображення, МіБ (діапазон: 1..1024)
+
+# 10.11. Процедурний рендер псевдографіки та Powerline
 [modules.boxdraw]
 enabled = true
-box_drawing = true
-block_elements = true
-powerline = true
+box_drawing = true         # рамки U+2500..U+257F
+block_elements = true      # блочні символи U+2580..U+259F
+powerline = true           # гліфи Powerline
 
+# 10.12. Шрифтові лігатури (HarfBuzz)
+[modules.ligatures]
+enabled = true
+
+# 10.13. Кольорові емодзі та ZWJ-послідовності (FT_LOAD_COLOR)
+[modules.color_emoji]
+enabled = true
+
+# 10.14. Wayland Primary Selection (виділення і вставка середньою кнопкою)
+[modules.primary_selection]
+enabled = true
+copy_on_select = true      # автоматично поміщати виділення у primary selection
+middle_click_paste = true  # вставка із primary selection середньою кнопкою миші
+
+# 10.15. Дробове масштабування Wayland (fractional-scale-v1 + viewporter)
+[modules.fractional_scale]
+enabled = true
+
+# 10.16. Метод введення IME (zwp_text_input_v3)
+[modules.ime]
+enabled = true
+
+# 10.17. Зовнішній вигляд: прозорість та розмиття
+[modules.appearance]
+enabled = true
+opacity = 1.0              # 0.0..1.0
+opacity_cells = false      # прозорість для клітинок із явним кольором фону
+blur = false               # розмиття фону (ext-background-effect-v1)
+
+# 10.18. Теми та повідомлення про зміну схеми (CSI ?2031)
+[modules.theme]
+enabled = true
+mode = "dark"              # "dark" | "light"
+color_scheme_reporting = true  # повідомляти TUI-програмам про зміну dark/light
+
+# 10.19. IPC-сервер і керування через `zterm msg`
+[modules.ipc]
+enabled = true
+standalone_socket = true   # створювати сокет навіть у режимі без `--server`
+
+# 10.20. Кеш шрифтів і гліфів
 [modules.font_cache]
 enabled = true
-max_idle_fonts = 4
-max_cached_glyphs = 8192
+max_idle_fonts = 4         # максимум утримуваних неактивних шрифтів (0..64)
+max_cached_glyphs = 8192   # максимум кешованих растрових гліфів (0..65536)
 
+# 10.21. Рендерер і таймер коалесингу кадрів
 [modules.renderer]
 enabled = true
-backend = "shm"
-row_cache = true
+backend = "shm"            # "shm" | "gpu" | "auto"
+row_cache = true           # інкрементальний кеш рядків (швидший перерендер)
+gamma_blending = false     # гамма-коректне змішування шрифтів (вимкнено за замовчуванням)
+# Нижня та верхня межі коалесингу кадрів у мікросекундах (діапазон: 0..100000).
+# Нижче значення — менша затримка, вище — менше зайвих перемалювань під потоком.
 frame_coalesce_lower_us = 500
 frame_coalesce_upper_us = 8000
 
-# Приклад власної прив'язки клавіш
-[[keyboard.bindings]]
-key = "R"
-mods = "Control|Shift|Alt"
-action = "ReloadConfig"
+# 10.22. Протокол клавіатури Kitty (CSI u)
+[modules.kitty_keyboard]
+enabled = true
+
+
+# ==============================================================================
+#  11. Прив'язки клавіш ([[keyboard.bindings]])
+# ==============================================================================
+#  Поля запису:
+#    key     — назва клавіші або один символ:
+#              Enter/Return, Space, Tab, Escape, Back/Backspace, Insert, Delete,
+#              Home, End, PageUp, PageDown, Up/ArrowUp, Down/ArrowDown,
+#              Left/ArrowLeft, Right/ArrowRight, NumpadAdd, NumpadSubtract,
+#              Key0..Key9, F1..F24, Copy, Paste, або символ ("C", "V", "=" ...)
+#    mods    — комбінація через `|`: Shift, Alt/Option, Control, Super/Command
+#    mode    — фільтр режиму (префікс `~` означає заперечення):
+#              AppCursor, AppKeypad, Alt, Vi, Search (напр. "~Alt|Vi")
+#    action  — вбудована дія (повний список нижче)
+#    chars   — замість action: надіслати довільний рядок у PTY (напр. "\x1b[1m")
+#    command — замість action: запустити зовнішню команду
+#              (рядок або { program = "...", args = [...] })
+#
+#  Останнє відповідне користувацьке правило перевизначає попередні та типові.
+#
+#  Підтримувані action:
+#    Загальні:    None, ReceiveChar, ClearLogNotice, ReloadConfig,
+#                 SaveSession, RestoreSession, Quit
+#    Буфер:       Copy, Paste, PasteSelection, ClearSelection, ClearHistory
+#    Прокрутка:   ScrollPageUp, ScrollPageDown, ScrollHalfPageUp,
+#                 ScrollHalfPageDown, ScrollLineUp, ScrollLineDown,
+#                 ScrollToTop, ScrollToBottom
+#    Промпти:     ScrollPrevPrompt/PromptPrev, ScrollNextPrompt/PromptNext
+#    Режими:      ToggleViMode, SearchForward, SearchBackward,
+#                 ShowUrls/OpenUrlHints, QuickSelect/ShowHints,
+#                 CommandPalette/ToggleCommandPalette
+#    Вивід:       CopyLastOutput, PipeLastOutput, PipeScrollback
+#    Вкладки:     NewTab/CreateNewTab, ClosePane/CloseTab, NextTab,
+#                 PrevTab/PreviousTab, SplitHorizontal, SplitVertical,
+#                 FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
+#                 TogglePaneZoom
+#    Вигляд:      ToggleTheme, IncreaseOpacity, DecreaseOpacity, ResetOpacity,
+#                 IncreaseFontSize, DecreaseFontSize, ResetFontSize
+#    Вікно:       ToggleFullscreen, ToggleMaximized, Minimize,
+#                 CreateNewWindow/SpawnNewInstance
+#
+#  Основні типові прив'язки:
+#    Ctrl+Shift+C / V          — копіювати / вставити
+#    Ctrl+Shift+Space          — Vi-режим
+#    Ctrl+Shift+F / B          — пошук уперед / назад
+#    Ctrl+Shift+O / U          — URL hints / QuickSelect
+#    Ctrl+Shift+P              — Command Palette
+#    Ctrl+Shift+Z / X          — попередній / наступний промпт (OSC 133)
+#    Ctrl+Shift+Y / G / E      — копіювати / pipe вивід / pipe scrollback
+#    Ctrl+Shift+T / W          — нова вкладка / закрити панель
+#    Ctrl+Tab / Ctrl+Shift+Tab — наступна / попередня вкладка
+#    Ctrl+Shift+D / R / M      — спліт гориз. / вертик. / zoom панелі
+#    Alt+Shift+Стрілки         — перехід між панелями
+#    Ctrl+Shift+L              — перемкнути тему dark/light
+#    Ctrl+Shift+PgUp / PgDn    — змінити прозорість
+#    Ctrl+= / Ctrl+- / Ctrl+0  — розмір шрифту
+#    Alt+Enter                 — повноекранний режим
+#
+# --- Приклади власних прив'язок ---
+# [[keyboard.bindings]]
+# key = "R"
+# mods = "Control|Shift|Alt"
+# action = "ReloadConfig"
+#
+# [[keyboard.bindings]]
+# key = "N"
+# mods = "Control|Shift"
+# action = "CreateNewWindow"
+#
+# [[keyboard.bindings]]
+# key = "Q"
+# mods = "Super"
+# action = "Quit"
+#
+# [[keyboard.bindings]]
+# key = "K"
+# mode = "~Alt|Vi"
+# action = "ScrollLineUp"
+#
+# [[keyboard.bindings]]
+# key = "F1"
+# chars = "\x1bOP"
+#
+# [[keyboard.bindings]]
+# key = "B"
+# mods = "Control|Shift|Alt"
+# command = { program = "xdg-open", args = ["https://github.com/pylypenko99/zterm"] }
+
+
+# ==============================================================================
+#  12. Прив'язки миші ([[mouse.bindings]])
+# ==============================================================================
+#  Поля запису:
+#    mouse   — "Left" | "Middle" | "Right"
+#    mods    — Shift | Alt/Option | Control | Super/Command (через `|`)
+#    mode    — AppCursor | AppKeypad | Alt | Vi | Search (із можливим `~`)
+#    action / chars / command — ті самі, що й у [[keyboard.bindings]]
+#
+# --- Приклади власних прив'язок миші ---
+# [[mouse.bindings]]
+# mouse = "Middle"
+# mods = "Control"
+# action = "Paste"
+#
+# [[mouse.bindings]]
+# mouse = "Right"
+# mods = "Shift"
+# action = "PasteSelection"

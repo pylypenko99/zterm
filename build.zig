@@ -24,6 +24,7 @@ const Shared = struct {
         s.render.addImport("core", s.core);
         s.config.addImport("core", s.core);
         s.config.addImport("input", s.input);
+        s.config.addAnonymousImport("default_config", .{ .root_source_file = b.path("docs/zterm.example.toml") });
         s.app.addImport("core", s.core);
         s.app.addImport("input", s.input);
         s.app.addImport("config", s.config);
@@ -44,10 +45,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.lang.Optimize, "optimize", "Optimization mode (default fast)") orelse .fast;
 
+    const test_step = b.step("test", "Run the tests of all shared modules");
+    for (tests(b, target)) |t| test_step.dependOn(&b.addRunArtifact(t).step);
+
     if (target.result.os.tag == .windows) {
         windowsApp(b, target, optimize);
     } else if (target.result.os.tag == .linux and target.result.abi != .musl) {
-        linuxApp(b, target, optimize);
+        linuxApp(b, target, optimize, test_step);
     }
 
     const bench = b.addExecutable(.{ .name = "zterm-bench", .root_module = b.createModule(.{
@@ -57,9 +61,6 @@ pub fn build(b: *std.Build) void {
     }) });
     b.installArtifact(bench);
     b.step("bench", "Run the VT core throughput benchmark").dependOn(&b.addRunArtifact(bench).step);
-
-    const test_step = b.step("test", "Run the tests of all shared modules");
-    for (tests(b, target)) |t| test_step.dependOn(&b.addRunArtifact(t).step);
 
     // Cross-compiled from any system: proves that the shared modules are portable.
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
@@ -94,7 +95,7 @@ fn waylandProto(b: *std.Build, xml_path: []const u8, name: []const u8) struct { 
     return .{ .hdr = hdr, .src = src };
 }
 
-fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, test_step: *std.Build.Step) void {
     const protos = [_]struct { xml: []const u8, name: []const u8 }{
         .{ .xml = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml", .name = "xdg-shell" },
         .{ .xml = "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", .name = "xdg-decoration-unstable-v1" },
@@ -125,7 +126,8 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         mod.addIncludePath(gen.hdr.dirname());
         mod.addCSourceFile(.{ .file = gen.src, .flags = &.{} });
     }
-    mod.addImport("c", bindings.createModule());
+    const c_mod = bindings.createModule();
+    mod.addImport("c", c_mod);
     Shared.init(b, target, optimize).addTo(mod);
     for ([_][]const u8{
         "wayland-client",
@@ -144,6 +146,34 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     const exe = b.addExecutable(.{ .name = "zterm", .root_module = mod });
     b.installArtifact(exe);
     b.step("run", "Run zterm").dependOn(&b.addRunArtifact(exe).step);
+
+    const font_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/font.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    font_test_mod.addImport("c", c_mod);
+    font_test_mod.addImport("render", Shared.init(b, target, .safe).render);
+    for ([_][]const u8{ "freetype", "fontconfig", "harfbuzz" }) |lib| {
+        font_test_mod.linkSystemLibrary(lib, .{});
+    }
+    const font_tests = b.addTest(.{ .name = "test-linux-font", .root_module = font_test_mod });
+    test_step.dependOn(&b.addRunArtifact(font_tests).step);
+
+    const shm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/shm.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    const safe_shared = Shared.init(b, target, .safe);
+    shm_test_mod.addImport("c", c_mod);
+    shm_test_mod.addImport("core", safe_shared.core);
+    shm_test_mod.addImport("render", safe_shared.render);
+    shm_test_mod.linkSystemLibrary("wayland-client", .{});
+    const shm_tests = b.addTest(.{ .name = "test-linux-shm", .root_module = shm_test_mod });
+    test_step.dependOn(&b.addRunArtifact(shm_tests).step);
 }
 
 fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {

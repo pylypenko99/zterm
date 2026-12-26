@@ -28,7 +28,7 @@ pub const HitResult = union(enum) {
     pane: PaneId,
 };
 
-const Node = union(enum) {
+pub const Node = union(enum) {
     leaf: PaneId,
     split: struct {
         dir: SplitDir,
@@ -37,7 +37,7 @@ const Node = union(enum) {
         b: *Node,
     },
 
-    fn destroy(n: *Node, gpa: std.mem.Allocator) void {
+    pub fn destroy(n: *Node, gpa: std.mem.Allocator) void {
         switch (n.*) {
             .leaf => {},
             .split => |s| {
@@ -304,6 +304,13 @@ pub const Workspace = struct {
         }
         if (best_id) |bid| tab.active_pane = bid;
         return best_id;
+    }
+
+    pub fn replaceTabs(ws: *Workspace, new_tabs: []Tab, active_tab: usize) void {
+        for (ws.tabs.items) |*t| t.deinit(ws.gpa);
+        ws.tabs.clearRetainingCapacity();
+        ws.tabs.appendSlice(ws.gpa, new_tabs) catch return;
+        ws.active_tab = if (ws.tabs.items.len > 0) @min(active_tab, ws.tabs.items.len - 1) else 0;
     }
 
     pub fn hitTest(ws: *const Workspace, px: i32, py: i32, viewport: Rect, tab_bar_h: i32, gap: i32) HitResult {

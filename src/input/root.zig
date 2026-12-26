@@ -121,6 +121,8 @@ pub const Action = union(enum) {
     maximize,
     minimize,
     new_window,
+    save_session,
+    restore_session,
     quit,
     chars: []const u8,
     command: []const []const u8,
@@ -203,6 +205,8 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "Minimize", .minimize },
     .{ "CreateNewWindow", .new_window },
     .{ "SpawnNewInstance", .new_window },
+    .{ "SaveSession", .save_session },
+    .{ "RestoreSession", .restore_session },
     .{ "Quit", .quit },
 });
 

@@ -27,6 +27,7 @@ pub const Hints = struct {
     ips: bool = true,
     uuids: bool = true,
     alphabet: []const u8 = core.url.hint_labels,
+    rules: []const core.hints.CustomRule = &.{},
 };
 
 pub const Search = struct {
@@ -139,6 +140,7 @@ pub const Renderer = struct {
     enabled: bool = true,
     backend: RendererMode = .shm,
     row_cache: bool = true,
+    gamma_blending: bool = false,
     frame_coalesce_lower_us: u32 = 500,
     frame_coalesce_upper_us: u32 = 8000,
 };
@@ -220,7 +222,7 @@ fn clampNum(comptime T: type, v: toml.Value, path: []const u8, min: f64, max: f6
 }
 
 /// Parses `[modules]` (optional `preset = "full" | "minimal"`) and all `[modules.<name>]` tables.
-pub fn parseFromToml(v: toml.Value, base: Modules) Modules {
+pub fn parseFromToml(arena: std.mem.Allocator, v: toml.Value, base: Modules) Modules {
     var m = base;
     if (v.str("modules.preset")) |ps| {
         if (std.mem.eql(u8, ps, "minimal")) m = Modules.minimal() else if (std.mem.eql(u8, ps, "full")) m = .{};
@@ -250,6 +252,31 @@ pub fn parseFromToml(v: toml.Value, base: Modules) Modules {
         if (sv.str("alphabet")) |s| if (s.len > 0) {
             m.hints.alphabet = s;
         };
+        const raw_rules = sv.list("rules");
+        if (raw_rules.len > 0) {
+            var rules: std.ArrayList(core.hints.CustomRule) = .empty;
+            for (raw_rules) |rv| {
+                const re = rv.str("regex") orelse continue;
+                if (re.len == 0) continue;
+                const act_s = rv.str("action") orelse "copy";
+                const act: core.hints.RuleAction = std.meta.stringToEnum(core.hints.RuleAction, act_s) orelse .copy;
+                var cmd_items: []const []const u8 = &.{};
+                if (rv.get("command")) |cv| {
+                    var clist: std.ArrayList([]const u8) = .empty;
+                    if (cv == .string) {
+                        clist.append(arena, cv.string) catch {};
+                    } else if (cv.str("program")) |prog| {
+                        clist.append(arena, prog) catch {};
+                        for (cv.list("args")) |a| {
+                            if (a == .string) clist.append(arena, a.string) catch {};
+                        }
+                    }
+                    cmd_items = clist.items;
+                }
+                rules.append(arena, .{ .regex = re, .action = act, .command = cmd_items }) catch {};
+            }
+            m.hints.rules = rules.items;
+        }
     }
     if (v.get("modules.search")) |sv| {
         if (sv.boolAt("regex")) |b| m.search.regex = b;
@@ -322,6 +349,7 @@ pub fn parseFromToml(v: toml.Value, base: Modules) Modules {
             m.renderer.backend = e;
         };
         if (sv.boolAt("row_cache")) |b| m.renderer.row_cache = b;
+        if (sv.boolAt("gamma_blending")) |b| m.renderer.gamma_blending = b;
         if (clampNum(u32, sv, "frame_coalesce_lower_us", 0, 100_000)) |n| m.renderer.frame_coalesce_lower_us = n;
         if (clampNum(u32, sv, "frame_coalesce_upper_us", 0, 100_000)) |n| m.renderer.frame_coalesce_upper_us = n;
     }

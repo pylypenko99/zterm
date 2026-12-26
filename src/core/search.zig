@@ -218,16 +218,69 @@ fn findLiteral(haystack: []const u8, needle: []const u8, case_sensitive: bool) ?
     return null;
 }
 
-fn matchAtomByte(text: []const u8, pos: usize, atom: u8, any: bool, case_sensitive: bool) ?usize {
+const Atom = union(enum) {
+    any,
+    byte: u8,
+    class: struct { body: []const u8, negated: bool },
+    shorthand: u8,
+};
+
+fn matchAtom(text: []const u8, pos: usize, atom: Atom, case_sensitive: bool) ?usize {
     if (pos >= text.len) return null;
-    if (any) {
-        const len = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
-        return @min(pos + len, text.len);
-    }
-    return if (eqByte(text[pos], atom, case_sensitive)) pos + 1 else null;
+    const b = text[pos];
+    return switch (atom) {
+        .any => blk: {
+            const len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            break :blk @min(pos + len, text.len);
+        },
+        .byte => |target| if (eqByte(b, target, case_sensitive)) pos + 1 else null,
+        .shorthand => |kind| blk: {
+            const ok = switch (kind) {
+                'd' => std.ascii.isDigit(b),
+                'D' => !std.ascii.isDigit(b),
+                'w' => std.ascii.isAlphanumeric(b) or b == '_',
+                'W' => !(std.ascii.isAlphanumeric(b) or b == '_'),
+                's' => std.ascii.isWhitespace(b),
+                'S' => !std.ascii.isWhitespace(b),
+                else => eqByte(b, kind, case_sensitive),
+            };
+            break :blk if (ok) pos + 1 else null;
+        },
+        .class => |cl| blk: {
+            var matched = false;
+            var i: usize = 0;
+            const body = cl.body;
+            while (i < body.len) {
+                var lo = body[i];
+                if (lo == '\\' and i + 1 < body.len) {
+                    lo = body[i + 1];
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if (i + 1 < body.len and body[i] == '-') {
+                    var hi = body[i + 1];
+                    if (hi == '\\' and i + 2 < body.len) {
+                        hi = body[i + 2];
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    const cb = if (case_sensitive) b else std.ascii.toLower(b);
+                    const clo = if (case_sensitive) lo else std.ascii.toLower(lo);
+                    const chi = if (case_sensitive) hi else std.ascii.toLower(hi);
+                    if (cb >= clo and cb <= chi) matched = true;
+                } else {
+                    if (eqByte(b, lo, case_sensitive)) matched = true;
+                }
+            }
+            const ok = if (cl.negated) !matched else matched;
+            break :blk if (ok) pos + 1 else null;
+        },
+    };
 }
 
-fn matchRegexAt(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool) ?usize {
+pub fn matchRegexAt(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool) ?usize {
     var p = pat;
     if (p.len > 0 and p[0] == '^') {
         if (pos != 0) return null;
@@ -241,14 +294,36 @@ fn matchHere(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool
     if (pat.len == 1 and pat[0] == '$') {
         return if (pos == text.len) pos else null;
     }
-    var atom: u8 = pat[0];
-    var any = false;
+    var atom: Atom = .{ .byte = pat[0] };
     var rest_idx: usize = 1;
     if (pat[0] == '\\' and pat.len >= 2) {
-        atom = pat[1];
+        const esc = pat[1];
+        atom = switch (esc) {
+            'd', 'D', 'w', 'W', 's', 'S' => .{ .shorthand = esc },
+            else => .{ .byte = esc },
+        };
         rest_idx = 2;
     } else if (pat[0] == '.') {
-        any = true;
+        atom = .any;
+    } else if (pat[0] == '[') {
+        var j: usize = 1;
+        var negated = false;
+        if (j < pat.len and pat[j] == '^') {
+            negated = true;
+            j += 1;
+        }
+        const body_start = j;
+        while (j < pat.len) : (j += 1) {
+            if (pat[j] == '\\' and j + 1 < pat.len) {
+                j += 1;
+                continue;
+            }
+            if (pat[j] == ']' and j > body_start) break;
+        }
+        if (j < pat.len and pat[j] == ']') {
+            atom = .{ .class = .{ .body = pat[body_start..j], .negated = negated } };
+            rest_idx = j + 1;
+        }
     }
 
     if (rest_idx < pat.len) {
@@ -256,7 +331,7 @@ fn matchHere(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool
         if (q == '*' or q == '+' or q == '?') {
             const after = pat[rest_idx + 1 ..];
             if (q == '?') {
-                if (matchAtomByte(text, pos, atom, any, case_sensitive)) |next_pos| {
+                if (matchAtom(text, pos, atom, case_sensitive)) |next_pos| {
                     if (matchHere(text, next_pos, after, case_sensitive)) |end| return end;
                 }
                 return matchHere(text, pos, after, case_sensitive);
@@ -269,7 +344,7 @@ fn matchHere(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool
                 count += 1;
             }
             while (count < ends.len) {
-                const next_pos = matchAtomByte(text, cur, atom, any, case_sensitive) orelse break;
+                const next_pos = matchAtom(text, cur, atom, case_sensitive) orelse break;
                 cur = next_pos;
                 ends[count] = cur;
                 count += 1;
@@ -283,7 +358,7 @@ fn matchHere(text: []const u8, pos: usize, pat: []const u8, case_sensitive: bool
         }
     }
 
-    const next_pos = matchAtomByte(text, pos, atom, any, case_sensitive) orelse return null;
+    const next_pos = matchAtom(text, pos, atom, case_sensitive) orelse return null;
     return matchHere(text, next_pos, pat[rest_idx..], case_sensitive);
 }
 
@@ -323,4 +398,11 @@ test "smart-case literal and regex search" {
     s.update(gpa, &t.main, 3);
     try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
     try std.testing.expectEqual(Match{ .row = 3, .start_x = 7, .end_x = 11 }, s.matches.items[0]);
+
+    // Character classes, negation, and shorthand escapes (\d, \w, \s)
+    try std.testing.expectEqual(@as(?usize, 8), matchRegexAt("JIRA-123 ok", 0, "[A-Z]+-[0-9]+", true));
+    try std.testing.expectEqual(@as(?usize, 5), matchRegexAt("hello world", 0, "[^ \t]+", true));
+    try std.testing.expectEqual(@as(?usize, 3), matchRegexAt("429 done", 0, "\\d+", true));
+    try std.testing.expectEqual(@as(?usize, 7), matchRegexAt("foo_bar!", 0, "\\w+", true));
+    try std.testing.expectEqual(@as(?usize, null), matchRegexAt("abc", 0, "\\d+", true));
 }

@@ -41,6 +41,8 @@ pub const entries = [_]Entry{
     .{ .label = "Toggle Fullscreen", .shortcut = "Alt+Enter", .action = .fullscreen },
     .{ .label = "Clear Scrollback History", .shortcut = "", .action = .clear_history },
     .{ .label = "Reload Configuration", .shortcut = "", .action = .reload_config },
+    .{ .label = "Save Session", .shortcut = "", .action = .save_session },
+    .{ .label = "Restore Session", .shortcut = "", .action = .restore_session },
     .{ .label = "New Window", .shortcut = "", .action = .new_window },
     .{ .label = "Quit", .shortcut = "", .action = .quit },
 };

@@ -3,12 +3,20 @@
 const std = @import("std");
 const Terminal = @import("terminal.zig").Terminal;
 const url = @import("url.zig");
+const search = @import("search.zig");
 
 pub const Span = url.Span;
 pub const hint_labels = url.hint_labels;
 
-pub const Kind = enum(u8) { url, path, git_sha, ip, uuid };
+pub const Kind = enum(u8) { url, path, git_sha, ip, uuid, custom };
 pub const Filter = enum(u8) { urls_only, all };
+pub const RuleAction = enum(u8) { copy, open, command };
+
+pub const CustomRule = struct {
+    regex: []const u8,
+    action: RuleAction = .copy,
+    command: []const []const u8 = &.{},
+};
 
 pub const Options = struct {
     urls: bool = true,
@@ -17,6 +25,7 @@ pub const Options = struct {
     ips: bool = true,
     uuids: bool = true,
     alphabet: []const u8 = hint_labels,
+    rules: []const CustomRule = &.{},
 };
 
 pub const Hit = struct {
@@ -24,6 +33,8 @@ pub const Hit = struct {
     span: Span,
     kind: Kind,
     text: []u8,
+    action: RuleAction = .copy,
+    command: []const []const u8 = &.{},
 };
 
 pub fn clearHits(gpa: std.mem.Allocator, list: *std.ArrayList(Hit)) void {
@@ -37,6 +48,8 @@ const Candidate = struct {
     span: Span,
     kind: Kind,
     owned_text: ?[]u8 = null,
+    action: RuleAction = .copy,
+    command: []const []const u8 = &.{},
 };
 
 fn isHex(b: u8) bool {
@@ -331,6 +344,29 @@ pub fn collectWithOptions(
             }
         }
 
+        // 2b. Custom regex rules (high priority, before generic paths/SHAs)
+        for (opts.rules) |rule| {
+            if (rule.regex.len == 0) continue;
+            var i: usize = 0;
+            while (i < s.len) {
+                if (search.matchRegexAt(s, i, rule.regex, true)) |e| {
+                    if (e > i and !overlaps(cands.items, i, e)) {
+                        try cands.append(gpa, .{
+                            .start = i,
+                            .end = e,
+                            .span = .{ .start = ll.map.items[i], .end = ll.map.items[e - 1] },
+                            .kind = .custom,
+                            .action = rule.action,
+                            .command = rule.command,
+                        });
+                        i = e;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+
         // 3. UUIDs
         if (opts.uuids) {
             var i: usize = 0;
@@ -402,6 +438,8 @@ pub fn collectWithOptions(
                 .span = c.span,
                 .kind = c.kind,
                 .text = txt,
+                .action = c.action,
+                .command = c.command,
             });
         }
 
@@ -452,4 +490,37 @@ test "hints detect URLs, paths, git SHAs, IPs, and UUIDs without overlaps" {
     try std.testing.expect(hasKindText(hits.items, .ip, "::1"));
     try std.testing.expect(hasKindText(hits.items, .ip, "fe80::1"));
     try std.testing.expect(hasKindText(hits.items, .uuid, "550e8400-e29b-41d4-a716-446655440000"));
+}
+
+test "hints support custom regex rules with copy, open, and command actions" {
+    const gpa = std.testing.allocator;
+    const Parser = @import("parser.zig").Parser;
+    var t = try Terminal.init(gpa, 80, 4, 10);
+    defer t.deinit();
+    var p: Parser = .{ .gpa = gpa };
+    defer p.deinit();
+
+    p.feed(&t, "ticket JIRA-420 bug BUG-17 pr PR#99");
+
+    const open_cmd = [_][]const u8{ "my-tool", "{}" };
+    const rules = [_]CustomRule{
+        .{ .regex = "JIRA-[0-9]+", .action = .copy },
+        .{ .regex = "BUG-[0-9]+", .action = .open },
+        .{ .regex = "PR#\\d+", .action = .command, .command = &open_cmd },
+    };
+
+    var hits: std.ArrayList(Hit) = .empty;
+    defer hits.deinit(gpa);
+    defer clearHits(gpa, &hits);
+
+    try collectWithOptions(gpa, &t, 0, 4, .all, .{ .rules = &rules }, &hits);
+    try std.testing.expectEqual(@as(usize, 3), hits.items.len);
+    try std.testing.expectEqual(Kind.custom, hits.items[0].kind);
+    try std.testing.expectEqualStrings("JIRA-420", hits.items[0].text);
+    try std.testing.expectEqual(RuleAction.copy, hits.items[0].action);
+    try std.testing.expectEqualStrings("BUG-17", hits.items[1].text);
+    try std.testing.expectEqual(RuleAction.open, hits.items[1].action);
+    try std.testing.expectEqualStrings("PR#99", hits.items[2].text);
+    try std.testing.expectEqual(RuleAction.command, hits.items[2].action);
+    try std.testing.expectEqual(@as(usize, 2), hits.items[2].command.len);
 }
