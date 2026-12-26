@@ -431,7 +431,8 @@ pub const WaylandApp = struct {
             var rest = if (argv.len > 1) argv[1..] else &.{};
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
             const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
-            _ = app.createWindow(wargv, app.base_cfg.cwd, null, -1) catch return server.sendMsgReply(fd, false, "spawn failed");
+            const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1) catch return server.sendMsgReply(fd, false, "spawn failed");
+            w.runs_command = rest.len > 0;
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "reload-config")) {
             app.reloadConfig();
@@ -563,9 +564,9 @@ pub const WaylandApp = struct {
                         }
                         break :blk app.base_cfg.shell;
                     } else app.base_cfg.shell;
-                    _ = app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd) catch {
-                        server.sendExit(cfd, 1);
-                    };
+                    if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd)) |w| {
+                        w.runs_command = sp.argv.len > 0;
+                    } else |_| server.sendExit(cfd, 1);
                 },
                 .msg => |m| app.handleMsg(cfd, m.argv),
             }
@@ -590,7 +591,7 @@ pub const WaylandApp = struct {
                     pi += 1;
                 }
                 if (w.should_close or w.panes.items.len == 0) {
-                    if (w.cfg.save_session and w.panes.items.len > 0) {
+                    if (appmod.session.shouldAutosave(w.cfg.save_session, w.runs_command, w.panes.items.len)) {
                         if (w.saveSession(null)) |sp| app.gpa.free(sp) else |_| {}
                     }
                     if (app.focused_win == w) app.focused_win = null;

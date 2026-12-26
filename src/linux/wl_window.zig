@@ -158,6 +158,9 @@ pub const Window = struct {
     fullscreen: bool = false,
     maximized: bool = false,
 
+    /// Opened to run a given command, so it does not take part in session autosave.
+    runs_command: bool = false,
+
     // Visual bell flash
     bell_until_ms: u64 = 0,
 

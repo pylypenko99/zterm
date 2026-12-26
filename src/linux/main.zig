@@ -1,5 +1,6 @@
 //! Linux entry point: standalone Wayland terminal, `--server` daemon, `--client`, or `msg` IPC.
 const std = @import("std");
+const appmod = @import("app");
 const config = @import("config");
 const core = @import("core");
 const server = @import("server.zig");
@@ -272,7 +273,12 @@ pub fn main(init: std.process.Init) !void {
     if (!opts.server_mode) {
         const argv: []const []const u8 = if (cmd.items.len > 0) cmd.items else cfg.shell;
         const win = try app.createWindow(argv, cfg.cwd, null, -1);
-        if (opts.restore_session or cfg.save_session) {
+        const has_command = cmd.items.len > 0;
+        win.runs_command = has_command;
+        if (opts.restore_session and has_command) {
+            std.debug.print("zterm: --restore-session is ignored when a command is given\n", .{});
+        }
+        if (appmod.session.shouldRestore(opts.restore_session, cfg.save_session, has_command)) {
             win.restoreSession(opts.session_path) catch {};
         }
     }

@@ -44,6 +44,33 @@ pub const SavedSession = struct {
     }
 };
 
+/// Whether a new window loads the saved session. A window opened to run a command never does:
+/// restoring replaces its pane, so the command would be lost.
+pub fn shouldRestore(requested: bool, auto: bool, has_command: bool) bool {
+    return (requested or auto) and !has_command;
+}
+
+/// Whether closing a window saves its session. A window opened to run a command must not
+/// overwrite the session of the user's main window.
+pub fn shouldAutosave(auto: bool, has_command: bool, panes: usize) bool {
+    return auto and !has_command and panes > 0;
+}
+
+test "a window that runs a command neither restores nor overwrites the session" {
+    const expect = std.testing.expect;
+    // zterm -e cmd, with save_session = true or --restore-session
+    try expect(!shouldRestore(false, true, true));
+    try expect(!shouldRestore(true, false, true));
+    try expect(!shouldAutosave(true, true, 1));
+    // Plain zterm
+    try expect(shouldRestore(false, true, false));
+    try expect(shouldRestore(true, false, false));
+    try expect(!shouldRestore(false, false, false));
+    try expect(shouldAutosave(true, false, 1));
+    try expect(!shouldAutosave(true, false, 0));
+    try expect(!shouldAutosave(false, false, 1));
+}
+
 pub const GetCwdFn = *const fn (ctx: ?*anyopaque, pane_id: mux.PaneId, gpa: std.mem.Allocator) ?[]u8;
 
 fn writeEscaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
