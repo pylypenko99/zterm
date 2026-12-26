@@ -128,8 +128,9 @@ pub const Terminal = struct {
     modes: Modes = .{},
     tabs: []bool,
     extras: cell.Extras = .{},
-    links: std.ArrayList([]u8) = .empty,
+    links: std.ArrayList(?[]u8) = .empty,
     link_ids: std.StringHashMapUnmanaged(u32) = .empty,
+    free_link_ids: std.ArrayList(u32) = .empty,
     colors: palette.Palette = .{},
     base_colors: palette.Palette = .{},
     palette_gen: u64 = 0,
@@ -155,6 +156,9 @@ pub const Terminal = struct {
     win_h: u32 = 384,
     last_cp: u21 = 0,
 
+    const link_gc_threshold: usize = 2048;
+    const link_hard_cap: usize = 16384;
+
     pub fn init(gpa: std.mem.Allocator, cols: usize, lines: usize, history: usize) !Terminal {
         var main = try grid.Grid.init(gpa, cols, lines, history);
         errdefer main.deinit();
@@ -171,8 +175,9 @@ pub const Terminal = struct {
         t.alt.deinit();
         gpa.free(t.tabs);
         t.extras.deinit(gpa);
-        for (t.links.items) |l| gpa.free(l);
+        for (t.links.items) |maybe_l| if (maybe_l) |l| gpa.free(l);
         t.links.deinit(gpa);
+        t.free_link_ids.deinit(gpa);
         t.link_ids.deinit(gpa);
         for (t.title_stack.items) |s| gpa.free(s);
         t.title_stack.deinit(gpa);
@@ -194,7 +199,8 @@ pub const Terminal = struct {
     }
 
     pub fn linkUri(t: *const Terminal, id: u32) ?[]const u8 {
-        return if (id == 0) null else t.links.items[id - 1];
+        if (id == 0 or id > t.links.items.len) return null;
+        return t.links.items[id - 1];
     }
 
     pub fn resize(t: *Terminal, cols: usize, lines: usize) !void {
@@ -1353,9 +1359,65 @@ pub const Terminal = struct {
         t.events.colors = true;
     }
 
+    fn collectDeadLinks(t: *Terminal) void {
+        const nlinks = t.links.items.len;
+        if (nlinks == 0) return;
+        const nextras = t.extras.list.items.len;
+        const used_links = t.gpa.alloc(bool, nlinks) catch return;
+        defer t.gpa.free(used_links);
+        @memset(used_links, false);
+        const used_extras = t.gpa.alloc(bool, nextras) catch return;
+        defer t.gpa.free(used_extras);
+        @memset(used_extras, false);
+
+        for ([_]*const grid.Grid{ &t.main, &t.alt }) |g| {
+            for (0..g.len) |ri| {
+                const row = g.abs(ri);
+                const end = @min(row.used, row.cells.len);
+                for (row.cells[0..end]) |c| {
+                    if (c.extra != 0 and c.extra <= nextras) {
+                        used_extras[c.extra - 1] = true;
+                    }
+                }
+            }
+        }
+        for (used_extras, 0..) |marked, ei| {
+            if (!marked) continue;
+            const lid = t.extras.list.items[ei].link;
+            if (lid != 0 and lid <= nlinks) used_links[lid - 1] = true;
+        }
+        for ([_]u32{ t.cur.extra.link, t.saved[0].extra.link, t.saved[1].extra.link }) |lid| {
+            if (lid != 0 and lid <= nlinks) used_links[lid - 1] = true;
+        }
+
+        for (t.links.items, 0..) |*slot, li| {
+            if (used_links[li]) continue;
+            if (slot.*) |url| {
+                _ = t.link_ids.remove(url);
+                t.gpa.free(url);
+                slot.* = null;
+                t.free_link_ids.append(t.gpa, @intCast(li + 1)) catch {};
+            }
+        }
+    }
+
     fn internLink(t: *Terminal, uri: []const u8) u32 {
         if (uri.len == 0 or uri.len > 8192) return 0;
         if (t.link_ids.get(uri)) |id| return id;
+        if (t.free_link_ids.items.len == 0 and t.links.items.len >= link_gc_threshold) {
+            t.collectDeadLinks();
+        }
+        if (t.free_link_ids.items.len > 0) {
+            const id = t.free_link_ids.pop().?;
+            const own = t.gpa.dupe(u8, uri) catch {
+                t.free_link_ids.append(t.gpa, id) catch {};
+                return 0;
+            };
+            t.links.items[id - 1] = own;
+            t.link_ids.put(t.gpa, own, id) catch {};
+            return id;
+        }
+        if (t.links.items.len >= link_hard_cap) return 0;
         const own = t.gpa.dupe(u8, uri) catch return 0;
         t.links.append(t.gpa, own) catch {
             t.gpa.free(own);

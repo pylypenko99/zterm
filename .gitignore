@@ -7,5 +7,6 @@ aur/*.pkg.tar.*
 bench-results/history.jsonl
 bench-results/latest.json
 bench-results/run-*.json
+bench-results/soak-*
 __pycache__/
 

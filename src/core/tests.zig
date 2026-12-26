@@ -743,6 +743,25 @@ test "parser collapses repeated CR before LF identically to CRLF" {
     try std.testing.expectEqual(@as(usize, 1), c.t.cur.pos.y);
 }
 
+test "OSC 8 hyperlink table reclaims evicted links and bounds memory" {
+    var f = try Fixture.init(80, 10, 50);
+    defer f.deinit();
+    var buf: [160]u8 = undefined;
+    for (0..4000) |i| {
+        const s = try std.fmt.bufPrint(&buf, "\x1b]8;;https://example.com/log/{d}\x1b\\link{d}\x1b]8;;\x1b\\\r\n", .{ i, i });
+        f.feed(s);
+        if (i == 2048) {
+            try std.testing.expect(f.t.link_ids.count() < 128);
+        }
+    }
+    const last_row = f.t.main.row(8);
+    const lid = f.t.extras.get(last_row.cells[0].extra).link;
+    try std.testing.expect(lid != 0);
+    try std.testing.expectEqualStrings("https://example.com/log/3999", f.t.linkUri(lid).?);
+    try std.testing.expect(f.t.links.items.len <= 2048);
+    try std.testing.expectEqual(f.t.links.items.len, f.t.link_ids.count() + f.t.free_link_ids.items.len);
+}
+
 test {
     _ = @import("toml.zig");
     _ = @import("graphics.zig");

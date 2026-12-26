@@ -48,8 +48,9 @@ jobs:
       - name: Validate desktop entry and shell scripts
         run: |
           desktop-file-validate extra/zterm.desktop
-          bash -n extra/completions/zterm.bash scripts/bench-vs-foot.sh scripts/bench-latency.sh scripts/bench-startup.sh scripts/bench-power.sh scripts/bench-regression.sh
+          bash -n extra/completions/zterm.bash scripts/bench-vs-foot.sh scripts/bench-latency.sh scripts/bench-startup.sh scripts/bench-power.sh scripts/bench-regression.sh scripts/soak-test.sh
           python3 scripts/test-bench-regression.py
+          python3 scripts/test-soak-test.py
 
   windows:
     runs-on: windows-latest

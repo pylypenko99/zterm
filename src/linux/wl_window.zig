@@ -793,6 +793,14 @@ pub const Window = struct {
             spec.bold_italic = null;
         }
         if (Font.acquireSpec(&w.app.font_cache, spec, clamped * 96.0 / 72.0 * scale, w.cfg.modules.ligatures.enabled, w.cfg.modules.color_emoji.enabled)) |nf| {
+            const same_fam = if (w.active_font_family) |af| std.mem.eql(u8, af, fam) else false;
+            if (nf.shared == w.font.shared and nf.ligatures == w.font.ligatures and nf.color_emoji == w.font.color_emoji and same_fam and w.active_font_size == clamped) {
+                var dup = nf;
+                dup.deinit();
+                w.renderer.cache_valid = false;
+                w.scheduleRender();
+                return;
+            }
             w.font.deinit();
             w.font = nf;
             ap.state.font_size = clamped;
@@ -926,12 +934,25 @@ pub const Window = struct {
         w.drag_tab = null;
     }
 
+    fn discardSpawnedPane(w: *Window, p: *Pane) void {
+        for (w.panes.items, 0..) |item, idx| {
+            if (item == p) {
+                _ = w.panes.swapRemove(idx);
+                break;
+            }
+        }
+        _ = p.destroy();
+    }
+
     pub fn newTab(w: *Window, argv: ?[]const []const u8) void {
         w.clearDrags();
         const cmd = argv orelse w.cfg.shell;
         const ap = w.activePane();
         const p = w.spawnPane(cmd, w.cfg.cwd, null, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
-        w.workspace.newTab(p.id) catch return;
+        w.workspace.newTab(p.id) catch {
+            w.discardSpawnedPane(p);
+            return;
+        };
         w.syncFontForActivePane();
         w.relayout();
     }
@@ -942,7 +963,10 @@ pub const Window = struct {
         const cwd = prof.cwd orelse w.cfg.cwd;
         const ap = w.activePane();
         const p = w.spawnPaneWithProfileEnv(cmd, cwd, null, prof.env, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
-        w.workspace.newTab(p.id) catch return;
+        w.workspace.newTab(p.id) catch {
+            w.discardSpawnedPane(p);
+            return;
+        };
         w.applyProfileToPane(p, prof, w.workspace.active_tab);
         w.syncFontForActivePane();
         w.relayout();
@@ -954,7 +978,10 @@ pub const Window = struct {
         const cols = if (dir == .horizontal) @max(2, ap.state.term.main.cols / 2) else ap.state.term.main.cols;
         const lines = if (dir == .vertical) @max(1, ap.state.term.main.lines / 2) else ap.state.term.main.lines;
         const p = w.spawnPane(w.cfg.shell, w.cfg.cwd, null, cols, lines) catch return;
-        w.workspace.split(dir, p.id) catch return;
+        w.workspace.split(dir, p.id) catch {
+            w.discardSpawnedPane(p);
+            return;
+        };
         w.relayout();
     }
 
