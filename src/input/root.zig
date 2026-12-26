@@ -118,6 +118,9 @@ pub const Action = union(enum) {
     move_tab_right,
     toggle_pane_zoom,
     toggle_theme,
+    choose_theme,
+    new_tab_profile,
+    new_window_profile,
     reload_config,
     opacity_up,
     opacity_down,
@@ -211,6 +214,10 @@ pub const actions = std.StaticStringMap(Action).initComptime(.{
     .{ "MoveTabRight", .move_tab_right },
     .{ "TogglePaneZoom", .toggle_pane_zoom },
     .{ "ToggleTheme", .toggle_theme },
+    .{ "ChooseTheme", .choose_theme },
+    .{ "ThemePicker", .choose_theme },
+    .{ "NewTabProfile", .new_tab_profile },
+    .{ "NewWindowProfile", .new_window_profile },
     .{ "ReloadConfig", .reload_config },
     .{ "IncreaseOpacity", .opacity_up },
     .{ "DecreaseOpacity", .opacity_down },
@@ -306,6 +313,8 @@ pub const default_bindings = [_]Binding{
     .{ .key = .page_up, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_left },
     .{ .key = .page_down, .mods = .{ .alt = true, .shift = true }, .action = .move_tab_right },
     .{ .key = .char('L'), .mods = cs, .action = .toggle_theme },
+    .{ .key = .char('K'), .mods = cs, .action = .choose_theme },
+    .{ .key = .char('N'), .mods = cs, .action = .new_tab_profile },
     .{ .key = .char('Q'), .mods = cs, .action = .detach_session },
     .{ .key = .page_up, .mods = cs, .action = .opacity_up },
     .{ .key = .page_down, .mods = cs, .action = .opacity_down },
@@ -678,4 +687,8 @@ test "key names" {
     try std.testing.expectEqual(.move_tab_left, std.meta.activeTag(actions.get("MoveTabLeft").?));
     try std.testing.expectEqual(.move_tab_right, std.meta.activeTag(actions.get("MoveTabRight").?));
     try std.testing.expectEqual(.detach_session, std.meta.activeTag(actions.get("DetachSession").?));
+    try std.testing.expectEqual(.choose_theme, std.meta.activeTag(actions.get("ChooseTheme").?));
+    try std.testing.expectEqual(.choose_theme, std.meta.activeTag(actions.get("ThemePicker").?));
+    try std.testing.expectEqual(.new_tab_profile, std.meta.activeTag(actions.get("NewTabProfile").?));
+    try std.testing.expectEqual(.new_window_profile, std.meta.activeTag(actions.get("NewWindowProfile").?));
 }

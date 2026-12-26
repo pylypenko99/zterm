@@ -32,6 +32,17 @@ pub const Effects = struct {
     pipe_last_output: bool = false,
     pipe_scrollback: bool = false,
     toggle_theme: bool = false,
+    choose_theme_open: bool = false,
+    theme_preview_buf: [64]u8 = undefined,
+    theme_preview_len: usize = 0,
+    theme_apply_buf: [64]u8 = undefined,
+    theme_apply_len: usize = 0,
+    theme_revert: bool = false,
+    profile_picker_open: bool = false,
+    profile_picker_window: bool = false,
+    profile_launch_buf: [64]u8 = undefined,
+    profile_launch_len: usize = 0,
+    profile_launch_window: bool = false,
     reload_config: bool = false,
     new_tab: bool = false,
     close_pane: bool = false,
@@ -122,6 +133,37 @@ pub const Effects = struct {
         const n = @min(txt.len, e.rename_tab_buf.len);
         @memcpy(e.rename_tab_buf[0..n], txt[0..n]);
         e.rename_tab_len = n;
+    }
+
+    pub fn themePreview(e: *const Effects) ?[]const u8 {
+        return if (e.theme_preview_len > 0) e.theme_preview_buf[0..e.theme_preview_len] else null;
+    }
+
+    pub fn setThemePreview(e: *Effects, name: []const u8) void {
+        if (name.len == 0 or name.len > e.theme_preview_buf.len) return;
+        @memcpy(e.theme_preview_buf[0..name.len], name);
+        e.theme_preview_len = name.len;
+    }
+
+    pub fn themeApply(e: *const Effects) ?[]const u8 {
+        return if (e.theme_apply_len > 0) e.theme_apply_buf[0..e.theme_apply_len] else null;
+    }
+
+    pub fn setThemeApply(e: *Effects, name: []const u8) void {
+        if (name.len == 0 or name.len > e.theme_apply_buf.len) return;
+        @memcpy(e.theme_apply_buf[0..name.len], name);
+        e.theme_apply_len = name.len;
+    }
+
+    pub fn profileLaunch(e: *const Effects) ?[]const u8 {
+        return if (e.profile_launch_len > 0) e.profile_launch_buf[0..e.profile_launch_len] else null;
+    }
+
+    pub fn setProfileLaunch(e: *Effects, name: []const u8, as_window: bool) void {
+        if (name.len == 0 or name.len > e.profile_launch_buf.len) return;
+        @memcpy(e.profile_launch_buf[0..name.len], name);
+        e.profile_launch_len = name.len;
+        e.profile_launch_window = as_window;
     }
 
     pub fn writeSlice(e: *Effects) []const u8 {
@@ -223,6 +265,7 @@ pub const State = struct {
     visible_hits: std.ArrayList(core.hints.Hit) = .empty,
     render_hints: std.ArrayList(core.url.Hint) = .empty,
     palette: palette_ui.Palette = .{},
+    picker: palette_ui.Picker = .{},
     rename_tab_active: bool = false,
     rename_tab_input: std.ArrayList(u8) = .empty,
     pending_paste_active: bool = false,
@@ -284,6 +327,7 @@ pub const State = struct {
             s.vi_select = false;
         }
         if (!m.command_palette.enabled and s.palette.active) s.palette.close();
+        if (!m.command_palette.enabled and s.picker.isActive()) s.picker.close();
         if ((!m.mux.enabled or !m.mux.tabs) and s.rename_tab_active) s.closeRenameTab();
         if (!m.paste_guard.enabled and s.pending_paste_active) {
             s.pending_paste.clearRetainingCapacity();
@@ -296,6 +340,7 @@ pub const State = struct {
         s.visible_hits.deinit(s.gpa);
         s.render_hints.deinit(s.gpa);
         s.palette.deinit(s.gpa);
+        s.picker.deinit(s.gpa);
         s.rename_tab_input.deinit(s.gpa);
         s.pending_paste.deinit(s.gpa);
         s.hovered_uri.deinit(s.gpa);
@@ -745,6 +790,17 @@ pub const State = struct {
             .toggle_theme => if (s.cfg.modules.theme.enabled) {
                 out.toggle_theme = true;
             },
+            .choose_theme => if (s.cfg.modules.theme.enabled) {
+                out.choose_theme_open = true;
+            },
+            .new_tab_profile => if (s.cfg.modules.mux.enabled and s.cfg.modules.mux.tabs) {
+                out.profile_picker_open = true;
+                out.profile_picker_window = false;
+            },
+            .new_window_profile => {
+                out.profile_picker_open = true;
+                out.profile_picker_window = true;
+            },
             .reload_config => out.reload_config = true,
             .opacity_up => if (s.cfg.modules.appearance.enabled) {
                 out.opacity_delta = 0.05;
@@ -983,6 +1039,69 @@ pub const State = struct {
                 else => if (!mods.ctrl and !mods.alt and !mods.super) {
                     if (text_cp) |cp| s.palette.pushChar(s.gpa, cp);
                 },
+            }
+            s.overlay_gen +%= 1;
+            out.redraw = true;
+            return;
+        }
+
+        if (s.picker.isActive()) {
+            if (kind == .release) return;
+            const mode = s.picker.mode;
+            var changed = false;
+            switch (key) {
+                .escape => {
+                    if (mode == .theme) out.theme_revert = true;
+                    s.picker.close();
+                },
+                .enter => {
+                    if (s.picker.selectedId()) |id| {
+                        switch (mode) {
+                            .theme => out.setThemeApply(id),
+                            .profile_tab => out.setProfileLaunch(id, mods.shift),
+                            .profile_window => out.setProfileLaunch(id, true),
+                            .none => {},
+                        }
+                    } else if (mode == .theme) {
+                        out.theme_revert = true;
+                    }
+                    s.picker.close();
+                },
+                .up => {
+                    s.picker.move(-1);
+                    changed = true;
+                },
+                .down => {
+                    s.picker.move(1);
+                    changed = true;
+                },
+                .backspace => {
+                    s.picker.popChar(s.gpa);
+                    changed = true;
+                },
+                .char('N') => if (mods.ctrl) {
+                    s.picker.move(1);
+                    changed = true;
+                } else if (text_cp) |cp| {
+                    s.picker.pushChar(s.gpa, cp);
+                    changed = true;
+                },
+                .char('P') => if (mods.ctrl) {
+                    s.picker.move(-1);
+                    changed = true;
+                } else if (text_cp) |cp| {
+                    s.picker.pushChar(s.gpa, cp);
+                    changed = true;
+                },
+                else => if (!mods.ctrl and !mods.alt and !mods.super) {
+                    if (text_cp) |cp| {
+                        s.picker.pushChar(s.gpa, cp);
+                        changed = true;
+                    }
+                },
+            }
+            if (changed and mode == .theme) {
+                if (s.picker.selectedId()) |id| out.setThemePreview(id);
             }
             s.overlay_gen +%= 1;
             out.redraw = true;
@@ -1331,6 +1450,27 @@ pub const State = struct {
                 .footer = "Up/Down select  Enter run  Esc close",
             };
             ov = &s.overlay_buf;
+        } else if (s.picker.isActive()) {
+            const prompt = std.fmt.bufPrint(&s.overlay_prompt_buf, "> {s}", .{s.picker.query.items}) catch "> ";
+            const max_items = @min(s.overlay_items_buf.len, s.cfg.modules.command_palette.max_items);
+            const vis = s.picker.fillItems(s.overlay_items_buf[0..max_items]);
+            s.overlay_buf = .{
+                .title = switch (s.picker.mode) {
+                    .theme => "Switch Theme",
+                    .profile_tab => "New Tab from Profile",
+                    .profile_window => "New Window from Profile",
+                    .none => "",
+                },
+                .prompt = prompt,
+                .items = vis,
+                .footer = switch (s.picker.mode) {
+                    .theme => "Up/Down preview  Enter apply  Esc revert",
+                    .profile_tab => "Enter tab  Shift+Enter window  Esc close",
+                    .profile_window => "Enter open window  Esc close",
+                    .none => "",
+                },
+            };
+            ov = &s.overlay_buf;
         }
 
         const bd = s.cfg.modules.boxdraw;
@@ -1665,6 +1805,60 @@ test "rename tab modal and pane resize / tab pin / reorder actions" {
     fx = .{};
     s.keyEvent(.page_down, null, .{ .alt = true, .shift = true }, .press, &fx);
     try std.testing.expectEqual(@as(i8, 1), fx.move_tab_delta);
+}
+
+test "theme picker live preview/apply/revert and profile picker Enter/Shift+Enter" {
+    const gpa = std.testing.allocator;
+    var s = try State.init(gpa, .{ .cols = 40, .lines = 10, .history = 20 });
+    defer s.deinit();
+
+    // Shortcuts open pickers
+    var fx: Effects = .{};
+    s.keyEvent(.char('K'), 'K', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(fx.choose_theme_open);
+    fx = .{};
+    s.keyEvent(.char('N'), 'N', .{ .ctrl = true, .shift = true }, .press, &fx);
+    try std.testing.expect(fx.profile_picker_open);
+    try std.testing.expect(!fx.profile_picker_window);
+
+    // Theme picker previews on Down, applies on Enter, reverts on Esc
+    s.picker.begin(gpa, .theme);
+    s.picker.addEntry(gpa, "zterm-dark", "zterm-dark", "dark");
+    s.picker.addEntry(gpa, "foot", "foot", "dark");
+    s.picker.finishOpen(gpa, "zterm-dark");
+    try std.testing.expect(s.frame(0, 0).overlay != null);
+    fx = .{};
+    s.keyEvent(.down, null, .{}, .press, &fx);
+    try std.testing.expectEqualStrings("foot", fx.themePreview().?);
+    fx = .{};
+    s.keyEvent(.enter, null, .{}, .press, &fx);
+    try std.testing.expectEqualStrings("foot", fx.themeApply().?);
+    try std.testing.expect(!s.picker.isActive());
+
+    s.picker.begin(gpa, .theme);
+    s.picker.addEntry(gpa, "nord", "nord", "dark");
+    s.picker.finishOpen(gpa, null);
+    fx = .{};
+    s.keyEvent(.escape, null, .{}, .press, &fx);
+    try std.testing.expect(fx.theme_revert);
+    try std.testing.expect(!s.picker.isActive());
+
+    // Profile tab picker: Enter -> tab, Shift+Enter -> window
+    s.picker.begin(gpa, .profile_tab);
+    s.picker.addEntry(gpa, "dev", "dev", "Dev");
+    s.picker.finishOpen(gpa, null);
+    fx = .{};
+    s.keyEvent(.enter, null, .{}, .press, &fx);
+    try std.testing.expectEqualStrings("dev", fx.profileLaunch().?);
+    try std.testing.expect(!fx.profile_launch_window);
+
+    s.picker.begin(gpa, .profile_tab);
+    s.picker.addEntry(gpa, "ssh", "ssh", "SSH");
+    s.picker.finishOpen(gpa, null);
+    fx = .{};
+    s.keyEvent(.enter, null, .{ .shift = true }, .press, &fx);
+    try std.testing.expectEqualStrings("ssh", fx.profileLaunch().?);
+    try std.testing.expect(fx.profile_launch_window);
 }
 
 test {

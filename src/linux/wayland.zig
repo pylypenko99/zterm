@@ -309,13 +309,33 @@ pub const WaylandApp = struct {
     }
 
     pub fn createWindow(app: *WaylandApp, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
+        return app.createWindowInternal(null, argv, cwd, raw_env, client_fd, session_name);
+    }
+
+    pub fn createWindowWithProfile(app: *WaylandApp, prof: *const config.Profile, argv_override: ?[]const []const u8, cwd_override: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
+        const argv = argv_override orelse prof.shell orelse app.base_cfg.shell;
+        const cwd = cwd_override orelse prof.cwd orelse app.base_cfg.cwd;
+        return app.createWindowInternal(prof, argv, cwd, raw_env, client_fd, session_name);
+    }
+
+    fn createWindowInternal(app: *WaylandApp, prof: ?*const config.Profile, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, client_fd: linux.fd_t, session_name: ?[]const u8) !*Window {
         var cfg = app.base_cfg;
         if (app.opts.cols) |v| cfg.cols = v;
         if (app.opts.lines) |v| cfg.lines = v;
         if (app.opts.history) |v| cfg.history = v;
+        if (prof) |pr| {
+            if (pr.opacity) |op| cfg.opacity = std.math.clamp(op, 0.10, 1.0);
+        }
 
-        const spec = wl_window.fontSpec(&cfg);
-        const font = try Font.acquireSpec(&app.font_cache, spec, cfg.font_size * 96.0 / 72.0, cfg.modules.ligatures.enabled, cfg.modules.color_emoji.enabled);
+        const init_pt = if (prof) |pr| (pr.font_size orelse cfg.font_size) else cfg.font_size;
+        var spec = wl_window.fontSpec(&cfg);
+        if (prof) |pr| if (pr.font_family) |ff| {
+            spec.normal = ff;
+            spec.bold = null;
+            spec.italic = null;
+            spec.bold_italic = null;
+        };
+        const font = try Font.acquireSpec(&app.font_cache, spec, init_pt * 96.0 / 72.0, cfg.modules.ligatures.enabled, cfg.modules.color_emoji.enabled);
         const width: u32 = @intCast(cfg.cols * font.cell_w + @as(usize, @intCast(@max(0, cfg.pad_x * 2))));
         const height: u32 = @intCast(cfg.lines * font.cell_h + @as(usize, @intCast(@max(0, cfg.pad_y * 2))));
 
@@ -335,6 +355,8 @@ pub const WaylandApp = struct {
             .gpa = app.gpa,
             .cfg = cfg,
             .font = font,
+            .active_font_family = app.gpa.dupe(u8, spec.normal) catch null,
+            .active_font_size = init_pt,
             .renderer = .{ .gpa = app.gpa, .gpu = gpu },
             .surface = surface,
             .xdg_surface = xdg_surface,
@@ -351,13 +373,18 @@ pub const WaylandApp = struct {
             .client_fd = client_fd,
         };
 
-        const p = try w.spawnPane(argv, cwd, raw_env, cfg.cols, cfg.lines);
+        const p = if (prof) |pr|
+            try w.spawnPaneWithProfileEnv(argv, cwd, raw_env, pr.env, cfg.cols, cfg.lines)
+        else
+            try w.spawnPane(argv, cwd, raw_env, cfg.cols, cfg.lines);
         w.workspace.show_single_tab_bar = (cfg.modules.mux.show_tab_bar == .always);
         w.workspace.tabs.items[0].root.leaf = p.id;
         w.workspace.tabs.items[0].active_pane = p.id;
+        if (prof) |pr| w.applyProfileToPane(p, pr, 0);
         p.rect = .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
 
-        try app.initWindowSurface(w, cfg.title);
+        const win_title = if (prof) |pr| (pr.title orelse cfg.title) else cfg.title;
+        try app.initWindowSurface(w, win_title);
         try app.windows.append(app.gpa, w);
         if (app.focused_win == null) app.focused_win = w;
         return w;
@@ -403,6 +430,8 @@ pub const WaylandApp = struct {
             .gpa = app.gpa,
             .cfg = cfg,
             .font = font,
+            .active_font_family = app.gpa.dupe(u8, spec.normal) catch null,
+            .active_font_size = ap_font_size,
             .renderer = .{ .gpa = app.gpa, .gpu = gpu },
             .surface = surface,
             .xdg_surface = xdg_surface,
@@ -757,12 +786,75 @@ pub const WaylandApp = struct {
                 };
             }
             return server.sendMsgReply(fd, false, "session not found");
+        } else if (std.mem.eql(u8, cmd, "themes")) {
+            var t_arena = std.heap.ArenaAllocator.init(app.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = app.io, .env = app.env };
+            const list = config.themes.listThemes(t_arena.allocator(), sys) catch return server.sendMsgReply(fd, false, "failed to list themes");
+            for (list) |t| {
+                const line = std.fmt.allocPrint(app.gpa, "{s}\t{s}\t{s}\n", .{
+                    t.name,
+                    if (t.is_dark) "dark" else "light",
+                    if (t.builtin) "builtin" else "user",
+                }) catch break;
+                defer app.gpa.free(line);
+                out.appendSlice(app.gpa, line) catch {};
+            }
+            return server.sendMsgReply(fd, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "install-theme")) {
+            if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: install-theme <path> [name]");
+            var t_arena = std.heap.ArenaAllocator.init(app.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = app.io, .env = app.env };
+            const name_ov: ?[]const u8 = if (argv.len >= 3) argv[2] else null;
+            var rep: config.validate.Report = .{};
+            defer rep.deinit(app.gpa);
+            const dst = config.themes.installTheme(app.gpa, t_arena.allocator(), sys, argv[1], name_ov, &rep) catch |err| {
+                if (!rep.ok()) {
+                    const body = rep.formatAlloc(app.gpa) catch "invalid theme";
+                    defer if (body.ptr != "invalid theme".ptr) app.gpa.free(body);
+                    return server.sendMsgReply(fd, false, body);
+                }
+                const msg = std.fmt.allocPrint(app.gpa, "install-theme failed: {t}", .{err}) catch "install-theme failed";
+                defer if (msg.ptr != "install-theme failed".ptr) app.gpa.free(msg);
+                return server.sendMsgReply(fd, false, msg);
+            };
+            return server.sendMsgReply(fd, true, dst);
+        } else if (std.mem.eql(u8, cmd, "profiles")) {
+            for (app.base_cfg.profiles) |pr| {
+                const line = std.fmt.allocPrint(app.gpa, "{s}\t{s}\t{s}\n", .{
+                    pr.name,
+                    pr.title orelse "",
+                    pr.cwd orelse "",
+                }) catch break;
+                defer app.gpa.free(line);
+                out.appendSlice(app.gpa, line) catch {};
+            }
+            return server.sendMsgReply(fd, true, out.items);
         } else if (std.mem.eql(u8, cmd, "new-window")) {
+            var prof_name: ?[]const u8 = null;
             var rest = if (argv.len > 1) argv[1..] else &.{};
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
-            const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
-            const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
-            w.runs_command = rest.len > 0;
+            while (rest.len > 0) {
+                if (std.mem.startsWith(u8, rest[0], "--profile=")) {
+                    prof_name = rest[0]["--profile=".len..];
+                    rest = rest[1..];
+                } else if (std.mem.eql(u8, rest[0], "--profile") and rest.len >= 2) {
+                    prof_name = rest[1];
+                    rest = rest[2..];
+                } else if (std.mem.eql(u8, rest[0], "--")) {
+                    rest = rest[1..];
+                    break;
+                } else break;
+            }
+            if (prof_name) |pn| {
+                const pr = app.base_cfg.findProfile(pn) orelse return server.sendMsgReply(fd, false, "unknown profile");
+                const w = app.createWindowWithProfile(pr, if (rest.len > 0) rest else null, null, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
+                w.runs_command = rest.len > 0;
+            } else {
+                const wargv: []const []const u8 = if (rest.len > 0) rest else app.base_cfg.shell;
+                const w = app.createWindow(wargv, app.base_cfg.cwd, null, -1, null) catch return server.sendMsgReply(fd, false, "spawn failed");
+                w.runs_command = rest.len > 0;
+            }
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "reload-config")) {
             if (app.reloadConfig()) return server.sendMsgReply(fd, true, "ok");
@@ -778,9 +870,26 @@ pub const WaylandApp = struct {
         const p = w.activePane();
 
         if (std.mem.eql(u8, cmd, "new-tab")) {
+            var prof_name: ?[]const u8 = null;
             var rest = if (argv.len > 1) argv[1..] else &.{};
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
-            w.newTab(if (rest.len > 0) rest else null);
+            while (rest.len > 0) {
+                if (std.mem.startsWith(u8, rest[0], "--profile=")) {
+                    prof_name = rest[0]["--profile=".len..];
+                    rest = rest[1..];
+                } else if (std.mem.eql(u8, rest[0], "--profile") and rest.len >= 2) {
+                    prof_name = rest[1];
+                    rest = rest[2..];
+                } else if (std.mem.eql(u8, rest[0], "--")) {
+                    rest = rest[1..];
+                    break;
+                } else break;
+            }
+            if (prof_name) |pn| {
+                const pr = app.base_cfg.findProfile(pn) orelse return server.sendMsgReply(fd, false, "unknown profile");
+                w.newTabWithProfile(pr, if (rest.len > 0) rest else null);
+            } else {
+                w.newTab(if (rest.len > 0) rest else null);
+            }
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "split")) {
             const dir: mux.SplitDir = if (argv.len > 1 and std.mem.eql(u8, argv[1], "vertical")) .vertical else .horizontal;
@@ -851,13 +960,24 @@ pub const WaylandApp = struct {
             w.closePane(p, true);
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "set-theme")) {
-            const want_dark = !(argv.len > 1 and std.mem.eql(u8, argv[1], "light"));
-            var tfx: appmod.Effects = .{};
-            p.lock();
-            p.state.setTheme(want_dark, &tfx);
-            p.unlock();
-            if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
-            w.scheduleRender();
+            const name = if (argv.len > 1) argv[1] else "dark";
+            if (std.mem.eql(u8, name, "dark") or std.mem.eql(u8, name, "light")) {
+                const want_dark = std.mem.eql(u8, name, "dark");
+                for (w.panes.items) |pane| {
+                    var tfx: appmod.Effects = .{};
+                    pane.lock();
+                    pane.state.setTheme(want_dark, &tfx);
+                    pane.unlock();
+                    if (tfx.write_len > 0) pane.pty.write(tfx.writeSlice());
+                }
+                w.scheduleRender();
+                return server.sendMsgReply(fd, true, "ok");
+            }
+            var t_arena = std.heap.ArenaAllocator.init(app.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = app.io, .env = app.env };
+            const entry = config.themes.resolveTheme(t_arena.allocator(), sys, name) orelse return server.sendMsgReply(fd, false, "unknown theme");
+            w.applyThemeEntry(entry, true);
             return server.sendMsgReply(fd, true, "ok");
         } else if (std.mem.eql(u8, cmd, "set-font-size")) {
             if (argv.len < 2) return server.sendMsgReply(fd, false, "usage: set-font-size <pt>");
@@ -959,7 +1079,16 @@ pub const WaylandApp = struct {
                         }
                         break :blk app.base_cfg.shell;
                     } else app.base_cfg.shell;
-                    if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
+                    if (sp.profile) |pn| {
+                        const pr = app.base_cfg.findProfile(pn) orelse {
+                            server.sendExit(cfd, 1);
+                            continue;
+                        };
+                        const argv_ov: ?[]const []const u8 = if (sp.argv.len > 0) sp.argv else null;
+                        if (app.createWindowWithProfile(pr, argv_ov, null, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
+                            w.runs_command = sp.argv.len > 0;
+                        } else |_| server.sendExit(cfd, 1);
+                    } else if (app.createWindow(argv, sp.cwd, if (sp.env.len > 0) sp.env else null, cfd, null)) |w| {
                         w.runs_command = sp.argv.len > 0;
                     } else |_| server.sendExit(cfd, 1);
                 },

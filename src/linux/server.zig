@@ -4,6 +4,7 @@ const linux = std.os.linux;
 
 pub const msg_magic: u32 = 0x5A544D31; // "ZTM1"
 pub const attach_magic: u32 = 0x5A544D32; // "ZTM2"
+pub const spawn_profile_magic: u32 = 0x5A544D33; // "ZTM3"
 
 pub fn isValidSessionName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
@@ -15,6 +16,7 @@ pub fn isValidSessionName(name: []const u8) bool {
 
 pub const ClientRequest = union(enum) {
     spawn: struct {
+        profile: ?[]u8 = null,
         cwd: ?[]u8 = null,
         argv: [][]u8 = &.{},
         env: [][]u8 = &.{},
@@ -32,6 +34,7 @@ pub const ClientRequest = union(enum) {
     pub fn deinit(r: *ClientRequest, gpa: std.mem.Allocator) void {
         switch (r.*) {
             .spawn => |sp| {
+                if (sp.profile) |p| gpa.free(p);
                 if (sp.cwd) |c| gpa.free(c);
                 for (sp.argv) |a| gpa.free(a);
                 if (sp.argv.len > 0) gpa.free(sp.argv);
@@ -194,6 +197,35 @@ pub fn recvRequest(gpa: std.mem.Allocator, fd: linux.fd_t) !ClientRequest {
         return req;
     }
 
+    if (word0 == spawn_profile_magic) {
+        const profile = try readStr(gpa, fd);
+        errdefer gpa.free(profile);
+        var hdr: [12]u8 = undefined;
+        try readExact(fd, &hdr);
+        const has_cwd = std.mem.readInt(u32, hdr[0..4], .little);
+        const argc = std.mem.readInt(u32, hdr[4..8], .little);
+        const envc = std.mem.readInt(u32, hdr[8..12], .little);
+        if (argc > 4096 or envc > 4096) return error.TooLarge;
+
+        var req: ClientRequest = .{ .spawn = .{ .profile = profile } };
+        errdefer {
+            req.spawn.profile = null;
+            req.deinit(gpa);
+        }
+        if (has_cwd != 0) req.spawn.cwd = try readStr(gpa, fd);
+        if (argc > 0) {
+            req.spawn.argv = try gpa.alloc([]u8, argc);
+            @memset(req.spawn.argv, &.{});
+            for (req.spawn.argv) |*a| a.* = try readStr(gpa, fd);
+        }
+        if (envc > 0) {
+            req.spawn.env = try gpa.alloc([]u8, envc);
+            @memset(req.spawn.env, &.{});
+            for (req.spawn.env) |*e| e.* = try readStr(gpa, fd);
+        }
+        return req;
+    }
+
     var rest: [8]u8 = undefined;
     try readExact(fd, &rest);
     const has_cwd = word0;
@@ -234,6 +266,10 @@ pub fn sendMsgReply(fd: linux.fd_t, ok: bool, body: []const u8) void {
 }
 
 pub fn runClient(gpa: std.mem.Allocator, path: []const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
+    return runClientWithProfile(gpa, path, null, argv, env);
+}
+
+pub fn runClientWithProfile(gpa: std.mem.Allocator, path: []const u8, profile: ?[]const u8, argv: []const []const u8, env: *const std.process.Environ.Map) !u8 {
     const fd_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.Socket;
     const fd: linux.fd_t = @intCast(fd_rc);
@@ -241,6 +277,13 @@ pub fn runClient(gpa: std.mem.Allocator, path: []const u8, argv: []const []const
 
     const addr = try makeAddr(path);
     if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Connect;
+
+    if (profile) |pname| {
+        var magic_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &magic_buf, spawn_profile_magic, .little);
+        try writeAll(fd, &magic_buf);
+        try writeStr(fd, pname);
+    }
 
     var cwd_buf: [4096]u8 = undefined;
     const cwd_rc = linux.getcwd(&cwd_buf, cwd_buf.len);
@@ -388,6 +431,30 @@ test "isValidSessionName and socketpair round-trips for spawn, attach, and msg" 
         defer req.deinit(gpa);
         try std.testing.expectEqual(@as(?[]u8, null), req.spawn.cwd);
         try std.testing.expectEqualStrings("htop", req.spawn.argv[0]);
+    }
+
+    // Spawn request with profile round-trip
+    {
+        var fds: [2]linux.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+
+        var magic: [4]u8 = undefined;
+        std.mem.writeInt(u32, &magic, spawn_profile_magic, .little);
+        try writeAll(fds[0], &magic);
+        try writeStr(fds[0], "dev");
+        var hdr: [12]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], 1, .little);
+        std.mem.writeInt(u32, hdr[4..8], 0, .little);
+        std.mem.writeInt(u32, hdr[8..12], 0, .little);
+        try writeAll(fds[0], &hdr);
+        try writeStr(fds[0], "/src");
+
+        var req = try recvRequest(gpa, fds[1]);
+        defer req.deinit(gpa);
+        try std.testing.expectEqualStrings("dev", req.spawn.profile.?);
+        try std.testing.expectEqualStrings("/src", req.spawn.cwd.?);
     }
 
     // Msg request round-trip

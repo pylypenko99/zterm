@@ -303,9 +303,16 @@ threshold_sec = 10
 # Активна колірна тема: "dark" | "light".
 # За замовчуванням: "dark"
 # Прапор CLI: `--theme=dark|light` | Гаряча клавіша: Ctrl+Shift+L
-# IPC: `zterm msg set-theme light|dark`
+# Вибір / прев'ю теми наживо: Ctrl+Shift+K
+# IPC: `zterm msg set-theme light|dark|<name>` | `zterm theme list|install|remove`
 # Також керується модулем [modules.theme].
 theme = "dark"
+
+# Вбудована або користувацька схема кольорів (~/.config/zterm/themes/<name>.toml).
+# Вбудовані: zterm-dark, zterm-light, foot, catppuccin-mocha, catppuccin-latte,
+#            gruvbox-dark, nord, tokyo-night, dracula, solarized-light
+# scheme = "tokyo-night"
+# light_scheme = "catppuccin-latte"
 
 # Основні кольори темної теми
 [colors.primary]
@@ -730,3 +737,33 @@ enabled = true
 # mouse = "Right"
 # mods = "Shift"
 # action = "PasteSelection"
+
+
+# ==============================================================================
+#  13. Іменовані профілі ([profiles.<name>])
+# ==============================================================================
+#  Запуск:
+#    zterm --profile=dev | zterm --client --profile=ssh | zterm --list-profiles
+#    Ctrl+Shift+N (вкладка; Shift+Enter — нове вікно)
+#    zterm msg new-tab --profile=admin | zterm msg new-window --profile=dev
+#
+# [profiles.dev]
+# working_directory = "~/Projects"
+# title = "Dev"
+# theme = "tokyo-night"
+# opacity = 0.96
+# [profiles.dev.font]
+# family = "monospace"
+# size = 12.0
+# [profiles.dev.env]
+# EDITOR = "nvim"
+#
+# [profiles.ssh]
+# title = "SSH"
+# theme = "nord"
+# shell = { program = "ssh", args = ["user@host"] }
+#
+# [profiles.admin]
+# title = "Admin"
+# theme = "gruvbox-dark"
+# shell = { program = "sudo", args = ["-i"] }

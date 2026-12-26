@@ -172,7 +172,9 @@ blur = true
 
 ```toml
 [colors]
-theme = "dark"   # "dark" | "light"
+theme = "dark"            # "dark" | "light"
+scheme = "zterm-dark"     # вбудована або користувацька тема (~/.config/zterm/themes/<name>.toml)
+light_scheme = "zterm-light"
 
 [colors.primary]
 foreground = "#d8d8d8"
@@ -243,6 +245,37 @@ background = "#f7f7f7"
 ```
 
 Також підтримуються `[[colors.indexed_colors]]` (`index`, `color`) та формати кольорів `#rrggbb`, `#rgb`, `0xrrggbb`, `rgb:rr/gg/bb`.
+
+Вбудовані теми: `zterm-dark`, `zterm-light`, `foot`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `tokyo-night`, `dracula`, `solarized-light`.
+
+Користувацькі теми зберігаються у `~/.config/zterm/themes/*.toml` (або `%APPDATA%\zterm\themes\*.toml` на Windows) і керуються командою `zterm theme list|install <FILE> [--name=NAME]|remove <NAME>`.
+
+### `[profiles.<name>]`
+
+Іменовані профілі дозволяють швидко відкривати нові вкладки чи вікна з власними оболонкою, каталогом, заголовком, темою, шрифтом, прозорістю та змінними середовища:
+
+```toml
+[profiles.dev]
+working_directory = "~/Projects"
+title = "Dev"
+theme = "tokyo-night"
+[profiles.dev.font]
+size = 12.0
+[profiles.dev.env]
+EDITOR = "nvim"
+
+[profiles.ssh]
+title = "SSH"
+theme = "nord"
+shell = { program = "ssh", args = ["user@host"] }
+
+[profiles.admin]
+title = "Admin"
+theme = "gruvbox-dark"
+shell = { program = "sudo", args = ["-i"] }
+```
+
+Запуск: `zterm --profile=dev`, `zterm --client --profile=ssh`, `zterm --list-profiles`, `Ctrl+Shift+N` (вибір профілю у вікні; `Shift+Enter` відкриває нове вікно) або `zterm msg new-tab --profile=admin` / `zterm msg new-window --profile=dev`.
 
 ### `[bell]`, `[terminal]`, `[paste]`, `[notifications]`, `[env]`
 
@@ -323,6 +356,8 @@ preset = "full"   # "full" (усі увімкнені) | "minimal" (лише VT-
 | `Ctrl+Shift+I` | Закріпити / відкріпити вкладку (закріплені не закриваються `Ctrl+Shift+W`) |
 | `Alt+Shift+PageUp` / `Alt+Shift+PageDown` | Перемістити вкладку ліворуч / праворуч (або перетягнути мишею) |
 | `Ctrl+Shift+L` | Перемкнути тему dark / light |
+| `Ctrl+Shift+K` | Вибрати / переглянути тему наживо (`Up/Down` — прев'ю, `Enter` — застосувати, `Esc` — скасувати) |
+| `Ctrl+Shift+N` | Нова вкладка з профілю (`Shift+Enter` — нове вікно) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Збільшити / зменшити непрозорість |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Більший / менший / стандартний шрифт |
 | `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End` | Прокрутка історії |
@@ -345,7 +380,7 @@ action = "Paste"
 
 - `mods`: `Shift`, `Alt` (`Option`), `Control`, `Super` (`Command`), розділені `|`.
 - `mode`: `AppCursor`, `AppKeypad`, `Alt`, `Vi`, `Search` (префікс `~` — заперечення).
-- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `DetachSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
+- Доступні `action`: `None`, `ReceiveChar`, `Copy`, `Paste`, `ScrollPageUp`, `ScrollPageDown`, `ScrollHalfPageUp`, `ScrollHalfPageDown`, `ScrollLineUp`, `ScrollLineDown`, `ScrollToTop`, `ScrollToBottom`, `ScrollPrevPrompt`, `ScrollNextPrompt`, `ClearHistory`, `ClearSelection`, `ToggleViMode`, `SearchForward`, `SearchBackward`, `ShowUrls`, `QuickSelect`, `CommandPalette`, `CopyLastOutput`, `PipeLastOutput`, `PipeScrollback`, `NewTab`, `NewTabProfile`, `NewWindowProfile`, `ClosePane`, `NextTab`, `PrevTab`, `RenameTab`, `TogglePinTab`, `MoveTabLeft`, `MoveTabRight`, `SplitHorizontal`, `SplitVertical`, `FocusPaneLeft`, `FocusPaneRight`, `FocusPaneUp`, `FocusPaneDown`, `ResizePaneLeft`, `ResizePaneRight`, `ResizePaneUp`, `ResizePaneDown`, `TogglePaneZoom`, `ToggleTheme`, `ChooseTheme`, `ThemePicker`, `ReloadConfig`, `SaveSession`, `RestoreSession`, `DetachSession`, `IncreaseOpacity`, `DecreaseOpacity`, `ResetOpacity`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `ToggleFullscreen`, `ToggleMaximized`, `Minimize`, `CreateNewWindow`, `Quit`.
 - Також замість `action` можна вказати `chars = "..."` або `command = { program = "...", args = [...] }`.
 
 ---
@@ -374,6 +409,8 @@ zterm [опції] -e <команда> [аргументи...]
 | `--server[=<sock>]` | Запустити фоновий демон зі спільним `FontCache` |
 | `--client[=<sock>]` | Відкрити нове вікно у запущеному `--server` |
 | `--attach=<NAME>` | Підключитися до іменованої постійної сесії (або створити її); псевдонім: `--session-name=<NAME>` |
+| `--profile=<NAME>` | Запустити вікно з іменованого профілю `[profiles.<NAME>]` (працює з `--client`) |
+| `--list-profiles` | Показати налаштовані профілі й вийти |
 | `--latency-log` | Логувати затримку від клавіші до кадру (також `ZTERM_LATENCY_LOG=1`) |
 | `--session=<path>` | Власний шлях до файлу сесії |
 | `--restore-session[=<path>]` | Відновити збережену сесію при запуску (ігнорується, якщо задано команду) |
@@ -389,15 +426,18 @@ zterm msg modules
 zterm msg module ligatures off
 zterm msg module links toggle
 zterm msg tabs
-zterm msg new-window [cmd...]
-zterm msg new-tab [cmd...]
+zterm msg profiles
+zterm msg themes
+zterm msg install-theme <path> [name]
+zterm msg new-window [--profile=NAME] [cmd...]
+zterm msg new-tab [--profile=NAME] [cmd...]
 zterm msg rename-tab [title...]
 zterm msg pin-tab [on|off|toggle]
 zterm msg move-tab left|right|<index>
 zterm msg split horizontal|vertical
 zterm msg resize-pane left|right|up|down [step]
 zterm msg close-pane
-zterm msg set-theme dark|light
+zterm msg set-theme dark|light|<name>
 zterm msg set-opacity 0.82
 zterm msg set-font-size 12.5
 zterm msg send-text "ls -la\n"

@@ -24,6 +24,7 @@ fn parseRenderer(s: []const u8) ?config.RendererMode {
 const usage_text =
     \\Usage: zterm [OPTIONS] [-- COMMAND...]
     \\       zterm init-config [--force] [--config=PATH]
+    \\       zterm theme <list|install FILE [--name=NAME]|remove NAME>
     \\       zterm msg [--socket=PATH] <COMMAND> [ARGS...]
     \\
     \\Options:
@@ -48,6 +49,8 @@ const usage_text =
     \\      --client[=SOCKET]        Open a new window via running server
     \\      --attach=NAME            Attach to (or create) named persistent session
     \\      --session-name=NAME      Alias for --attach=NAME
+    \\      --profile=NAME           Launch using named [profiles.NAME]
+    \\      --list-profiles          List configured profiles and exit
     \\  -e, --                       Execute remaining arguments as command
     \\
 ;
@@ -101,6 +104,77 @@ pub fn main(init: std.process.Init) !void {
         printInitConfig(gpa, arena, sys, target, force);
     }
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "theme")) {
+        if (args.len < 3 or std.mem.eql(u8, args[2], "list")) {
+            const list = try config.themes.listThemes(arena, sys);
+            for (list) |t| {
+                const line = std.fmt.allocPrint(gpa, "{s}\t{s}\t{s}\n", .{
+                    t.name,
+                    if (t.is_dark) "dark" else "light",
+                    if (t.builtin) "builtin" else "user",
+                }) catch continue;
+                defer gpa.free(line);
+                server.writeAll(1, line) catch {};
+            }
+            return;
+        }
+        const sub = args[2];
+        if (std.mem.eql(u8, sub, "install")) {
+            if (args.len < 4) {
+                server.writeAll(2, "zterm theme install: missing file path\n") catch {};
+                std.process.exit(1);
+            }
+            const src_path = args[3];
+            var name_ov: ?[]const u8 = null;
+            var j: usize = 4;
+            while (j < args.len) : (j += 1) {
+                if (std.mem.startsWith(u8, args[j], "--name=")) {
+                    name_ov = args[j]["--name=".len..];
+                } else if (std.mem.eql(u8, args[j], "--name") and j + 1 < args.len) {
+                    j += 1;
+                    name_ov = args[j];
+                } else {
+                    const msg = std.fmt.allocPrint(gpa, "zterm theme install: unknown option: {s}\n", .{args[j]}) catch "zterm theme install: unknown option\n";
+                    server.writeAll(2, msg) catch {};
+                    std.process.exit(1);
+                }
+            }
+            var rep: config.validate.Report = .{};
+            defer rep.deinit(gpa);
+            const dst = config.themes.installTheme(gpa, arena, sys, src_path, name_ov, &rep) catch |err| {
+                if (!rep.ok()) {
+                    const body = try rep.formatAlloc(gpa);
+                    defer gpa.free(body);
+                    server.writeAll(2, body) catch {};
+                } else {
+                    const msg = std.fmt.allocPrint(gpa, "zterm theme install: {t}\n", .{err}) catch "zterm theme install failed\n";
+                    server.writeAll(2, msg) catch {};
+                }
+                std.process.exit(1);
+            };
+            const msg = std.fmt.allocPrint(gpa, "Installed theme: {s}\n", .{dst}) catch "Installed theme\n";
+            server.writeAll(1, msg) catch {};
+            return;
+        }
+        if (std.mem.eql(u8, sub, "remove")) {
+            if (args.len < 4) {
+                server.writeAll(2, "zterm theme remove: missing theme name\n") catch {};
+                std.process.exit(1);
+            }
+            const dst = config.themes.removeTheme(arena, sys, args[3]) catch |err| {
+                const msg = std.fmt.allocPrint(gpa, "zterm theme remove: {t}\n", .{err}) catch "zterm theme remove failed\n";
+                server.writeAll(2, msg) catch {};
+                std.process.exit(1);
+            };
+            const msg = std.fmt.allocPrint(gpa, "Removed theme: {s}\n", .{dst}) catch "Removed theme\n";
+            server.writeAll(1, msg) catch {};
+            return;
+        }
+        const msg = std.fmt.allocPrint(gpa, "zterm theme: unknown subcommand: {s}\n", .{sub}) catch "zterm theme: unknown subcommand\n";
+        server.writeAll(2, msg) catch {};
+        std.process.exit(1);
+    }
+
     if (args.len >= 2 and std.mem.eql(u8, args[1], "msg")) {
         var sock: ?[]const u8 = null;
         var rest: std.ArrayList([]const u8) = .empty;
@@ -127,6 +201,8 @@ pub fn main(init: std.process.Init) !void {
     var opts: Options = .{};
     var client_mode = false;
     var attach_name: ?[]const u8 = null;
+    var profile_name: ?[]const u8 = null;
+    var list_profiles_mode = false;
     var check_config_mode = false;
     var check_config_target: ?[]const u8 = null;
     var init_config_mode = false;
@@ -192,6 +268,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--session-name") and i + 1 < args.len) {
             i += 1;
             attach_name = args[i];
+        } else if (std.mem.startsWith(u8, a, "--profile=")) {
+            profile_name = a["--profile=".len..];
+        } else if (std.mem.eql(u8, a, "--profile") and i + 1 < args.len) {
+            i += 1;
+            profile_name = args[i];
+        } else if (std.mem.eql(u8, a, "--list-profiles")) {
+            list_profiles_mode = true;
         } else if (std.mem.eql(u8, a, "-W") or std.mem.eql(u8, a, "--window-size-chars")) {
             if (i + 1 < args.len) {
                 i += 1;
@@ -256,6 +339,22 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
+    if (list_profiles_mode) {
+        const cfg_path = cfg_override orelse try config.defaultPath(gpa, sys);
+        defer if (cfg_override == null) gpa.free(cfg_path);
+        const loaded = config.loadOrDefaultWithImports(arena, sys, cfg_path);
+        for (loaded.cfg.profiles) |pr| {
+            const line = std.fmt.allocPrint(gpa, "{s}\t{s}\t{s}\n", .{
+                pr.name,
+                pr.title orelse "",
+                pr.cwd orelse "",
+            }) catch continue;
+            defer gpa.free(line);
+            server.writeAll(1, line) catch {};
+        }
+        return;
+    }
+
     if (init_config_mode) {
         printInitConfig(gpa, arena, sys, init_config_target orelse cfg_override, force_flag);
     }
@@ -276,7 +375,7 @@ pub fn main(init: std.process.Init) !void {
             const code = try server.runAttachClient(gpa, sp, sname, cmd.items, init.environ_map);
             std.process.exit(code);
         }
-        const code = try server.runClient(gpa, sp, cmd.items, init.environ_map);
+        const code = try server.runClientWithProfile(gpa, sp, profile_name, cmd.items, init.environ_map);
         std.process.exit(code);
     }
 
@@ -324,9 +423,15 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
 
     if (!opts.server_mode) {
-        const argv: []const []const u8 = if (cmd.items.len > 0) cmd.items else cfg.shell;
-        const win = try app.createWindow(argv, cfg.cwd, null, -1, null);
         const has_command = cmd.items.len > 0;
+        const win = if (profile_name) |pn| blk: {
+            const pr = cfg.findProfile(pn) orelse {
+                const msg = std.fmt.allocPrint(gpa, "zterm: unknown profile: {s}\n", .{pn}) catch "zterm: unknown profile\n";
+                server.writeAll(2, msg) catch {};
+                std.process.exit(1);
+            };
+            break :blk try app.createWindowWithProfile(pr, if (has_command) cmd.items else null, null, null, -1, null);
+        } else try app.createWindow(if (has_command) cmd.items else cfg.shell, cfg.cwd, null, -1, null);
         win.runs_command = has_command;
         if (opts.restore_session and has_command) {
             std.debug.print("zterm: --restore-session is ignored when a command is given\n", .{});

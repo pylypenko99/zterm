@@ -240,8 +240,10 @@ const Ctx = struct {
         if (is_light) {
             ctx.checkUnknown(tbl, prefix, &.{ "primary", "cursor", "selection", "normal", "bright", "indexed_colors", "search", "tabs", "pane", "palette" });
         } else {
-            ctx.checkUnknown(tbl, prefix, &.{ "theme", "light", "primary", "cursor", "selection", "normal", "bright", "indexed_colors", "search", "tabs", "pane", "palette" });
+            ctx.checkUnknown(tbl, prefix, &.{ "theme", "scheme", "light_scheme", "light", "primary", "cursor", "selection", "normal", "bright", "indexed_colors", "search", "tabs", "pane", "palette" });
             ctx.checkEnum(tbl, "theme", "colors.theme", &.{ "dark", "light" });
+            ctx.checkString(tbl, "scheme", "colors.scheme", true);
+            ctx.checkString(tbl, "light_scheme", "colors.light_scheme", true);
             if (ctx.expectTable(tbl, "light", "colors.light")) |lt| {
                 ctx.checkPalette(lt, "colors.light", true);
             }
@@ -570,6 +572,7 @@ const Ctx = struct {
             "bell",
             "notifications",
             "colors",
+            "profiles",
             "modules",
             "keyboard",
             "mouse",
@@ -682,6 +685,31 @@ const Ctx = struct {
         }
         if (ctx.expectTable(root_tbl, "colors", "colors")) |t| {
             ctx.checkPalette(t, "colors", false);
+        }
+        if (ctx.expectTable(root_tbl, "profiles", "profiles")) |pt| {
+            for (pt.keys(), pt.values()) |pname, pval| {
+                if (pval != .table) {
+                    ctx.errKey(pt, pname, "'profiles.{s}' must be a table", .{pname});
+                    continue;
+                }
+                const entry = pval.table;
+                ctx.checkUnknown(entry, "profiles", &.{ "shell", "working_directory", "title", "theme", "font", "opacity", "env" });
+                ctx.checkCommand(entry, "shell", "shell");
+                ctx.checkString(entry, "working_directory", "working_directory", true);
+                ctx.checkString(entry, "title", "title", true);
+                ctx.checkString(entry, "theme", "theme", true);
+                if (ctx.expectTable(entry, "font", "font")) |ft| {
+                    ctx.checkUnknown(ft, "font", &.{ "family", "size" });
+                    ctx.checkString(ft, "family", "font.family", true);
+                    ctx.checkFloatRange(ft, "size", "font.size", 1.0, 200.0);
+                }
+                ctx.checkFloatRange(entry, "opacity", "opacity", 0.0, 1.0);
+                if (ctx.expectTable(entry, "env", "env")) |et| {
+                    for (et.keys(), et.values()) |ek, ev| {
+                        if (ev != .string) ctx.errKey(et, ek, "'env.{s}' must be a string", .{ek});
+                    }
+                }
+            }
         }
         if (ctx.expectTable(root_tbl, "modules", "modules")) |t| {
             ctx.checkModules(t);
@@ -900,7 +928,7 @@ test "checkFile reports missing imports, cyclic imports, and errors inside impor
         try std.testing.expectEqual(@as(usize, 4), rep.diagnostics.items[0].line);
     }
 
-    // Cyclic imports
+        // Cyclic imports
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.toml", .data = "import = [\"b.toml\"]\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.toml", .data = "import = [\"a.toml\"]\n" });
     {
@@ -909,5 +937,42 @@ test "checkFile reports missing imports, cyclic imports, and errors inside impor
         try std.testing.expect(!rep.ok());
         try std.testing.expectEqualStrings(cyc_b, rep.diagnostics.items[0].file);
         try std.testing.expect(std.mem.find(u8, rep.diagnostics.items[0].message, "cyclic import") != null);
+    }
+}
+
+test "validator accepts valid profiles and color schemes and rejects invalid ones" {
+    const gpa = std.testing.allocator;
+    {
+        const ok_toml =
+            \\[colors]
+            \\scheme = "tokyo-night"
+            \\light_scheme = "catppuccin-latte"
+            \\[profiles.dev]
+            \\shell = { program = "/bin/sh", args = ["-l"] }
+            \\working_directory = "~/src"
+            \\title = "Dev"
+            \\theme = "nord"
+            \\opacity = 0.9
+            \\[profiles.dev.font]
+            \\family = "monospace"
+            \\size = 12
+            \\[profiles.dev.env]
+            \\FOO = "bar"
+        ;
+        var rep = try checkTomlString(gpa, "ok.toml", ok_toml);
+        defer rep.deinit(gpa);
+        try std.testing.expect(rep.ok());
+    }
+    const bad_cases = [_][]const u8{
+        "[colors]\nscheme = \"\"\n",
+        "[profiles.dev]\nunknown = 1\n",
+        "[profiles.dev]\nopacity = 2.0\n",
+        "[profiles.dev.font]\nsize = 0\n",
+        "[profiles.dev.env]\nNUM = 42\n",
+    };
+    for (bad_cases) |txt| {
+        var rep = try checkTomlString(gpa, "bad.toml", txt);
+        defer rep.deinit(gpa);
+        try std.testing.expect(!rep.ok());
     }
 }

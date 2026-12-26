@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const core = @import("core");
 const input = @import("input");
 pub const modules = @import("modules.zig");
+pub const themes = @import("themes.zig");
 pub const validate = @import("validate.zig");
 const toml = core.toml;
 const palette = core.palette;
@@ -28,6 +29,18 @@ pub fn userConfigPath(arena: Allocator, sys: System) ![]const u8 {
 }
 
 pub const FontAntialias = enum { lcd, grayscale, none };
+
+pub const Profile = struct {
+    name: []const u8,
+    shell: ?[]const []const u8 = null,
+    cwd: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    theme: ?[]const u8 = null,
+    font_family: ?[]const u8 = null,
+    font_size: ?f32 = null,
+    opacity: ?f32 = null,
+    env: []const [2][]const u8 = &.{},
+};
 
 pub const Config = struct {
     font_family: []const u8 = if (windows) "Consolas" else "monospace",
@@ -69,7 +82,10 @@ pub const Config = struct {
     separators: []const u8 = core.selection.default_separators,
     colors: palette.Palette = .{},
     colors_light: ?palette.Palette = null,
+    color_scheme: ?[]const u8 = null,
+    light_color_scheme: ?[]const u8 = null,
     theme: Theme = .dark,
+    profiles: []const Profile = &.{},
     modules: modules.Modules = .{},
     shell: []const []const u8 = &.{if (windows) "powershell.exe" else "/bin/sh"},
     shell_explicit: bool = false,
@@ -89,6 +105,13 @@ pub const Config = struct {
 
     pub fn mouseAction(cfg: *const Config, button: input.MouseButton, mods: input.Mods, mode: input.ModeMask) ?input.Action {
         for (cfg.mouse_bindings) |b| if (b.button == button and b.mods == mods and b.mode.matches(mode)) return b.action;
+        return null;
+    }
+
+    pub fn findProfile(cfg: *const Config, name: []const u8) ?*const Profile {
+        for (cfg.profiles) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
         return null;
     }
 };
@@ -137,6 +160,16 @@ pub const Loaded = struct {
     cfg: Config,
     imports: []const []const u8 = &.{},
 };
+
+pub fn expandHome(arena: Allocator, sys: ?System, raw: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        if (sys) |s| {
+            const home = s.env.get(if (windows) "USERPROFILE" else "HOME") orelse return raw;
+            return std.mem.concat(arena, u8, &.{ home, "/", raw[2..] });
+        }
+    }
+    return raw;
+}
 
 pub fn resolveImportPath(arena: Allocator, sys: System, base_file: []const u8, raw: []const u8) ![]const u8 {
     const home = sys.env.get(if (windows) "USERPROFILE" else "HOME") orelse ".";
@@ -245,7 +278,7 @@ pub fn loadWithImports(arena: Allocator, sys: System, path: []const u8) !Loaded 
     var imports: std.ArrayList([]const u8) = .empty;
     var stack: std.ArrayList([]const u8) = .empty;
     const tree = try loadTree(arena, sys, path, 0, &imports, &stack);
-    var cfg = try fromToml(arena, tree);
+    var cfg = try fromTomlWithSys(arena, sys, tree);
     if (!cfg.shell_explicit) cfg.shell = defaultShell(arena, sys);
     return .{ .cfg = cfg, .imports = imports.items };
 }
@@ -279,8 +312,12 @@ fn color(v: toml.Value, path: []const u8) ?palette.Rgb {
     return parseColor(s);
 }
 
-fn parsePalette(v: toml.Value, prefix: []const u8, p: *palette.Palette) void {
+pub fn parsePalette(v: toml.Value, prefix: []const u8, p: *palette.Palette) void {
     const tbl = v.get(prefix) orelse return;
+    parsePaletteValue(tbl, p);
+}
+
+pub fn parsePaletteValue(tbl: toml.Value, p: *palette.Palette) void {
     if (color(tbl, "primary.foreground")) |x| p.fg = x;
     if (color(tbl, "primary.background")) |x| p.bg = x;
     if (color(tbl, "cursor.cursor")) |x| p.cursor = x;
@@ -327,6 +364,10 @@ fn int(comptime T: type, v: toml.Value, path: []const u8, min: f64, max: f64) ?T
 }
 
 fn fromToml(arena: Allocator, v: toml.Value) !Config {
+    return fromTomlWithSys(arena, null, v);
+}
+
+fn fromTomlWithSys(arena: Allocator, sys: ?System, v: toml.Value) !Config {
     var cfg: Config = .{};
     if (v.str("font.normal.family")) |s| cfg.font_family = s;
     if (v.str("font.bold.family")) |s| if (s.len > 0) {
@@ -388,14 +429,15 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
         cfg.bell_command = argv;
     };
     if (int(u32, v, "notifications.threshold_sec", 0, 3600)) |n| cfg.notify_threshold_sec = n;
-    if (v.str("colors.theme")) |s| {
+    const explicit_theme = v.str("colors.theme");
+    if (explicit_theme) |s| {
         if (std.mem.eql(u8, s, "light")) cfg.theme = .light else if (std.mem.eql(u8, s, "dark")) cfg.theme = .dark;
     }
     if (v.boolAt("general.live_config_reload")) |b| cfg.live_reload = b;
     if (v.boolAt("general.save_session")) |b| cfg.save_session = b;
     if (v.str("general.session_file")) |s| cfg.session_file = s;
     if (v.str("general.working_directory")) |s| {
-        if (!std.mem.eql(u8, s, "None")) cfg.cwd = s;
+        if (!std.mem.eql(u8, s, "None")) cfg.cwd = try expandHome(arena, sys, s);
     }
 
     const shape = v.str("cursor.style.shape") orelse v.str("cursor.style") orelse "Block";
@@ -407,12 +449,65 @@ fn fromToml(arena: Allocator, v: toml.Value) !Config {
     if (int(u32, v, "cursor.blink_interval", 10, 60_000)) |n| cfg.blink_interval = n;
     if (v.boolAt("cursor.unfocused_hollow")) |b| cfg.unfocused_hollow = b;
 
+    if (v.str("colors.scheme")) |s| if (s.len > 0) {
+        cfg.color_scheme = s;
+        const resolved = if (sys) |sy| themes.resolveTheme(arena, sy, s) else themes.builtinByName(s);
+        if (resolved) |entry| {
+            cfg.colors = entry.palette;
+            if (explicit_theme == null) cfg.theme = if (entry.is_dark) .dark else .light;
+        }
+    };
+    if (v.str("colors.light_scheme")) |s| if (s.len > 0) {
+        cfg.light_color_scheme = s;
+        const resolved = if (sys) |sy| themes.resolveTheme(arena, sy, s) else themes.builtinByName(s);
+        if (resolved) |entry| {
+            cfg.colors_light = entry.palette;
+        }
+    };
     parsePalette(v, "colors", &cfg.colors);
     if (v.get("colors.light") != null) {
-        var lp = palette.lightDefault();
+        var lp = cfg.colors_light orelse palette.lightDefault();
         parsePalette(v, "colors.light", &lp);
         cfg.colors_light = lp;
     }
+
+    if (v.get("profiles")) |pv| if (pv == .table) {
+        var plist: std.ArrayList(Profile) = .empty;
+        for (pv.table.keys(), pv.table.values()) |pname, entry| {
+            if (entry != .table) continue;
+            var prof: Profile = .{ .name = pname };
+            if (entry.get("shell")) |sh| if (try command(arena, sh)) |argv| {
+                prof.shell = argv;
+            };
+            if (entry.str("working_directory")) |s| if (s.len > 0 and !std.mem.eql(u8, s, "None")) {
+                prof.cwd = try expandHome(arena, sys, s);
+            };
+            if (entry.str("title")) |s| if (s.len > 0) {
+                prof.title = s;
+            };
+            if (entry.str("theme")) |s| if (s.len > 0) {
+                prof.theme = s;
+            };
+            if (entry.str("font.family")) |s| if (s.len > 0) {
+                prof.font_family = s;
+            };
+            if (entry.num("font.size")) |n| if (n >= 1 and n <= 200) {
+                prof.font_size = @floatCast(n);
+            };
+            if (entry.num("opacity")) |n| if (!std.math.isNan(n)) {
+                prof.opacity = @floatCast(std.math.clamp(n, 0.0, 1.0));
+            };
+            if (entry.get("env")) |ev| if (ev == .table) {
+                var elist: std.ArrayList([2][]const u8) = .empty;
+                for (ev.table.keys(), ev.table.values()) |k, x| {
+                    if (x == .string) try elist.append(arena, .{ k, x.string });
+                }
+                prof.env = elist.items;
+            };
+            try plist.append(arena, prof);
+        }
+        cfg.profiles = plist.items;
+    };
 
     const shell = v.get("terminal.shell") orelse v.get("shell");
     if (shell) |s| if (try command(arena, s)) |argv| {
@@ -834,6 +929,60 @@ test "loadWithImports tracks missing imports and fails on syntax error in existi
     try std.testing.expect(modified(sys, theme_path) != null);
 }
 
+test "colors.scheme, colors.light_scheme, profiles, findProfile, and tilde expansion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("HOME", "/home/tester");
+    try env.put("USERPROFILE", "C:\\Users\\tester");
+    const sys: System = .{ .io = std.testing.io, .env = &env };
+
+    var p: toml.Parser = .{ .arena = arena, .s =
+        \\[general]
+        \\working_directory = "~/projects"
+        \\[colors]
+        \\scheme = "catppuccin-latte"
+        \\light_scheme = "solarized-light"
+        \\[colors.primary]
+        \\foreground = "#112233"
+        \\[profiles.dev]
+        \\working_directory = "~/work"
+        \\title = "Dev"
+        \\theme = "tokyo-night"
+        \\opacity = 0.9
+        \\shell = { program = "/bin/sh", args = ["-l"] }
+        \\[profiles.dev.font]
+        \\family = "JetBrains Mono"
+        \\size = 13.5
+        \\[profiles.dev.env]
+        \\EDITOR = "nvim"
+    };
+    const cfg = try fromTomlWithSys(arena, sys, try p.parse());
+    try std.testing.expectEqualStrings(if (windows) "C:\\Users\\tester/projects" else "/home/tester/projects", cfg.cwd.?);
+    try std.testing.expectEqualStrings("catppuccin-latte", cfg.color_scheme.?);
+    try std.testing.expectEqualStrings("solarized-light", cfg.light_color_scheme.?);
+    try std.testing.expectEqual(Theme.light, cfg.theme);
+    try std.testing.expectEqual(palette.hex(0xeff1f5), cfg.colors.bg);
+    try std.testing.expectEqual(palette.hex(0x112233), cfg.colors.fg);
+    try std.testing.expectEqual(palette.hex(0xfdf6e3), cfg.colors_light.?.bg);
+
+    const dev = cfg.findProfile("dev").?;
+    try std.testing.expectEqualStrings(if (windows) "C:\\Users\\tester/work" else "/home/tester/work", dev.cwd.?);
+    try std.testing.expectEqualStrings("Dev", dev.title.?);
+    try std.testing.expectEqualStrings("tokyo-night", dev.theme.?);
+    try std.testing.expectEqualStrings("JetBrains Mono", dev.font_family.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 13.5), dev.font_size.?, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), dev.opacity.?, 0.001);
+    try std.testing.expectEqual(@as(usize, 2), dev.shell.?.len);
+    try std.testing.expectEqual(@as(usize, 1), dev.env.len);
+    try std.testing.expectEqualStrings("EDITOR", dev.env[0][0]);
+    try std.testing.expectEqualStrings("nvim", dev.env[0][1]);
+    try std.testing.expect(cfg.findProfile("missing") == null);
+}
+
 test {
+    _ = themes;
     _ = validate;
 }

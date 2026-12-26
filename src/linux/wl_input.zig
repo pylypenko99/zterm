@@ -14,7 +14,7 @@ pub fn dispatchKey(app: *WaylandApp, w: *Window, key: input.Key, text_cp: ?u21, 
     const p = w.activePane();
     var fx: appmod.Effects = .{};
     p.lock();
-    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.rename_tab_active or p.state.pending_paste_active or p.state.hints_active;
+    const modal = p.state.search.active or p.state.vi_mode or p.state.palette.active or p.state.picker.isActive() or p.state.rename_tab_active or p.state.pending_paste_active or p.state.hints_active;
     p.state.keyEvent(key, text_cp, app.kb_mods, kind, &fx);
     if (fx.unhandled and !modal and kind != .release) {
         p.state.resetToBottom();
@@ -344,6 +344,7 @@ fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, time: u32, but
                     w.last_tab_click_ms = time;
                     w.drag_tab = ti;
                     app.setPointerShape(.grab, false);
+                    w.syncFontForActivePane();
                     w.relayout();
                 }
                 return;

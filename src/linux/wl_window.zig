@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const c = @import("c");
 const appmod = @import("app");
 const config = @import("config");
+const core = @import("core");
 const render = @import("render");
 const Pty = @import("pty.zig").Pty;
 const fontmod = @import("font.zig");
@@ -43,6 +44,10 @@ pub const Pane = struct {
     gpa: std.mem.Allocator,
     state: appmod.State,
     pty: Pty,
+    font_family_override: ?[]u8 = null,
+    font_size_override: ?f32 = null,
+    preview_saved_palette: ?core.palette.Palette = null,
+    preview_saved_dark: bool = true,
     rect: mux.Rect = .{ .x = 0, .y = 0, .w = 640, .h = 384 },
     pad_x_eff: i32 = 0,
     pad_y_eff: i32 = 0,
@@ -151,6 +156,7 @@ pub const Pane = struct {
         const exit_code = p.pty.close();
         _ = linux.close(p.stop_fd);
         _ = linux.close(p.wake_fd);
+        if (p.font_family_override) |ff| p.gpa.free(ff);
         p.state.deinit();
         p.gpa.destroy(p);
         return exit_code;
@@ -182,6 +188,8 @@ pub const Window = struct {
     gpa: std.mem.Allocator,
     cfg: config.Config,
     font: Font,
+    active_font_family: ?[]u8 = null,
+    active_font_size: f32 = 0,
     renderer: Renderer,
     surface: *c.wl_surface,
     xdg_surface: *c.xdg_surface,
@@ -326,13 +334,42 @@ pub const Window = struct {
     }
 
     pub fn spawnPane(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, cols: usize, lines: usize) !*Pane {
+        return w.spawnPaneWithProfileEnv(argv, cwd, raw_env, &.{}, cols, lines);
+    }
+
+    pub fn spawnPaneWithProfileEnv(w: *Window, argv: []const []const u8, cwd: ?[]const u8, raw_env: ?[]const []const u8, prof_env: []const [2][]const u8, cols: usize, lines: usize) !*Pane {
         var pcfg = w.cfg;
         pcfg.cols = cols;
         pcfg.lines = lines;
 
-        const pty = if (raw_env) |re|
-            try Pty.spawnRawEnv(w.gpa, re, argv, cwd, cols, lines)
-        else blk: {
+        const pty = if (raw_env) |re| blk: {
+            if (prof_env.len == 0) break :blk try Pty.spawnRawEnv(w.gpa, re, argv, cwd, cols, lines);
+            var merged: std.ArrayList([]const u8) = .empty;
+            defer merged.deinit(w.gpa);
+            var owned: std.ArrayList([]u8) = .empty;
+            defer {
+                for (owned.items) |s| w.gpa.free(s);
+                owned.deinit(w.gpa);
+            }
+            for (re) |kv| {
+                const eq = std.mem.findScalar(u8, kv, '=');
+                const key = if (eq) |idx| kv[0..idx] else kv;
+                var overridden = false;
+                for (prof_env) |pe| {
+                    if (std.mem.eql(u8, key, pe[0])) {
+                        overridden = true;
+                        break;
+                    }
+                }
+                if (!overridden) try merged.append(w.gpa, kv);
+            }
+            for (prof_env) |pe| {
+                const kv = try std.fmt.allocPrint(w.gpa, "{s}={s}", .{ pe[0], pe[1] });
+                try owned.append(w.gpa, kv);
+                try merged.append(w.gpa, kv);
+            }
+            break :blk try Pty.spawnRawEnv(w.gpa, merged.items, argv, cwd, cols, lines);
+        } else blk: {
             var extra: std.ArrayList([2][]const u8) = .empty;
             defer extra.deinit(w.gpa);
             try extra.append(w.gpa, .{ "TERM", "xterm-256color" });
@@ -340,6 +377,7 @@ pub const Window = struct {
             try extra.append(w.gpa, .{ "TERM_PROGRAM", "zterm" });
             if (w.app.socket_path) |sp| try extra.append(w.gpa, .{ "ZTERM_LISTEN_SOCKET", sp });
             for (pcfg.env) |e| try extra.append(w.gpa, e);
+            for (prof_env) |e| try extra.append(w.gpa, e);
             break :blk try Pty.spawnWithEnv(w.gpa, w.app.env, extra.items, argv, cwd, cols, lines);
         };
 
@@ -653,16 +691,141 @@ pub const Window = struct {
     pub fn reloadFontForScale(w: *Window, pt_size: f32) void {
         const clamped = std.math.clamp(pt_size, 6.0, 96.0);
         const scale = if (w.cfg.modules.fractional_scale.enabled) @as(f32, @floatFromInt(w.scale_120)) / 120.0 else 1.0;
-        const spec = fontSpec(&w.cfg);
+        const ap = w.activePane();
+        const fam = ap.font_family_override orelse w.cfg.font_family;
+        var spec = fontSpec(&w.cfg);
+        spec.normal = fam;
+        if (ap.font_family_override != null) {
+            spec.bold = null;
+            spec.italic = null;
+            spec.bold_italic = null;
+        }
         if (Font.acquireSpec(&w.app.font_cache, spec, clamped * 96.0 / 72.0 * scale, w.cfg.modules.ligatures.enabled, w.cfg.modules.color_emoji.enabled)) |nf| {
             w.font.deinit();
             w.font = nf;
-            w.activePane().state.font_size = clamped;
+            ap.state.font_size = clamped;
+            if (ap.font_size_override != null) ap.font_size_override = clamped;
+            if (w.active_font_family) |old| w.gpa.free(old);
+            w.active_font_family = w.gpa.dupe(u8, fam) catch null;
+            w.active_font_size = clamped;
             w.renderer.clearAtlas();
             w.relayout();
         } else |_| {
             w.renderer.cache_valid = false;
             w.relayout();
+        }
+    }
+
+    pub fn syncFontForActivePane(w: *Window) void {
+        const ap = w.activePane();
+        const want_fam = ap.font_family_override orelse w.cfg.font_family;
+        const want_pt = ap.font_size_override orelse ap.state.font_size;
+        const same_fam = if (w.active_font_family) |af| std.mem.eql(u8, af, want_fam) else false;
+        if (same_fam and w.active_font_size == want_pt) return;
+        const scale = if (w.cfg.modules.fractional_scale.enabled) @as(f32, @floatFromInt(w.scale_120)) / 120.0 else 1.0;
+        var spec = fontSpec(&w.cfg);
+        spec.normal = want_fam;
+        if (ap.font_family_override != null) {
+            spec.bold = null;
+            spec.italic = null;
+            spec.bold_italic = null;
+        }
+        if (Font.acquireSpec(&w.app.font_cache, spec, want_pt * 96.0 / 72.0 * scale, w.cfg.modules.ligatures.enabled, w.cfg.modules.color_emoji.enabled)) |nf| {
+            w.font.deinit();
+            w.font = nf;
+            if (w.active_font_family) |old| w.gpa.free(old);
+            w.active_font_family = w.gpa.dupe(u8, want_fam) catch null;
+            w.active_font_size = want_pt;
+            w.renderer.clearAtlas();
+            w.relayout();
+        } else |_| {}
+    }
+
+    pub fn applyThemeEntry(w: *Window, entry: config.themes.ThemeEntry, commit: bool) void {
+        for (w.panes.items) |pane| {
+            var tfx: appmod.Effects = .{};
+            pane.lock();
+            if (!commit and pane.preview_saved_palette == null) {
+                pane.preview_saved_palette = pane.state.term.base_colors;
+                pane.preview_saved_dark = pane.state.term.is_dark;
+            }
+            if (commit) {
+                pane.preview_saved_palette = null;
+                if (entry.is_dark) {
+                    pane.state.dark_palette = entry.palette;
+                } else {
+                    pane.state.light_palette = entry.palette;
+                }
+            }
+            pane.state.term.base_colors = entry.palette;
+            pane.state.term.colors = entry.palette;
+            pane.state.term.palette_gen +%= 1;
+            pane.state.term.setColorScheme(entry.is_dark);
+            if (commit and pane.state.term.reply.items.len > 0) {
+                tfx.appendWrite(pane.state.term.reply.items);
+                pane.state.term.reply.clearRetainingCapacity();
+            }
+            pane.unlock();
+            if (tfx.write_len > 0) pane.pty.write(tfx.writeSlice());
+        }
+        w.scheduleRender();
+    }
+
+    pub fn revertThemePreview(w: *Window) void {
+        for (w.panes.items) |pane| {
+            pane.lock();
+            if (pane.preview_saved_palette) |saved| {
+                pane.state.term.base_colors = saved;
+                pane.state.term.colors = saved;
+                pane.state.term.palette_gen +%= 1;
+                pane.state.term.is_dark = pane.preview_saved_dark;
+                pane.preview_saved_palette = null;
+            }
+            pane.unlock();
+        }
+        w.scheduleRender();
+    }
+
+    pub fn applyProfileToPane(w: *Window, p: *Pane, prof: *const config.Profile, tab_idx: ?usize) void {
+        if (prof.font_family) |ff| {
+            if (p.font_family_override) |old| w.gpa.free(old);
+            p.font_family_override = w.gpa.dupe(u8, ff) catch null;
+        }
+        if (prof.font_size) |fs| {
+            const clamped = std.math.clamp(fs, 6.0, 96.0);
+            p.font_size_override = clamped;
+            p.state.font_size = clamped;
+        }
+        if (prof.theme) |tname| {
+            var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+            if (config.themes.resolveTheme(t_arena.allocator(), sys, tname)) |entry| {
+                var tfx: appmod.Effects = .{};
+                p.lock();
+                if (entry.is_dark) {
+                    p.state.dark_palette = entry.palette;
+                } else {
+                    p.state.light_palette = entry.palette;
+                }
+                p.state.term.base_colors = entry.palette;
+                p.state.term.colors = entry.palette;
+                p.state.term.palette_gen +%= 1;
+                p.state.term.setColorScheme(entry.is_dark);
+                if (p.state.term.reply.items.len > 0) {
+                    tfx.appendWrite(p.state.term.reply.items);
+                    p.state.term.reply.clearRetainingCapacity();
+                }
+                p.unlock();
+                if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
+            }
+        }
+        if (prof.title) |t| {
+            if (tab_idx) |ti| w.workspace.renameTab(ti, t) catch {};
+        }
+        if (prof.opacity) |op| {
+            w.opacity = std.math.clamp(op, 0.10, 1.0);
+            w.updateSurfaceOpacity();
         }
     }
 
@@ -677,6 +840,19 @@ pub const Window = struct {
         const ap = w.activePane();
         const p = w.spawnPane(cmd, w.cfg.cwd, null, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
         w.workspace.newTab(p.id) catch return;
+        w.syncFontForActivePane();
+        w.relayout();
+    }
+
+    pub fn newTabWithProfile(w: *Window, prof: *const config.Profile, argv_override: ?[]const []const u8) void {
+        w.clearDrags();
+        const cmd = argv_override orelse prof.shell orelse w.cfg.shell;
+        const cwd = prof.cwd orelse w.cfg.cwd;
+        const ap = w.activePane();
+        const p = w.spawnPaneWithProfileEnv(cmd, cwd, null, prof.env, ap.state.term.main.cols, ap.state.term.main.lines) catch return;
+        w.workspace.newTab(p.id) catch return;
+        w.applyProfileToPane(p, prof, w.workspace.active_tab);
+        w.syncFontForActivePane();
         w.relayout();
     }
 
@@ -707,6 +883,7 @@ pub const Window = struct {
         if (next == null) {
             w.should_close = true;
         } else {
+            w.syncFontForActivePane();
             w.relayout();
         }
     }
@@ -919,17 +1096,77 @@ pub const Window = struct {
             if (tfx.write_len > 0) p.pty.write(tfx.writeSlice());
             w.scheduleRender();
         }
+        if (fx.choose_theme_open) {
+            var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+            const list = config.themes.listThemes(t_arena.allocator(), sys) catch &config.themes.builtins;
+            p.lock();
+            p.preview_saved_palette = p.state.term.base_colors;
+            p.preview_saved_dark = p.state.term.is_dark;
+            p.state.picker.begin(w.gpa, .theme);
+            for (list) |t| {
+                const hint = if (t.builtin) (if (t.is_dark) "dark" else "light") else (if (t.is_dark) "dark (user)" else "light (user)");
+                p.state.picker.addEntry(w.gpa, t.name, t.name, hint);
+            }
+            p.state.picker.finishOpen(w.gpa, w.cfg.color_scheme);
+            p.state.overlay_gen +%= 1;
+            p.unlock();
+            w.scheduleRender();
+        }
+        if (fx.themePreview()) |tname| {
+            var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+            if (config.themes.resolveTheme(t_arena.allocator(), sys, tname)) |entry| {
+                w.applyThemeEntry(entry, false);
+            }
+        }
+        if (fx.themeApply()) |tname| {
+            var t_arena = std.heap.ArenaAllocator.init(w.gpa);
+            defer t_arena.deinit();
+            const sys: config.System = .{ .io = w.app.io, .env = w.app.env };
+            if (config.themes.resolveTheme(t_arena.allocator(), sys, tname)) |entry| {
+                w.applyThemeEntry(entry, true);
+            } else {
+                w.revertThemePreview();
+            }
+        }
+        if (fx.theme_revert) w.revertThemePreview();
+        if (fx.profile_picker_open) {
+            p.lock();
+            p.state.picker.begin(w.gpa, if (fx.profile_picker_window) .profile_window else .profile_tab);
+            for (w.app.base_cfg.profiles) |prof| {
+                const hint = prof.title orelse prof.theme orelse prof.cwd orelse "";
+                p.state.picker.addEntry(w.gpa, prof.name, prof.name, hint);
+            }
+            p.state.picker.finishOpen(w.gpa, null);
+            p.state.overlay_gen +%= 1;
+            p.unlock();
+            w.scheduleRender();
+        }
+        if (fx.profileLaunch()) |pname| {
+            if (w.app.base_cfg.findProfile(pname)) |prof| {
+                if (fx.profile_launch_window) {
+                    _ = w.app.createWindowWithProfile(prof, null, prof.cwd, null, -1, null) catch {};
+                } else {
+                    w.newTabWithProfile(prof, null);
+                }
+            }
+        }
         if (fx.reload_config) _ = w.app.reloadConfig();
         if (fx.new_tab) w.newTab(null);
         if (fx.close_pane) w.closePane(p, false);
         if (fx.next_tab) {
             w.clearDrags();
             w.workspace.nextTab();
+            w.syncFontForActivePane();
             w.relayout();
         }
         if (fx.prev_tab) {
             w.clearDrags();
             w.workspace.prevTab();
+            w.syncFontForActivePane();
             w.relayout();
         }
         if (fx.split_horizontal) w.splitPane(.horizontal);
@@ -1030,6 +1267,11 @@ pub const Window = struct {
         _ = linux.close(w.blink_fd);
         w.renderer.gpu.deinit();
         w.renderer.deinit();
+        if (w.active_font_family) |ff| {
+            w.gpa.free(ff);
+            w.active_font_family = null;
+        }
+        w.active_font_size = 0;
         w.font.deinit();
     }
 
