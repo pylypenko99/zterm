@@ -1,6 +1,7 @@
 //! Optional Wayland EGL / OpenGL ES 2.0 renderer backend with RGBA glyph atlas
 //! and cached image textures for Kitty Graphics / Sixel.
 const std = @import("std");
+const linux = std.os.linux;
 const c = @import("c");
 const core = @import("core");
 const render = @import("render");
@@ -160,6 +161,9 @@ pub const EglGpu = struct {
     opacity_cells: bool = false,
     gamma_blending: bool = false,
     text_contrast: f32 = 1.0,
+    last_frame_hash: u64 = 0,
+    frame_valid: bool = false,
+    log_timer: bool = false,
     pending_damage: std.ArrayList(shm.DamageRect) = .empty,
 
     quad_prog: c.GLuint,
@@ -184,7 +188,7 @@ pub const EglGpu = struct {
     img_texs: std.AutoHashMapUnmanaged(u32, TexEntry) = .empty,
     frame_seq: u64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, wl_dpy: *c.wl_display, wl_surf: *c.wl_surface, width: u32, height: u32) !EglGpu {
+    pub fn init(gpa: std.mem.Allocator, wl_dpy: *c.wl_display, wl_surf: *c.wl_surface, width: u32, height: u32, log_timer: bool) !EglGpu {
         const dpy = c.eglGetDisplay(@ptrCast(wl_dpy));
         if (dpy == null) return error.EglDisplay;
         var maj: c.EGLint = 0;
@@ -248,6 +252,7 @@ pub const EglGpu = struct {
             .wl_egl_win = ew,
             .width = nw,
             .height = nh,
+            .log_timer = log_timer,
             .quad_prog = qprog,
             .quad_inv = c.glGetUniformLocation(qprog, "uInvSize"),
             .quad_atlas_loc = c.glGetUniformLocation(qprog, "uAtlas"),
@@ -284,17 +289,95 @@ pub const EglGpu = struct {
         _ = c.eglDestroyContext(g.egl_dpy, g.egl_ctx);
     }
 
+    fn makeCurrentIfNeeded(g: *EglGpu) void {
+        if (c.eglGetCurrentContext() != g.egl_ctx or c.eglGetCurrentSurface(c.EGL_DRAW) != g.egl_surf) {
+            _ = c.eglMakeCurrent(g.egl_dpy, g.egl_surf, g.egl_surf, g.egl_ctx);
+        }
+    }
+
+    fn nowNs() u64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
+
+    inline fn mix64(h: u64, v: u64) u64 {
+        return (h ^ v) *% 0x9e3779b97f4a7c15;
+    }
+
+    pub fn computeFrameHash(
+        bg: Rgb,
+        opacity: f32,
+        opacity_cells: bool,
+        gamma_blending: bool,
+        text_contrast: f32,
+        width: u32,
+        height: u32,
+        back: []const Quad,
+        front: []const Quad,
+        images: []const shm.DrawImage,
+    ) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        h = mix64(h, (@as(u64, width) << 32) | height);
+        h = mix64(h, (@as(u64, bg.r) << 16) | (@as(u64, bg.g) << 8) | bg.b);
+        const op_bits: u32 = @bitCast(opacity);
+        const ct_bits: u32 = @bitCast(text_contrast);
+        const flags: u64 = (@as(u64, @intFromBool(opacity_cells)) << 1) | @intFromBool(gamma_blending);
+        h = mix64(h, (@as(u64, op_bits) << 32) | ct_bits);
+        h = mix64(h, flags);
+        h = mix64(h, (@as(u64, back.len) << 32) | front.len);
+        h = mix64(h, images.len);
+        for (back) |q| {
+            const words: *align(1) const [2]u64 = @ptrCast(&q);
+            const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
+            h = mix64(mix64(mix64(h, words[0]), words[1]), tail.*);
+        }
+        for (front) |q| {
+            const words: *align(1) const [2]u64 = @ptrCast(&q);
+            const tail: *align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&q)) + 16);
+            h = mix64(mix64(mix64(h, words[0]), words[1]), tail.*);
+        }
+        for (images) |im| {
+            h = mix64(h, (@as(u64, im.id) << 32) | @as(u64, @as(u32, @bitCast(im.z_index))));
+            h = mix64(h, im.gen);
+            h = mix64(h, (@as(u64, @as(u32, @bitCast(im.dst_x))) << 32) | @as(u32, @bitCast(im.dst_y)));
+            h = mix64(h, (@as(u64, @as(u32, @bitCast(im.dst_w))) << 32) | @as(u32, @bitCast(im.dst_h)));
+            h = mix64(h, (@as(u64, im.src_x) << 32) | im.src_y);
+            h = mix64(h, (@as(u64, im.src_w) << 32) | im.src_h);
+        }
+        return h;
+    }
+
+    pub fn frameHash(g: *const EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const shm.DrawImage) u64 {
+        return computeFrameHash(bg, g.opacity, g.opacity_cells, g.gamma_blending, g.text_contrast, g.width, g.height, back, front, images);
+    }
+
+    pub fn isUnchanged(g: *const EglGpu, hash: u64) bool {
+        return g.frame_valid and g.last_frame_hash == hash;
+    }
+
     pub fn setOpacity(g: *EglGpu, opacity: f32, opacity_cells: bool) void {
-        g.opacity = std.math.clamp(opacity, 0.0, 1.0);
-        g.opacity_cells = opacity_cells;
+        const clamped = std.math.clamp(opacity, 0.0, 1.0);
+        if (@abs(clamped - g.opacity) > 0.001 or opacity_cells != g.opacity_cells) {
+            g.opacity = clamped;
+            g.opacity_cells = opacity_cells;
+            g.frame_valid = false;
+        }
     }
 
     pub fn setGammaBlending(g: *EglGpu, enabled: bool) void {
-        g.gamma_blending = enabled;
+        if (enabled != g.gamma_blending) {
+            g.gamma_blending = enabled;
+            g.frame_valid = false;
+        }
     }
 
     pub fn setTextContrast(g: *EglGpu, contrast: f32) void {
-        g.text_contrast = std.math.clamp(contrast, 0.1, 4.0);
+        const clamped = std.math.clamp(contrast, 0.1, 4.0);
+        if (@abs(clamped - g.text_contrast) > 0.001) {
+            g.text_contrast = clamped;
+            g.frame_valid = false;
+        }
     }
 
     pub fn resize(g: *EglGpu, w: u32, h: u32) !void {
@@ -303,13 +386,15 @@ pub const EglGpu = struct {
         if (nw == g.width and nh == g.height) return;
         g.width = nw;
         g.height = nh;
+        g.frame_valid = false;
         c.wl_egl_window_resize(g.wl_egl_win, @intCast(nw), @intCast(nh), 0, 0);
     }
 
     pub fn upload(g: *EglGpu, x: u32, y: u32, w: u32, h: u32, rgba: []const u8) void {
-        _ = c.eglMakeCurrent(g.egl_dpy, g.egl_surf, g.egl_surf, g.egl_ctx);
+        g.makeCurrentIfNeeded();
         c.glBindTexture(c.GL_TEXTURE_2D, g.atlas_tex);
         c.glTexSubImage2D(c.GL_TEXTURE_2D, 0, @intCast(x), @intCast(y), @intCast(w), @intCast(h), c.GL_RGBA, c.GL_UNSIGNED_BYTE, rgba.ptr);
+        g.frame_valid = false;
     }
 
     fn appendQuads(g: *EglGpu, list: []const Quad, bg: Rgb, is_back: bool) !void {
@@ -415,8 +500,10 @@ pub const EglGpu = struct {
     }
 
     pub fn presentWithImages(g: *EglGpu, bg: Rgb, back: []const Quad, front: []const Quad, images: []const shm.DrawImage) !void {
+        const t0 = if (g.log_timer) nowNs() else 0;
+        const fhash = g.frameHash(bg, back, front, images);
         g.frame_seq +%= 1;
-        _ = c.eglMakeCurrent(g.egl_dpy, g.egl_surf, g.egl_surf, g.egl_ctx);
+        g.makeCurrentIfNeeded();
         c.glViewport(0, 0, @intCast(g.width), @intCast(g.height));
         const a = g.opacity;
         c.glClearColor(
@@ -438,5 +525,69 @@ pub const EglGpu = struct {
         for (images) |im| if (im.z_index >= 0) g.drawImage(im);
 
         _ = c.eglSwapBuffers(g.egl_dpy, g.egl_surf);
+        g.last_frame_hash = fhash;
+        g.frame_valid = true;
+        if (g.log_timer) {
+            const elapsed_us = (nowNs() - t0) / 1000;
+            std.debug.print("egl frame rendered in {d} us (back={d}, front={d}, imgs={d})\n", .{
+                elapsed_us, back.len, front.len, images.len,
+            });
+        }
     }
 };
+
+test "EglGpu computeFrameHash detects bg, opacity, quad, and image changes" {
+    const bg: Rgb = .{ .r = 0x18, .g = 0x18, .b = 0x18 };
+    const q1: Quad = .{ .x = 0, .y = 0, .w = 10, .h = 20, .kind = .solid, .color = .{ 255, 255, 255, 255 } };
+    const q2: Quad = .{ .x = 1, .y = 0, .w = 10, .h = 20, .kind = .solid, .color = .{ 255, 255, 255, 255 } };
+    const im1: shm.DrawImage = .{
+        .id = 1,
+        .gen = 1,
+        .dst_x = 0,
+        .dst_y = 0,
+        .dst_w = 16,
+        .dst_h = 16,
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = 16,
+        .src_h = 16,
+        .img_w = 16,
+        .img_h = 16,
+        .rgba = &.{},
+        .z_index = 0,
+    };
+    const im2: shm.DrawImage = .{
+        .id = 1,
+        .gen = 2,
+        .dst_x = 0,
+        .dst_y = 0,
+        .dst_w = 16,
+        .dst_h = 16,
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = 16,
+        .src_h = 16,
+        .img_w = 16,
+        .img_h = 16,
+        .rgba = &.{},
+        .z_index = 0,
+    };
+
+    const h0 = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h_same = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    try std.testing.expectEqual(h0, h_same);
+
+    const h_bg = EglGpu.computeFrameHash(.{ .r = 0x20, .g = 0x18, .b = 0x18 }, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h_op = EglGpu.computeFrameHash(bg, 0.85, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h_gamma = EglGpu.computeFrameHash(bg, 1.0, false, true, 1.0, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h_ct = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.3, 800, 600, &.{}, &.{q1}, &.{im1});
+    const h_q = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q2}, &.{im1});
+    const h_im = EglGpu.computeFrameHash(bg, 1.0, false, false, 1.0, 800, 600, &.{}, &.{q1}, &.{im2});
+
+    try std.testing.expect(h0 != h_bg);
+    try std.testing.expect(h0 != h_op);
+    try std.testing.expect(h0 != h_gamma);
+    try std.testing.expect(h0 != h_ct);
+    try std.testing.expect(h0 != h_q);
+    try std.testing.expect(h0 != h_im);
+}

@@ -186,6 +186,21 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     const shm_tests = b.addTest(.{ .name = "test-linux-shm", .root_module = shm_test_mod });
     test_step.dependOn(&b.addRunArtifact(shm_tests).step);
 
+    const egl_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/egl.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    egl_test_mod.addImport("c", c_mod);
+    egl_test_mod.addImport("core", safe_shared.core);
+    egl_test_mod.addImport("render", safe_shared.render);
+    for ([_][]const u8{ "wayland-client", "wayland-egl", "EGL", "GLESv2" }) |lib| {
+        egl_test_mod.linkSystemLibrary(lib, .{});
+    }
+    const egl_tests = b.addTest(.{ .name = "test-linux-egl", .root_module = egl_test_mod });
+    test_step.dependOn(&b.addRunArtifact(egl_tests).step);
+
     const watch_test_mod = b.createModule(.{
         .root_source_file = b.path("src/linux/config_watch.zig"),
         .target = target,

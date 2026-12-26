@@ -26,7 +26,7 @@ pub const LinuxGpu = union(enum) {
         log_timer: bool,
     ) !LinuxGpu {
         if (mode == .gpu or mode == .auto) {
-            if (egl.EglGpu.init(gpa, wl_dpy, wl_surf, w, h)) |eg| {
+            if (egl.EglGpu.init(gpa, wl_dpy, wl_surf, w, h, log_timer)) |eg| {
                 return .{ .egl = eg };
             } else |err| {
                 std.log.warn("EGL backend unavailable ({t}), falling back to wl_shm", .{err});

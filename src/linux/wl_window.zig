@@ -700,15 +700,33 @@ pub const Window = struct {
             }
         }
 
-        // The EGL swap commits the surface, so the logical size has to be set before it.
-        // Without it a fractionally scaled window is stretched.
-        if (w.renderer.gpu.isEgl()) if (w.viewport) |vp_obj| {
-            c.wp_viewport_set_destination(vp_obj, @intCast(w.logical_w), @intCast(w.logical_h));
-        };
-        w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch return;
-
         if (w.renderer.gpu.isEgl()) {
-            // EGL swaps & commits automatically.
+            const egl_gpu = &w.renderer.gpu.egl;
+            const fhash = egl_gpu.frameHash(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items);
+            if (w.first_commit_done and egl_gpu.isUnchanged(fhash)) {
+                if (w.pty_dirty_seen) {
+                    w.pty_dirty_seen = false;
+                    w.recordLatency();
+                }
+                return;
+            }
+            // The EGL swap commits the surface, so viewport and frame callback must be set before it.
+            if (w.viewport) |vp_obj| {
+                c.wp_viewport_set_destination(vp_obj, @intCast(w.logical_w), @intCast(w.logical_h));
+            }
+            const cb = c.wl_surface_frame(w.surface);
+            if (cb != null) {
+                _ = c.wl_callback_add_listener(cb, &frame_listener, w);
+                w.frame_cb = cb;
+            }
+            w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch {
+                if (w.frame_cb) |fcb| {
+                    c.wl_callback_destroy(fcb);
+                    w.frame_cb = null;
+                }
+                return;
+            };
+            w.first_commit_done = true;
             if (!w.first_frame_logged) w.logFirstFrame();
             if (w.pty_dirty_seen) {
                 w.pty_dirty_seen = false;
@@ -716,6 +734,8 @@ pub const Window = struct {
             }
             return;
         }
+
+        w.renderer.gpu.presentWithImages(bg, w.renderer.back.items, w.renderer.front.items, w.draw_images.items) catch return;
 
         const shm_gpu = &w.renderer.gpu.shm;
         if (w.first_commit_done and shm_gpu.pending_damage.items.len == 0) return;
