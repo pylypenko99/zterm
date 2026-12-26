@@ -256,11 +256,13 @@ fn linuxApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     test_step.dependOn(&b.addRunArtifact(portal_tests).step);
 
     const vk_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/vk/api.zig"),
+        .root_source_file = b.path("src/vk/renderer.zig"),
         .target = target,
         .optimize = .safe,
         .link_libc = true,
     });
+    vk_test_mod.addImport("core", safe_shared.core);
+    vk_test_mod.addImport("render", safe_shared.render);
     const vk_tests = b.addTest(.{ .name = "test-linux-vk", .root_module = vk_test_mod });
     test_step.dependOn(&b.addRunArtifact(vk_tests).step);
 }
@@ -343,10 +345,12 @@ fn windowsApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     test_step.dependOn(&b.addRunArtifact(pty_tests).step);
 
     const vk_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/vk/api.zig"),
+        .root_source_file = b.path("src/vk/renderer.zig"),
         .target = target,
         .optimize = .safe,
     });
+    vk_test_mod.addImport("core", safe_shared.core);
+    vk_test_mod.addImport("render", safe_shared.render);
     const vk_tests = b.addTest(.{ .name = "test-win-vk", .root_module = vk_test_mod });
     test_step.dependOn(&b.addRunArtifact(vk_tests).step);
 

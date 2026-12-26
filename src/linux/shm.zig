@@ -253,6 +253,14 @@ pub const ShmGpu = struct {
         h.* = mix64(mix64(mix64(h.*, words[0]), words[1]), tail.*);
     }
 
+    inline fn hashImage(h: *u64, im: DrawImage) void {
+        h.* = mix64(mix64(mix64(h.*, im.id), im.gen), @as(u64, @bitCast([2]i32{ im.dst_x, im.dst_y })));
+        h.* = mix64(h.*, @as(u64, @bitCast([2]i32{ im.dst_w, im.dst_h })));
+        h.* = mix64(h.*, @as(u64, @bitCast([2]u32{ im.src_x, im.src_y })));
+        h.* = mix64(h.*, @as(u64, @bitCast([2]u32{ im.src_w, im.src_h })));
+        h.* = mix64(h.*, @as(u32, @bitCast(im.z_index)));
+    }
+
     pub fn present(g: *ShmGpu, bg: Rgb, back: []const Quad, front: []const Quad) !void {
         return g.presentWithImages(bg, back, front, &.{}, &.{});
     }
@@ -326,9 +334,7 @@ pub const ShmGpu = struct {
             if (has_imgs) {
                 sh = mix64(sh, 0x55);
                 for (g.stripe_lists_img.items[si].items) |ii| {
-                    const im = images[ii];
-                    sh = mix64(mix64(mix64(sh, im.id), im.gen), @as(u64, @bitCast([2]i32{ im.dst_x, im.dst_y })));
-                    sh = mix64(sh, @as(u64, @bitCast([2]i32{ im.dst_w, im.dst_h })));
+                    hashImage(&sh, images[ii]);
                 }
             }
             g.stripe_hashes.items[si] = sh;
@@ -764,5 +770,33 @@ test "computeContrastLut properties and full contrast x gamma_blending x antiali
                 try std.testing.expect(gray_vals[0] > gray_vals[1] and gray_vals[1] > gray_vals[2]);
             }
         }
+    }
+}
+
+test "SHM stripe hash tracks image crop and stacking order" {
+    const image: DrawImage = .{
+        .id = 1,
+        .gen = 1,
+        .dst_x = 0,
+        .dst_y = 0,
+        .dst_w = 8,
+        .dst_h = 8,
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = 4,
+        .src_h = 4,
+        .img_w = 8,
+        .img_h = 8,
+        .rgba = &.{},
+        .z_index = -1,
+    };
+    var original: u64 = 0;
+    ShmGpu.hashImage(&original, image);
+    inline for (.{ "src_x", "src_y", "src_w", "src_h", "z_index" }) |field| {
+        var changed = image;
+        @field(changed, field) += 1;
+        var hash: u64 = 0;
+        ShmGpu.hashImage(&hash, changed);
+        try std.testing.expect(hash != original);
     }
 }

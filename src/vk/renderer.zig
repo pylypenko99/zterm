@@ -1095,6 +1095,10 @@ pub const VulkanGpu = struct {
             h.update(std.mem.asBytes(&im.dst_y));
             h.update(std.mem.asBytes(&im.dst_w));
             h.update(std.mem.asBytes(&im.dst_h));
+            h.update(std.mem.asBytes(&im.src_x));
+            h.update(std.mem.asBytes(&im.src_y));
+            h.update(std.mem.asBytes(&im.src_w));
+            h.update(std.mem.asBytes(&im.src_h));
             h.update(std.mem.asBytes(&im.z_index));
         }
         return h.final();
@@ -1457,3 +1461,35 @@ pub const VulkanGpu = struct {
         r.frame_idx = (r.frame_idx + 1) % max_frames_in_flight;
     }
 };
+
+test "Vulkan frame hash tracks changes to the source crop alone" {
+    const gpu: VulkanGpu = .{
+        .gpa = std.testing.allocator,
+        .target = undefined,
+        .vk_loader = undefined,
+        .width = 8,
+        .height = 8,
+    };
+    const bg: Rgb = .{ .r = 0, .g = 0, .b = 0 };
+    const image: DrawImage = .{
+        .id = 1,
+        .gen = 1,
+        .dst_x = 0,
+        .dst_y = 0,
+        .dst_w = 8,
+        .dst_h = 8,
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = 4,
+        .src_h = 4,
+        .img_w = 8,
+        .img_h = 8,
+        .rgba = &.{},
+    };
+    const original = gpu.frameHash(bg, &.{}, &.{}, &.{}, &.{image});
+    inline for (.{ "src_x", "src_y", "src_w", "src_h" }) |field| {
+        var changed = image;
+        @field(changed, field) += 1;
+        try std.testing.expect(gpu.frameHash(bg, &.{}, &.{}, &.{}, &.{changed}) != original);
+    }
+}
