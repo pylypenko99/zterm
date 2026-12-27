@@ -338,6 +338,10 @@ Windows `ReleaseSafe` (`-Doptimize=safe`) chaos-стрес (256 КіБ `os.urand
 - **OpenGL**: `exit=0`, `DSR_OK` (до й після), `37` ресайзів, `IPC 28/28`, `stderr = 0 байт`, `Peak WS 163,8 MiB`.
 - **Vulkan (+ `VK_LAYER_KHRONOS_validation` instance+device)**: `exit=0`, `0` помилок валідації (`VUID`), `DSR_OK` (до й після), `32` ресайзи, `IPC 29/29`, `Handles 342 -> 320`, `GDI 16 -> 16`, `USER 16 -> 16`, `Peak WS 190,6 MiB`.
 
+Візуальний паритет Windows `OpenGL` vs `Vulkan` (`800×528`, `Consolas 14pt`, `padding=0`, TrueColor-смуги, 5 стилів підкреслення, bold/italic/strike/inverse/overline/dim, лігатури, кирилиця+CJK, color/ZWJ-емодзі, boxdraw/Powerline, Kitty RGBA/PNG/crop + Sixel, split dimming + Command Palette):
+- **Scene 1 (Golden Main)**: `0 / 416 000` піксельних розбіжностей усередині вікна (`y=0..519`), `mean_abs_diff = 0,001/255`, `p99 = 0`, `>16: 0,003%` (лише 11 пікселів заокруглених нижніх кутів Windows 11).
+- **Scene 2 (Split Dimming + Command Palette)**: `0 / 416 000` розбіжностей усередині (`y=0..519`), `mean_abs_diff = 0,001/255`, `p99 = 0`, `>16: 0,002%` (10 пікселів кутів). TrueColor `(255,48,48)` / `(48,255,48)` / `(48,112,255)` і всі 4 графічні області збіглися попіксельно (`13 420` не-фонових пікселів на обох бекендах).
+
 Linux (headless `cage`, i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).
 
 Профілювання коротких рядків `short` (`y\r\n`, 16 МіБ, масштаб 125%, медіана 3 прогонів у headless `cage`, `scripts/bench-vs-foot.sh --mb=16 --runs=3 --scale=1.25 --payload=short`):
