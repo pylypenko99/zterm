@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a bug or unexpected behavior in zterm
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include enough detail to reproduce it reliably.
+  - type: input
+    id: version
+    attributes:
+      label: zterm version
+      placeholder: e.g. 0.1.3 (output of `zterm --version`)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (Wayland)
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Compositor / shell / keyboard layout
+      placeholder: e.g. Hyprland 0.45, fish 3.7, us+ua (or pwsh 7.4, OpenConsole 1.25)
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer backend
+      options:
+        - opengl (default)
+        - vulkan
+        - shm (Linux)
+        - auto
+        - gpu
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch zterm with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant config / logs
+      description: Paste any relevant snippet from `zterm.toml`, `zterm --check-config`, or stderr output.
+      render: text

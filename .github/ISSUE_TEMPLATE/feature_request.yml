@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest a new feature or enhancement for zterm
+labels: [enhancement]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or motivation
+      description: What workflow or pain point would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you expect the feature, keybinding, CLI flag, or config option to work.
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target platform
+      options:
+        - Both Linux & Windows
+        - Linux (Wayland) only
+        - Windows only
+  - type: input
+    id: module
+    attributes:
+      label: Related module (optional)
+      placeholder: e.g. mux, graphics, hints, shell_integration, scrollbar

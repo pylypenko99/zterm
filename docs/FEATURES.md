@@ -2,7 +2,9 @@
 
 Детальний огляд ключових функцій **zterm** із живими GIF-демонстраціями, записаними напряму з `zterm.exe` (OpenGL 3.3 Core + OpenConsole `1.25.2612.18001` + `Cascadia Code`).
 
-- Головна сторінка: [README.md](../README.md)
+- Головна сторінка: [README.md](../README.md) · [README.uk.md](../README.uk.md)
+- Встановлення: [INSTALL.md](INSTALL.md)
+- Інтеграція з оболонкою: [SHELL-INTEGRATION.md](SHELL-INTEGRATION.md)
 - Повний довідник параметрів: [CONFIG.md](CONFIG.md)
 - Приклад конфігу: [zterm.example.toml](zterm.example.toml)
 

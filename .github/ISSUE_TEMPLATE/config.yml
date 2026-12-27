@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation Guide
+    url: https://github.com/pylypenko99/zterm/blob/main/docs/INSTALL.md
+    about: Step-by-step installation for Windows, Linux, and Arch Linux (AUR).
+  - name: Configuration Reference
+    url: https://github.com/pylypenko99/zterm/blob/main/docs/CONFIG.md
+    about: Full reference for zterm.toml options, themes, keybindings, and modules.
