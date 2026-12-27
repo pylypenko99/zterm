@@ -415,7 +415,8 @@ const App = struct {
     cfg: Config,
     cfg_arena: std.heap.ArenaAllocator,
     cfg_path: []const u8,
-    cfg_time: ?i96,
+    cfg_imports: []const []const u8 = &.{},
+    cfg_stamp: u64 = 0,
     sys: config.System,
     hwnd: c.HWND = null,
     host: ?*Host = null,
@@ -811,12 +812,19 @@ const App = struct {
         defer a.gpa.free(path);
         std.Io.Dir.cwd().writeFile(a.sys.io, .{ .sub_path = path, .data = text }) catch return;
 
-        const pager_cmd = if (a.cfg.modules.shell_integration.pipe_pager.len > 0)
-            (std.fmt.allocPrint(a.gpa, "{s} \"{s}\"", .{ a.cfg.modules.shell_integration.pipe_pager, path }) catch return)
-        else
-            (std.fmt.allocPrint(a.gpa, "more < \"{s}\" & del /q \"{s}\"", .{ path, path }) catch return);
-        defer a.gpa.free(pager_cmd);
-        a.newTab(&.{ "cmd.exe", "/c", pager_cmd });
+        if (a.cfg.modules.shell_integration.pipe_pager.len > 0) {
+            const pager_cmd = std.fmt.allocPrint(a.gpa, "{s} \"{s}\"", .{ a.cfg.modules.shell_integration.pipe_pager, path }) catch return;
+            defer a.gpa.free(pager_cmd);
+            a.newTab(&.{ "cmd.exe", "/c", pager_cmd });
+        } else {
+            const ps_cmd = std.fmt.allocPrint(
+                a.gpa,
+                "Get-Content -LiteralPath '{s}' -Encoding UTF8 -Raw; Remove-Item -LiteralPath '{s}' -Force -ErrorAction SilentlyContinue; Read-Host 'Press Enter to close'",
+                .{ path, path },
+            ) catch return;
+            defer a.gpa.free(ps_cmd);
+            a.newTab(&.{ "powershell.exe", "-NoProfile", "-Command", ps_cmd });
+        }
     }
 
     fn updateImePos(a: *App) void {
@@ -1455,7 +1463,7 @@ const App = struct {
             a.redraw();
             return;
         };
-        a.cfg_time = config.modified(a.sys, a.cfg_path);
+        a.cfg_stamp = configStamp(a.sys, a.cfg_path, a.cfg_imports);
         a.checkConfig(true);
         ap.acquire();
         ap.state.editor.setStatus("Saved", true, false);
@@ -2106,16 +2114,31 @@ const App = struct {
         a.relayout();
     }
 
+    fn configStamp(sys: config.System, cfg_path: []const u8, imports: []const []const u8) u64 {
+        var h = std.hash.Wyhash.init(0);
+        const main_m: i96 = config.modified(sys, cfg_path) orelse 0;
+        h.update(std.mem.asBytes(&main_m));
+        for (imports) |imp| {
+            const m: i96 = config.modified(sys, imp) orelse 0;
+            h.update(imp);
+            h.update(std.mem.asBytes(&m));
+        }
+        return h.final();
+    }
+
     fn checkConfig(a: *App, force: bool) void {
         if (!force and !a.cfg.live_reload) return;
-        const time = config.modified(a.sys, a.cfg_path);
-        if (!force and (time == null or time == a.cfg_time)) return;
+        const stamp = configStamp(a.sys, a.cfg_path, a.cfg_imports);
+        if (!force and stamp == a.cfg_stamp) return;
         var arena = std.heap.ArenaAllocator.init(a.gpa);
-        const cfg = config.load(arena.allocator(), a.sys, a.cfg_path) catch {
+        const loaded = config.loadWithImports(arena.allocator(), a.sys, a.cfg_path) catch {
+            a.cfg_stamp = stamp;
             arena.deinit();
             return;
         };
-        a.cfg_time = time;
+        const cfg = loaded.cfg;
+        a.cfg_imports = loaded.imports;
+        a.cfg_stamp = configStamp(a.sys, a.cfg_path, loaded.imports);
         const old = a.cfg_arena;
         const old_theme_mode = a.cfg.modules.theme.mode;
         const size_changed = cfg.font_size != a.cfg.font_size;
@@ -2457,7 +2480,8 @@ const Host = struct {
         errdefer if (arena_owned) arena.deinit();
         const cfg_path = try arena.allocator().dupe(u8, opts.cfg_override orelse h.cfg_path);
         const session_ov: ?[]const u8 = if (opts.session_override) |so| try arena.allocator().dupe(u8, so) else null;
-        var cfg = config.loadOrDefault(arena.allocator(), h.sys, cfg_path);
+        const loaded = config.loadOrDefaultWithImports(arena.allocator(), h.sys, cfg_path);
+        var cfg = loaded.cfg;
         if (opts.shell_override orelse h.default_shell) |sh| {
             const sh_slice = try arena.allocator().alloc([]const u8, 1);
             sh_slice[0] = try arena.allocator().dupe(u8, sh);
@@ -2571,7 +2595,8 @@ const Host = struct {
             .cfg = cfg,
             .cfg_arena = arena,
             .cfg_path = cfg_path,
-            .cfg_time = config.modified(h.sys, cfg_path),
+            .cfg_imports = loaded.imports,
+            .cfg_stamp = App.configStamp(h.sys, cfg_path, loaded.imports),
             .sys = h.sys,
             .hwnd = hwnd,
             .host = h,

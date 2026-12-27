@@ -932,6 +932,10 @@ pub const State = struct {
                 s.vi_pos.x = g.cols - 1;
                 moved = true;
             },
+            .char('4') => if (mods.shift) {
+                s.vi_pos.x = g.cols - 1;
+                moved = true;
+            } else return false,
             .char('G') => {
                 s.vi_pos.row = if (mods.shift) max_row else min_row;
                 moved = true;
@@ -1613,6 +1617,11 @@ test "app state: scroll pinning, vi mode, search, prompt jumps, kitty, and paste
     try std.testing.expect(s.vi_mode);
     const fr = s.frame(0, 0);
     try std.testing.expect(fr.vi_cursor != null);
+    // Shift+4 acts as '$' even on non-Latin layouts where it produces a different char
+    s.vi_pos.x = 0;
+    fx = .{};
+    s.keyEvent(.char('4'), ';', .{ .shift = true }, .press, &fx);
+    try std.testing.expectEqual(s.term.screen().cols - 1, s.vi_pos.x);
     try std.testing.expect(fr.status_bar != null);
     fx = .{};
     s.keyEvent(.char('V'), 'v', .{}, .press, &fx);
