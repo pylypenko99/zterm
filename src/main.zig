@@ -1705,6 +1705,16 @@ const App = struct {
         }
         if (fx.save_session) a.saveSession(null) catch {};
         if (fx.restore_session) a.restoreSession(null) catch {};
+        if (fx.detach_session) {
+            if (a.host) |h| {
+                if (h.server_mode) if (a.session_name) |sn| {
+                    const name_copy = a.gpa.dupe(u8, sn) catch null;
+                    defer if (name_copy) |nc| a.gpa.free(nc);
+                    if (name_copy) |nc| h.detachWindow(a, nc) catch {};
+                    return;
+                };
+            }
+        }
         if (fx.config_editor_open) a.openConfigEditor();
         if (fx.config_editor_preview) a.previewConfigEditor();
         if (fx.config_editor_validate) {
@@ -2698,6 +2708,16 @@ const Host = struct {
                 a.redraw();
                 return a;
             }
+        }
+        for (h.windows.items) |w| {
+            if (w.session_name) |sn| if (std.mem.eql(u8, sn, name)) {
+                if (w.client_pipe) |old| win_server.sendExit(old, 0);
+                w.client_pipe = client_pipe;
+                _ = c.ShowWindow(w.hwnd, c.SW_SHOW);
+                _ = c.SetForegroundWindow(w.hwnd);
+                w.redraw();
+                return w;
+            };
         }
         return h.createWindow(.{
             .session_name = name,

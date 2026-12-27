@@ -306,9 +306,9 @@ vi_mode_style = "None"
 [selection]
 
 # Автоматично копіювати виділений текст у системний буфер обміну (Clipboard).
-# Тип: bool | За замовчуванням: false
+# Тип: bool | За замовчуванням: true
 # Примітка: Wayland Primary Selection налаштовується у [modules.primary_selection].
-save_to_clipboard = false
+save_to_clipboard = true
 
 # Символи-роздільники слів для подвійного кліку миші.
 # За замовчуванням: ",│`|:\"' ()[]{}<>\t"

@@ -258,7 +258,7 @@ pub const Snapshot = struct {
     unfocused_hollow: bool = true,
     history: usize = 10_000,
     scroll_multiplier: i32 = 3,
-    copy_on_select: bool = false,
+    copy_on_select: bool = true,
     // Mux & UI
     show_tab_bar: config.modules.TabBarVisibility = .auto,
     split_gap: i32 = 2,

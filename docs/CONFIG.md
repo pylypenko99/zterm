@@ -175,7 +175,7 @@ blur = true
 
 | Параметр | Тип | За замовчуванням | Опис |
 |---|---|---|---|
-| `save_to_clipboard` | bool | `false` | Автокопіювання виділеного тексту в clipboard |
+| `save_to_clipboard` | bool | `true` | Автокопіювання виділеного тексту в clipboard |
 | `semantic_escape_chars` | string | типові роздільники | Символи-межі для подвійного кліку (виділення слова) |
 
 ### `[colors]` та `[colors.light]`
