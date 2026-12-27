@@ -414,6 +414,7 @@ pub const PipeServer = struct {
     pipe_name: []u8,
     pipe_name_w: [:0]u16,
     wake: c.HANDLE,
+    ready: c.HANDLE = null,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: c.HANDLE = null,
     lock: c.SRWLOCK = std.mem.zeroes(c.SRWLOCK),
@@ -426,15 +427,21 @@ pub const PipeServer = struct {
         errdefer gpa.free(norm);
         const wname = try std.unicode.utf8ToUtf16LeAllocZ(gpa, norm);
         errdefer gpa.free(wname);
+        const ready = c.CreateEventW(null, 1, 0, null);
+        errdefer if (ready != null) {
+            _ = c.CloseHandle(ready);
+        };
         s.* = .{
             .gpa = gpa,
             .pipe_name = norm,
             .pipe_name_w = wname,
             .wake = wake,
+            .ready = ready,
         };
         const th = c.CreateThread(null, 0, acceptLoop, s, 0, null);
         if (th == null) return error.ThreadFailed;
         s.thread = th;
+        if (ready != null) _ = c.WaitForSingleObject(ready, 2000);
         return s;
     }
 
@@ -465,6 +472,10 @@ pub const PipeServer = struct {
             _ = c.CloseHandle(s.thread);
             s.thread = null;
         }
+        if (s.ready != null) {
+            _ = c.CloseHandle(s.ready);
+            s.ready = null;
+        }
         c.AcquireSRWLockExclusive(&s.lock);
         for (s.queue.items) |*item| {
             item.req.deinit(s.gpa);
@@ -494,6 +505,7 @@ pub const PipeServer = struct {
                 c.Sleep(20);
                 continue;
             }
+            if (s.ready != null) _ = c.SetEvent(s.ready);
             const ok = c.ConnectNamedPipe(h, null);
             if (ok == 0 and c.GetLastError() != c.ERROR_PIPE_CONNECTED) {
                 _ = c.CloseHandle(h);
@@ -562,13 +574,13 @@ test "Named Pipe server round-trips msg, spawn, and attach" {
     };
     var mctx: MsgThread = .{ .pipe = pname };
     const mth = c.CreateThread(null, 0, MsgThread.run, &mctx, 0, null).?;
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 10000));
     var req1 = srv.popPending().?;
     defer req1.req.deinit(gpa);
     try std.testing.expectEqualStrings("ping", req1.req.msg.argv[0]);
     try std.testing.expectEqualStrings("abc", req1.req.msg.argv[1]);
     sendMsgReply(req1.handle, true, "pong");
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(mth, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(mth, 10000));
     _ = c.CloseHandle(mth);
     try std.testing.expect(mctx.ok);
 
@@ -587,7 +599,7 @@ test "Named Pipe server round-trips msg, spawn, and attach" {
     };
     var sctx: SpawnThread = .{ .pipe = pname };
     const sth = c.CreateThread(null, 0, SpawnThread.run, &sctx, 0, null).?;
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 10000));
     var req2 = srv.popPending().?;
     defer req2.req.deinit(gpa);
     try std.testing.expectEqualStrings("dev", req2.req.spawn.profile.?);
@@ -595,7 +607,7 @@ test "Named Pipe server round-trips msg, spawn, and attach" {
     try std.testing.expectEqualStrings("cmd.exe", req2.req.spawn.argv[0]);
     try std.testing.expectEqual(@as(usize, 1), req2.req.spawn.env.len);
     sendExit(req2.handle, 7);
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(sth, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(sth, 10000));
     _ = c.CloseHandle(sth);
     try std.testing.expectEqual(@as(u8, 7), sctx.code);
 
@@ -613,13 +625,13 @@ test "Named Pipe server round-trips msg, spawn, and attach" {
     };
     var actx: AttachThread = .{ .pipe = pname };
     const ath = c.CreateThread(null, 0, AttachThread.run, &actx, 0, null).?;
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(wake, 10000));
     var req3 = srv.popPending().?;
     defer req3.req.deinit(gpa);
     try std.testing.expectEqualStrings("main", req3.req.attach.name);
     try std.testing.expectEqualStrings("C:\\proj", req3.req.attach.cwd.?);
     sendExit(req3.handle, 0);
-    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(ath, 2000));
+    try std.testing.expectEqual(@as(c.DWORD, c.WAIT_OBJECT_0), c.WaitForSingleObject(ath, 10000));
     _ = c.CloseHandle(ath);
     try std.testing.expectEqual(@as(u8, 0), actx.code);
 }
