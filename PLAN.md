@@ -252,6 +252,8 @@ max_memory_mb = 32
 | 1 | 9.1 / IPC | Windows 11 | `zterm msg modules` / `zterm msg module links toggle` | Список і живе перемикання модулів / `unknown command: modules` | Виправлено (Win11 перевірено) |
 | 2 | 9.1 / CLI | Windows 11 | `zterm --list-profiles` за відсутності конфігу | Лише вивід профілів без запису на диск / створювався `zterm.toml` | Виправлено (Win11 перевірено) |
 | 3 | 9.1 / CLI | Windows 11 / Linux | `zterm --nonexistent-flag` (або `zterm-client --bad`) | Помилка `unknown option` і код 1 / спроба запуску прапора як команди (`CreateProcess`) | Виправлено (Win11 перевірено) |
+| 4 | 9.2 / Kitty | Windows 11 | `CSI >3u` / `CSI >11u`, автоповтор і відпускання клавіші | Події `:2` (repeat) і `:3` (release) / відправлявся лише `press` без `WM_KEYUP` та біта 30 `lParam` | Виправлено (Win11 перевірено) |
+| 5 | 9.2 / Kitty | Windows 11 / Linux | `CSI >1u`, далі `zterm msg module kitty_keyboard toggle`, натиснути `Esc` | Звичайний `\x1b` після вимкнення модуля / усе ще кодувався `\x1b[27u` | Виправлено (Win11 перевірено) |
 
 ## Заміри
 

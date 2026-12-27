@@ -1196,7 +1196,7 @@ pub const State = struct {
 
         if (s.vi_mode and s.handleViKey(key, mods, kind, out)) return;
 
-        const kitty_flags = s.term.keyboardFlags();
+        const kitty_flags: u8 = if (s.term.features.kitty_keyboard) s.term.keyboardFlags() else 0;
         var buf: [64]u8 = undefined;
         if (input.encodeKeyKitty(&buf, key, text_cp, mods, kind, s.term.modes.app_cursor, kitty_flags)) |seq| {
             out.appendWrite(seq);
@@ -1611,6 +1611,22 @@ test "app state: scroll pinning, vi mode, search, prompt jumps, kitty, and paste
 
     // Kitty keyboard protocol active
     s.feed("\x1b[>1u");
+    fx = .{};
+    s.keyEvent(.escape, null, .{}, .press, &fx);
+    try std.testing.expectEqualStrings("\x1b[27u", fx.writeSlice());
+
+    // Disabling kitty_keyboard live stops encoding and queries immediately
+    s.cfg.modules.kitty_keyboard.enabled = false;
+    s.syncModules();
+    fx = .{};
+    s.keyEvent(.escape, null, .{}, .press, &fx);
+    try std.testing.expectEqualStrings("\x1b", fx.writeSlice());
+    s.feed("\x1b[?u");
+    try std.testing.expectEqualStrings("", s.term.reply.items);
+
+    // Re-enabling restores Kitty encoding
+    s.cfg.modules.kitty_keyboard.enabled = true;
+    s.syncModules();
     fx = .{};
     s.keyEvent(.escape, null, .{}, .press, &fx);
     try std.testing.expectEqualStrings("\x1b[27u", fx.writeSlice());

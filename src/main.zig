@@ -1794,10 +1794,19 @@ const App = struct {
             p.state.pending_paste_active or p.state.hints_active;
     }
 
-    fn key(a: *App, vk: u32) bool {
+    fn key(a: *App, vk: u32, kind: input.KeyEventKind) bool {
         const k = keyFromVk(vk) orelse return false;
         const mods = heldMods();
         if (mods.alt and vk == c.VK_F4) return false;
+        if (kind == .release) {
+            const p = a.activePane();
+            var fx: appmod.Effects = .{};
+            p.acquire();
+            p.state.keyEvent(k, null, mods, .release, &fx);
+            p.unlock();
+            if (fx.write_len > 0) a.applyEffects(p, &fx);
+            return false;
+        }
         a.last_activity_ms = c.GetTickCount64();
         if (a.cfg.hide_mouse_when_typing and !a.mouse_hidden) {
             a.mouse_hidden = true;
@@ -1813,7 +1822,7 @@ const App = struct {
         p.acquire();
         p.state.cursor_on = true;
         const modal = isModal(p);
-        p.state.keyEvent(k, null, mods, .press, &fx);
+        p.state.keyEvent(k, null, mods, kind, &fx);
         p.unlock();
         if (modal and fx.unhandled) return false;
         if (fx.unhandled) return false;
@@ -2210,11 +2219,11 @@ const App = struct {
             c.WM_CHAR => a.char(@truncate(wp), false),
             c.WM_SYSCHAR => if (wp == ' ') return null else a.char(@truncate(wp), true),
             c.WM_IME_STARTCOMPOSITION => {
-                a.updateImePos();
+                if (a.cfg.modules.ime.enabled) a.updateImePos();
                 return null;
             },
             c.WM_IME_COMPOSITION => {
-                a.handleImeComposition(lp);
+                if (a.cfg.modules.ime.enabled) a.handleImeComposition(lp);
                 return null;
             },
             c.WM_IME_ENDCOMPOSITION => {
@@ -2281,7 +2290,12 @@ const App = struct {
             while (c.PeekMessageW(&msg, null, 0, 0, c.PM_REMOVE) != 0) {
                 if (msg.message == c.WM_QUIT) return;
                 const is_key = msg.message == c.WM_KEYDOWN or msg.message == c.WM_SYSKEYDOWN;
-                if (is_key and a.key(@intCast(msg.wParam))) continue;
+                if (is_key) {
+                    const kind: input.KeyEventKind = if ((@as(usize, @bitCast(msg.lParam)) & (1 << 30)) != 0) .repeat else .press;
+                    if (a.key(@intCast(msg.wParam), kind)) continue;
+                } else if (msg.message == c.WM_KEYUP or msg.message == c.WM_SYSKEYUP) {
+                    _ = a.key(@intCast(msg.wParam), .release);
+                }
                 _ = c.TranslateMessage(&msg);
                 _ = c.DispatchMessageW(&msg);
             }
@@ -3052,6 +3066,9 @@ const Host = struct {
             }
             w.syncGpuAndFont();
             w.applyOpacity();
+            if (!w.cfg.modules.ime.enabled) {
+                w.ime_preedit.clearRetainingCapacity();
+            }
             if (std.mem.eql(u8, argv[1], "ligatures") or std.mem.eql(u8, argv[1], "color_emoji")) {
                 w.reloadFont();
             }
@@ -3083,7 +3100,14 @@ const Host = struct {
                     const ptr = c.GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA_IDX);
                     if (ptr != 0) {
                         const a: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
-                        if (a.key(@intCast(msg.wParam))) continue;
+                        const kind: input.KeyEventKind = if ((@as(usize, @bitCast(msg.lParam)) & (1 << 30)) != 0) .repeat else .press;
+                        if (a.key(@intCast(msg.wParam), kind)) continue;
+                    }
+                } else if (msg.message == c.WM_KEYUP or msg.message == c.WM_SYSKEYUP) {
+                    const ptr = c.GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA_IDX);
+                    if (ptr != 0) {
+                        const a: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
+                        _ = a.key(@intCast(msg.wParam), .release);
                     }
                 }
                 _ = c.TranslateMessage(&msg);
