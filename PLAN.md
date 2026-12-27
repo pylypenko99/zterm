@@ -334,6 +334,10 @@ Windows soak-тест (`scripts/soak-win.ps1`, 16 с, потік 24-bit SGR + к
 - **OpenGL**: `exit=0`, `WS 83,46 -> 105,77 MiB`, `Handles 326 -> 319 (−7)`, `GDI 18 -> 18 (0)`, `USER 20 -> 20 (0)`.
 - **Vulkan (+ `VK_LAYER_KHRONOS_validation`)**: `exit=0`, `0` помилок валідації, `WS 96,07 -> 104,94 MiB`, `Handles 356 -> 349 (−7)`, `GDI 16 -> 16 (0)`, `USER 17 -> 16 (−1)`.
 
+Windows `ReleaseSafe` (`-Doptimize=safe`) chaos-стрес (256 КіБ `os.urandom`, 69 КіБ ворожих VT/SGR/Kitty/Sixel послідовностей, 1 МіБ рядок без `\n`, 5000 комбінуючих знаків, 256 КіБ OSC/DCS/APC + ST, далі 8 с потоку SGR/CJK/ZWJ/Kitty/Sixel + швидкий екстремальний resize `80×60`..`1400×900` + конкурентний IPC-шторм):
+- **OpenGL**: `exit=0`, `DSR_OK` (до й після), `37` ресайзів, `IPC 28/28`, `stderr = 0 байт`, `Peak WS 163,8 MiB`.
+- **Vulkan (+ `VK_LAYER_KHRONOS_validation` instance+device)**: `exit=0`, `0` помилок валідації (`VUID`), `DSR_OK` (до й після), `32` ресайзи, `IPC 29/29`, `Handles 342 -> 320`, `GDI 16 -> 16`, `USER 16 -> 16`, `Peak WS 190,6 MiB`.
+
 Linux (headless `cage`, i7-8550U, грудень 2026): `zterm` випередив `foot 1.28.0 +pgo` на всіх 7 end-to-end тестах 16 МіБ (`ascii` 35.4 vs 24.9, `sgr` 53.7 vs 36.1, `cyrillic` 43.2 vs 18.1, `cjk` 24.9 vs 17.6, `cursor` 77.2 vs 70.2, `scroll_region` 22.7 vs 18.1 МіБ/с).
 
 Профілювання коротких рядків `short` (`y\r\n`, 16 МіБ, масштаб 125%, медіана 3 прогонів у headless `cage`, `scripts/bench-vs-foot.sh --mb=16 --runs=3 --scale=1.25 --payload=short`):
