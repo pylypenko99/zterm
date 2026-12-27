@@ -358,6 +358,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
             i += 1;
             cfg_override = args[i];
+        } else if (a.len > 1 and a[0] == '-') {
+            const msg = std.fmt.allocPrint(gpa, "zterm: unknown option: {s}\n", .{a}) catch "zterm: unknown option\n";
+            server.writeAll(2, msg) catch {};
+            std.process.exit(1);
         } else {
             try cmd.append(arena, a);
             while (i + 1 < args.len) {

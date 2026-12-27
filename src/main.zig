@@ -3019,6 +3019,44 @@ const Host = struct {
             } else {
                 win_server.sendMsgReply(pipe, false, "usage: config-editor [open|close|cancel|revert]");
             }
+        } else if (std.mem.eql(u8, cmd, "modules")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(h.gpa);
+            w.cfg.modules.formatStatus(h.gpa, &out) catch {};
+            win_server.sendMsgReply(pipe, true, out.items);
+        } else if (std.mem.eql(u8, cmd, "module")) {
+            if (argv.len < 3) {
+                win_server.sendMsgReply(pipe, false, "usage: module <name> <on|off|toggle>");
+                return;
+            }
+            const st: config.modules.ToggleState = if (std.mem.eql(u8, argv[2], "on"))
+                .on
+            else if (std.mem.eql(u8, argv[2], "off"))
+                .off
+            else if (std.mem.eql(u8, argv[2], "toggle"))
+                .toggle
+            else {
+                win_server.sendMsgReply(pipe, false, "expected on|off|toggle");
+                return;
+            };
+            if (!w.cfg.modules.setEnabled(argv[1], st)) {
+                win_server.sendMsgReply(pipe, false, "unknown module");
+                return;
+            }
+            w.workspace.show_single_tab_bar = (w.cfg.modules.mux.show_tab_bar == .always) or w.broadcast_input;
+            for (w.panes.items) |pane| {
+                pane.acquire();
+                pane.state.cfg.modules = w.cfg.modules;
+                pane.state.syncModules();
+                pane.unlock();
+            }
+            w.syncGpuAndFont();
+            w.applyOpacity();
+            if (std.mem.eql(u8, argv[1], "ligatures") or std.mem.eql(u8, argv[1], "color_emoji")) {
+                w.reloadFont();
+            }
+            w.relayout();
+            win_server.sendMsgReply(pipe, true, "ok");
         } else {
             const msg = std.fmt.allocPrint(h.gpa, "unknown command: {s}", .{cmd}) catch "unknown command";
             defer h.gpa.free(msg);
@@ -3390,6 +3428,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--session-name") and i + 1 < args.len) {
             i += 1;
             attach_name = args[i];
+        } else if (a.len > 1 and a[0] == '-') {
+            const msg = std.fmt.allocPrint(gpa, "zterm: unknown option: {s}\n", .{a}) catch "zterm: unknown option\n";
+            writeConsole(true, msg);
+            c.ExitProcess(1);
         } else {
             try cmd.append(init.arena.allocator(), a);
             while (i + 1 < args.len) {
@@ -3400,7 +3442,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const path = cfg_override orelse if (check_config_mode or init_config_mode)
+    const path = cfg_override orelse if (check_config_mode or init_config_mode or list_profiles_mode)
         try config.defaultPath(gpa, sys)
     else
         try config.ensureDefaultPath(gpa, sys);

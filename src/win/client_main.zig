@@ -120,6 +120,10 @@ pub fn main(init: std.process.Init) !void {
         } else if ((std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--working-directory")) and i + 1 < args.len) {
             i += 1;
             wd_override = args[i];
+        } else if (a.len > 1 and a[0] == '-') {
+            const msg = std.fmt.allocPrint(gpa, "zterm-client: unknown option: {s}\n", .{a}) catch "zterm-client: unknown option\n";
+            writeStd(true, msg);
+            c.ExitProcess(1);
         } else {
             try cmd.append(arena, a);
             while (i + 1 < args.len) {

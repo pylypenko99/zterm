@@ -249,7 +249,9 @@ max_memory_mb = 32
 
 | № | Пункт | ОС / рендер | Як відтворити | Очікувано / фактично | Статус |
 |---|---|---|---|---|---|
-| | | | | | |
+| 1 | 9.1 / IPC | Windows 11 | `zterm msg modules` / `zterm msg module links toggle` | Список і живе перемикання модулів / `unknown command: modules` | Виправлено (Win11 перевірено) |
+| 2 | 9.1 / CLI | Windows 11 | `zterm --list-profiles` за відсутності конфігу | Лише вивід профілів без запису на диск / створювався `zterm.toml` | Виправлено (Win11 перевірено) |
+| 3 | 9.1 / CLI | Windows 11 / Linux | `zterm --nonexistent-flag` (або `zterm-client --bad`) | Помилка `unknown option` і код 1 / спроба запуску прапора як команди (`CreateProcess`) | Виправлено (Win11 перевірено) |
 
 ## Заміри
 
