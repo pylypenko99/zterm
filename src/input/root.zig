@@ -287,6 +287,7 @@ const shift: Mods = .{ .shift = true };
 
 pub const default_bindings = [_]Binding{
     .{ .key = .char('C'), .mods = cs, .action = .copy },
+    .{ .key = .insert, .mods = ctrl, .action = .copy },
     .{ .key = .char('V'), .mods = cs, .action = .paste },
     .{ .key = .insert, .mods = shift, .action = .paste },
     .{ .key = .char(' '), .mods = cs, .action = .toggle_vi_mode },

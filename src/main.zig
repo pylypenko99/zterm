@@ -897,6 +897,20 @@ const App = struct {
             }
         }
         if (e.clipboard_set) a.setClipboard(p.state.term.clipboard.items);
+        if (e.clipboard_get) {
+            if (a.getClipboard()) |txt| {
+                defer a.gpa.free(txt);
+                if (appmod.State.formatOsc52Reply(a.gpa, txt)) |reply| {
+                    defer a.gpa.free(reply);
+                    p.pty.write(reply);
+                } else |_| {}
+            } else {
+                if (appmod.State.formatOsc52Reply(a.gpa, "")) |reply| {
+                    defer a.gpa.free(reply);
+                    p.pty.write(reply);
+                } else |_| {}
+            }
+        }
         if (e.bell) {
             if (a.cfg.bell_duration_ms > 0) a.bell_until_ms = c.GetTickCount64() + a.cfg.bell_duration_ms;
             if (a.cfg.bell_command.len > 0) a.launch(a.cfg.bell_command) else _ = c.MessageBeep(0);
@@ -1047,6 +1061,15 @@ const App = struct {
         defer _ = c.CloseClipboard();
         _ = c.EmptyClipboard();
         if (c.SetClipboardData(c.CF_UNICODETEXT, mem) == null) _ = c.GlobalFree(mem);
+    }
+
+    fn getClipboard(a: *App) ?[]u8 {
+        if (!a.openClipboard()) return null;
+        defer _ = c.CloseClipboard();
+        const h = c.GetClipboardData(c.CF_UNICODETEXT) orelse return null;
+        const src: [*:0]const u16 = @ptrCast(@alignCast(c.GlobalLock(h) orelse return null));
+        defer _ = c.GlobalUnlock(h);
+        return std.unicode.utf16LeToUtf8Alloc(a.gpa, std.mem.span(src)) catch null;
     }
 
     fn paste(a: *App, p: *Pane) void {

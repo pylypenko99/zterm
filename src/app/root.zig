@@ -1438,6 +1438,18 @@ pub const State = struct {
         if (bracketed) try out.appendSlice(gpa, "\x1b[201~");
     }
 
+    /// Formats an OSC 52 clipboard query response (`ESC ] 52 ; c ; <base64> BEL`), capped at 1 MiB.
+    pub fn formatOsc52Reply(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+        const capped = text[0..@min(text.len, 1 << 20)];
+        const enc_len = std.base64.standard.Encoder.calcSize(capped.len);
+        const prefix = "\x1b]52;c;";
+        const out = try gpa.alloc(u8, prefix.len + enc_len + 1);
+        @memcpy(out[0..prefix.len], prefix);
+        _ = std.base64.standard.Encoder.encode(out[prefix.len .. prefix.len + enc_len], capped);
+        out[prefix.len + enc_len] = 0x07;
+        return out;
+    }
+
     pub fn frame(s: *State, pad_x: i32, pad_y: i32) render.Frame {
         const style = s.term.cursor_style orelse s.cfg.cursor;
         var status: ?[]const u8 = null;
@@ -1636,6 +1648,14 @@ test "app state: scroll pinning, vi mode, search, prompt jumps, kitty, and paste
     defer pasted.deinit(gpa);
     try State.formatPaste(gpa, "a\x1b[201~\r\nb\nc", true, &pasted);
     try std.testing.expectEqualStrings("\x1b[200~a[201~\rb\rc\x1b[201~", pasted.items);
+
+    // OSC 52 clipboard read reply
+    const o52 = try State.formatOsc52Reply(gpa, "OSC52_READ_ME");
+    defer gpa.free(o52);
+    try std.testing.expectEqualStrings("\x1b]52;c;T1NDNTJfUkVBRF9NRQ==\x07", o52);
+    const o52_empty = try State.formatOsc52Reply(gpa, "");
+    defer gpa.free(o52_empty);
+    try std.testing.expectEqualStrings("\x1b]52;c;\x07", o52_empty);
 }
 
 test "app state: clickable wrapped URLs, hover, drag suppression, and URL hints" {

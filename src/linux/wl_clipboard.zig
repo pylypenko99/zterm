@@ -65,6 +65,22 @@ pub fn requestPaste(app: *WaylandApp, w: *Window, p: *Pane, use_primary: bool) v
     pasteText(w, p, text.items);
 }
 
+pub fn readClipboard(app: *WaylandApp) ?[]u8 {
+    if (app.data_src != null) return app.gpa.dupe(u8, app.clipboard_text.items) catch null;
+    const offer = app.current_offer orelse return null;
+    var fds: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
+    c.wl_data_offer_receive(offer, "text/plain;charset=utf-8", fds[1]);
+    _ = linux.close(fds[1]);
+    _ = c.wl_display_flush(app.display);
+    var text = readPipeWithTimeout(app.gpa, fds[0], 1 << 20);
+    _ = linux.close(fds[0]);
+    return text.toOwnedSlice(app.gpa) catch {
+        text.deinit(app.gpa);
+        return null;
+    };
+}
+
 fn pasteText(w: *Window, p: *Pane, text: []const u8) void {
     if (text.len == 0) return;
     p.lock();

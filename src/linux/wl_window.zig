@@ -13,6 +13,7 @@ const gpu_mod = @import("gpu.zig");
 const LinuxGpu = gpu_mod.LinuxGpu;
 const DrawImage = gpu_mod.DrawImage;
 const server = @import("server.zig");
+const wl_clipboard = @import("wl_clipboard.zig");
 const wl_util = @import("wl_util.zig");
 const wl = @import("wayland.zig");
 const WaylandApp = wl.WaylandApp;
@@ -722,6 +723,20 @@ pub const Window = struct {
             }
         }
         if (ev.clipboard_set) w.app.setClipboard(p.state.term.clipboard.items);
+        if (ev.clipboard_get) {
+            if (wl_clipboard.readClipboard(w.app)) |txt| {
+                defer w.gpa.free(txt);
+                if (appmod.State.formatOsc52Reply(w.gpa, txt)) |reply| {
+                    defer w.gpa.free(reply);
+                    p.pty.write(reply);
+                } else |_| {}
+            } else {
+                if (appmod.State.formatOsc52Reply(w.gpa, "")) |reply| {
+                    defer w.gpa.free(reply);
+                    p.pty.write(reply);
+                } else |_| {}
+            }
+        }
         if (ev.bell) {
             if (w.cfg.bell_duration_ms > 0) {
                 w.bell_until_ms = wl_util.nowMs() + w.cfg.bell_duration_ms;

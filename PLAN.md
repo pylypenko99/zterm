@@ -254,6 +254,7 @@ max_memory_mb = 32
 | 3 | 9.1 / CLI | Windows 11 / Linux | `zterm --nonexistent-flag` (або `zterm-client --bad`) | Помилка `unknown option` і код 1 / спроба запуску прапора як команди (`CreateProcess`) | Виправлено (Win11 перевірено) |
 | 4 | 9.2 / Kitty | Windows 11 | `CSI >3u` / `CSI >11u`, автоповтор і відпускання клавіші | Події `:2` (repeat) і `:3` (release) / відправлявся лише `press` без `WM_KEYUP` та біта 30 `lParam` | Виправлено (Win11 перевірено) |
 | 5 | 9.2 / Kitty | Windows 11 / Linux | `CSI >1u`, далі `zterm msg module kitty_keyboard toggle`, натиснути `Esc` | Звичайний `\x1b` після вимкнення модуля / усе ще кодувався `\x1b[27u` | Виправлено (Win11 перевірено) |
+| 6 | 9.3 / OSC 52 | Windows 11 / Linux | `terminal.osc52 = "CopyPaste"`, вивести `\x1b]52;c;?\x07` | Повернення буфера обміну в base64 / `e.clipboard_get` не оброблявся (порожня відповідь) | Виправлено (Win11 перевірено) |
 
 ## Заміри
 
