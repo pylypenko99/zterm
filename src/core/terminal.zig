@@ -11,7 +11,7 @@ const Cell = cell.Cell;
 const Color = cell.Color;
 const Csi = parser.Csi;
 
-pub const version = "0.1.2";
+pub const version = "0.1.3";
 
 pub const Charset = enum { ascii, graphics, uk };
 pub const MouseMode = enum { off, click, drag, motion };
