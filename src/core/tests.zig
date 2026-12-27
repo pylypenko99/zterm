@@ -863,4 +863,5 @@ test {
     _ = @import("selection.zig");
     _ = @import("url.zig");
     _ = @import("fuzz_tests.zig");
+    _ = @import("vt_compliance_tests.zig");
 }

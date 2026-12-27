@@ -234,7 +234,7 @@ pub const Parser = struct {
                         'P' => p.enterString(.dcs),
                         '_' => p.enterString(.apc),
                         '^', 'X' => p.enterString(.ignore),
-                        0x20...0x2f => p.inter = b,
+                        0x20...0x2f => p.inter = if (p.inter == 0) b else 0xff,
                         0x1b => p.enterEscape(),
                         0x18, 0x1a => p.state = .ground,
                         0...0x17, 0x19, 0x1c...0x1f => h.execute(b),
@@ -323,11 +323,19 @@ pub const Parser = struct {
     fn csiByte(p: *Parser, h: anytype, b: u8) void {
         switch (b) {
             '0'...'9' => {
+                if (p.inter != 0) {
+                    p.state = .csi_ignore;
+                    return;
+                }
                 if (p.nparams == 0) p.nparams = 1;
                 const v = &p.params[p.nparams - 1];
                 v.* = v.* *| 10 +| (b - '0');
             },
             ';', ':' => {
+                if (p.inter != 0) {
+                    p.state = .csi_ignore;
+                    return;
+                }
                 if (p.nparams == 0) p.nparams = 1;
                 if (p.nparams == max_params) {
                     p.state = .csi_ignore;
@@ -337,12 +345,16 @@ pub const Parser = struct {
                 if (b == ':') p.sub |= @as(u32, 1) << @intCast(p.nparams);
                 p.nparams += 1;
             },
-            '<'...'?' => if (p.nparams == 0 and p.prefix == 0) {
+            '<'...'?' => if (p.nparams == 0 and p.prefix == 0 and p.inter == 0) {
                 p.prefix = b;
             } else {
                 p.state = .csi_ignore;
             },
-            0x20...0x2f => p.inter = b,
+            0x20...0x2f => if (p.inter == 0) {
+                p.inter = b;
+            } else {
+                p.state = .csi_ignore;
+            },
             0x40...0x7e => {
                 const run = p.state == .csi;
                 p.state = .ground;

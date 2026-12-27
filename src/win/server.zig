@@ -623,3 +623,113 @@ test "Named Pipe server round-trips msg, spawn, and attach" {
     _ = c.CloseHandle(ath);
     try std.testing.expectEqual(@as(u8, 0), actx.code);
 }
+
+test "fuzz recvRequest on truncated, malformed, and oversized pipe frames" {
+    const gpa = std.testing.allocator;
+    const feedFrame = struct {
+        fn run(allocator: std.mem.Allocator, data: []const u8) void {
+            var rh: c.HANDLE = null;
+            var wh: c.HANDLE = null;
+            if (c.CreatePipe(&rh, &wh, null, @intCast(@max(data.len + 16, 1024))) == 0) return;
+            if (data.len > 0) writeAllHandle(wh, data) catch {};
+            _ = c.CloseHandle(wh);
+            defer _ = c.CloseHandle(rh);
+            if (recvRequest(allocator, rh)) |req_val| {
+                var req = req_val;
+                req.deinit(allocator);
+            } else |_| {}
+        }
+    }.run;
+
+    const u32le = struct {
+        fn f(v: u32) [4]u8 {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            return b;
+        }
+    }.f;
+
+    // Deterministic malformed/boundary frames
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(gpa);
+    const magics = [_]u32{ msg_magic, attach_magic, spawn_profile_magic, 0, 1, 0xffffffff };
+    for (magics) |m| {
+        // Empty after magic
+        feedFrame(gpa, &u32le(m));
+        // Oversized counts / lengths
+        for ([_]u32{ 0, 1, 1025, 4097, 0xffffffff }) |cnt| {
+            frame.clearRetainingCapacity();
+            try frame.appendSlice(gpa, &u32le(m));
+            try frame.appendSlice(gpa, &u32le(cnt));
+            feedFrame(gpa, frame.items);
+
+            frame.clearRetainingCapacity();
+            try frame.appendSlice(gpa, &u32le(m));
+            try frame.appendSlice(gpa, &u32le(1));
+            try frame.appendSlice(gpa, &u32le(cnt));
+            try frame.appendSlice(gpa, &u32le(cnt));
+            try frame.appendSlice(gpa, &u32le(0xffffffff));
+            feedFrame(gpa, frame.items);
+        }
+    }
+
+    // Valid msg frame truncated at every byte boundary
+    frame.clearRetainingCapacity();
+    try frame.appendSlice(gpa, &u32le(msg_magic));
+    try frame.appendSlice(gpa, &u32le(2));
+    try frame.appendSlice(gpa, &u32le(4));
+    try frame.appendSlice(gpa, "ping");
+    try frame.appendSlice(gpa, &u32le(3));
+    try frame.appendSlice(gpa, "abc");
+    for (0..frame.items.len + 1) |cut| {
+        feedFrame(gpa, frame.items[0..cut]);
+    }
+
+    // Valid attach frame truncated at every byte boundary
+    frame.clearRetainingCapacity();
+    try frame.appendSlice(gpa, &u32le(attach_magic));
+    try frame.appendSlice(gpa, &u32le(4));
+    try frame.appendSlice(gpa, "main");
+    try frame.appendSlice(gpa, &u32le(1));
+    try frame.appendSlice(gpa, &u32le(1));
+    try frame.appendSlice(gpa, &u32le(1));
+    try frame.appendSlice(gpa, &u32le(3));
+    try frame.appendSlice(gpa, "cwd");
+    try frame.appendSlice(gpa, &u32le(3));
+    try frame.appendSlice(gpa, "cmd");
+    try frame.appendSlice(gpa, &u32le(3));
+    try frame.appendSlice(gpa, "A=B");
+    for (0..frame.items.len + 1) |cut| {
+        feedFrame(gpa, frame.items[0..cut]);
+    }
+
+    // Valid spawn_profile frame truncated at every byte boundary
+    frame.clearRetainingCapacity();
+    try frame.appendSlice(gpa, &u32le(spawn_profile_magic));
+    try frame.appendSlice(gpa, &u32le(3));
+    try frame.appendSlice(gpa, "dev");
+    try frame.appendSlice(gpa, &u32le(1));
+    try frame.appendSlice(gpa, &u32le(1));
+    try frame.appendSlice(gpa, &u32le(0));
+    try frame.appendSlice(gpa, &u32le(2));
+    try frame.appendSlice(gpa, "C:");
+    try frame.appendSlice(gpa, &u32le(2));
+    try frame.appendSlice(gpa, "sh");
+    for (0..frame.items.len + 1) |cut| {
+        feedFrame(gpa, frame.items[0..cut]);
+    }
+
+    // 250 PRNG-fuzzed frames (mix of magic prefixes + random payloads)
+    var prng = std.Random.DefaultPrng.init(0x5a54_4d31_f022);
+    const rng = prng.random();
+    var buf: [256]u8 = undefined;
+    for (0..250) |i| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        rng.bytes(buf[0..len]);
+        if (len >= 4 and i % 2 == 0) {
+            const m = magics[rng.uintLessThan(usize, magics.len)];
+            buf[0..4].* = u32le(m);
+        }
+        feedFrame(gpa, buf[0..len]);
+    }
+}

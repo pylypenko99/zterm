@@ -313,6 +313,10 @@ max_memory_mb = 32
 | 8 | 9.10 / Live reload | Windows 11 | Змінити файл із `import = [...]` при `live_config_reload = true` | Автоматичне перезавантаження імпортованого файлу / `checkConfig` перевіряв лише `mtime` основного файлу | Виправлено (Win11 перевірено) |
 | 9 | 9.9 / Shell integration | Windows 11 | `Ctrl+Shift+G` (`PipeLastOutput`) на короткому виводі без `pipe_pager` | Відкрити нову вкладку з виводом / `more < file` миттєво закривався до перегляду | Виправлено (Win11 перевірено) |
 | 10 | 9.11 / Сесії | Windows 11 | `--server` + `--attach=name`, натиснути `Ctrl+Shift+Q` (від'єднання) | Сховати вікно зі збереженням PTY у `detached` / `fx.detach_session` не оброблявся в `applyEffects`, а повторний `--attach` створював дублікат вікна | Виправлено (Win11 перевірено) |
+| 11 | VT / DECXCPR | Усі ОС | `CSI 2;4 r`, `CSI ?6 h`, `CSI 10;3 H`, `CSI ?6 n` | Відповідь `CSI ?3;3 R` відносно `top` (як `CSI 6 n`) / поверталась абсолютна координата рядка без урахування `DECOM` | Виправлено (тест `vt_compliance_tests.zig`) |
+| 12 | VT / DECSTR | Усі ОС | `CSI 2;4 r`, `CSI ?6 h`, `DECSC`, `CSI ! p`, `DECRC` | Скидання `pending`/`zwj_pending`/`ri_pending`, `origin` і збереженого курсора активного екрана / ці прапорці та `saved` не скидалися | Виправлено (тест `vt_compliance_tests.zig`) |
+| 13 | VT / DECALN | Усі ОС | `CSI 2;4 r`, `CSI ?6 h`, `ESC # 8` | Скидання полів прокрутки, `DECOM` і прапорців графем при заповненні `'E'` / залишалися старі `top`/`bot`/`origin` | Виправлено (тест `vt_compliance_tests.zig`) |
+| 14 | Parser / OSC 52 | Усі ОС | `CSI ! 5 p`, `CSI 1  q`, `ESC ! # 8`, `\x1b]52;c;!!!\x07` | Некоректні проміжні байти ECMA-48 ігноруються; битий base64 у OSC 52 очищає буфер / приймалися `param` після `inter`, подвійні `inter` та залишався resize-сміттєвий буфер | Виправлено (тест `vt_compliance_tests.zig`) |
 
 ## Заміри
 

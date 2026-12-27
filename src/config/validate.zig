@@ -1105,3 +1105,107 @@ test "validator checks remaining alacritty.toml compatibility keys" {
         try std.testing.expect(!rep.ok());
     }
 }
+
+test "fuzz validator checkTomlString on mutated and adversarial configs" {
+    const gpa = std.testing.allocator;
+    const seed =
+        \\[window]
+        \\opacity = 0.9
+        \\dimensions = { columns = 80, lines = 24 }
+        \\padding = { x = 4, y = 4 }
+        \\decorations = "Full"
+        \\[font]
+        \\size = 12.5
+        \\antialias = "grayscale"
+        \\hinting = "slight"
+        \\[font.normal]
+        \\family = "monospace"
+        \\[colors]
+        \\theme = "dark"
+        \\scheme = "tokyo-night"
+        \\draw_bold_text_with_bright_colors = true
+        \\[colors.primary]
+        \\foreground = "#c0caf5"
+        \\background = "#1a1b26"
+        \\[cursor]
+        \\style = "Block"
+        \\blink = true
+        \\thickness = 0.15
+        \\[terminal]
+        \\osc52 = "OnlyCopy"
+        \\[[keyboard.bindings]]
+        \\key = "C"
+        \\mods = "Control|Shift"
+        \\action = "Copy"
+        \\[[modules.hints.rules]]
+        \\regex = "https?://[^\\s]+"
+        \\action = "open"
+        \\[profiles.dev]
+        \\title = "Dev"
+        \\opacity = 0.95
+        \\[profiles.dev.env]
+        \\TERM = "xterm-256color"
+    ;
+    const adversarial = [_][]const u8{
+        "",
+        "import = [\"a\", 123, \"\", true]\n",
+        "[colors]\nindexed_colors = [{ index = -1, color = \"#zz\" }, { index = 999 }]\n",
+        "[window]\nopacity = nan\ndimensions = { columns = 999999999999, lines = -5 }\n",
+        "[[keyboard.bindings]]\nkey = 1\nmods = 2\nmode = \"~~~~\"\naction = 3\nchars = 4\n",
+        "[[mouse.bindings]]\nmouse = \"\"\naction = \"Nope\"\n",
+        "[[modules.hints.rules]]\nregex = \"((((\"\naction = \"command\"\ncommand = \"\"\n",
+        "[profiles]\nfoo = 1\n[profiles.bar]\nshell = { args = [1, \"\"] }\n",
+        "[modules.shell_integration]\npipe_pager = []\n",
+        "[window.class]\ninstance = \"a\"\ngeneral = 42\n",
+    };
+    for (adversarial) |adv| {
+        var rep = try checkTomlString(gpa, "adv.toml", adv);
+        defer rep.deinit(gpa);
+        const s = try rep.formatAlloc(gpa);
+        gpa.free(s);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0xc09f_1970_f022);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "[window]", "[font]", "[colors]", "[cursor]", "[terminal]", "[profiles.x]",
+        "[[keyboard.bindings]]", "[[mouse.bindings]]", "[[modules.hints.rules]]",
+        "opacity", "size", "family", "scheme", "osc52", "regex", "action", "key",
+        "mods", "mode", "import", "true", "false", "0", "-1", "999999", "1.5",
+        "\"#112233\"", "\"bad\"", "\"\"", "[]", "{}", "=", "\n", ".", ",",
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    for (0..420) |i| {
+        buf.clearRetainingCapacity();
+        if (i < 220) {
+            try buf.appendSlice(gpa, seed);
+            const flips = rng.intRangeAtMost(usize, 1, 8);
+            for (0..flips) |_| {
+                const pos = rng.uintLessThan(usize, buf.items.len);
+                const mode = rng.uintLessThan(u8, 3);
+                if (mode == 0) {
+                    buf.items[pos] = @truncate(rng.intRangeAtMost(u8, 0x20, 0x7e));
+                } else if (mode == 1) {
+                    buf.items[pos] = rng.int(u8);
+                } else {
+                    const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                    try buf.append(gpa, '\n');
+                    try buf.appendSlice(gpa, tok);
+                }
+            }
+        } else {
+            const count = rng.intRangeAtMost(usize, 0, 24);
+            for (0..count) |_| {
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                try buf.appendSlice(gpa, tok);
+                if (rng.boolean()) try buf.append(gpa, ' ');
+                if (rng.uintLessThan(u8, 4) == 0) try buf.append(gpa, '\n');
+            }
+        }
+        var rep = try checkTomlString(gpa, "fuzz.toml", buf.items);
+        defer rep.deinit(gpa);
+        const formatted = try rep.formatAlloc(gpa);
+        gpa.free(formatted);
+    }
+}

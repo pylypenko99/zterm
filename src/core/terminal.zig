@@ -932,8 +932,13 @@ pub const Terminal = struct {
             '#' => if (final == '8') {
                 const g = t.screen();
                 for (0..g.lines) |y| g.clearRow(y, .{ .cp = 'E' });
+                t.top = 0;
+                t.bot = t.main.lines - 1;
+                t.modes.origin = false;
                 t.cur.pos = .{};
                 t.cur.pending = false;
+                t.cur.zwj_pending = false;
+                t.cur.ri_pending = false;
             },
             else => {},
         }
@@ -974,7 +979,10 @@ pub const Terminal = struct {
                 },
                 'n' => {
                     switch (c.get(0, 0)) {
-                        6 => t.send("\x1b[?{d};{d}R", .{ t.cur.pos.y + 1, t.cur.pos.x + 1 }),
+                        6 => {
+                            const y = if (t.modes.origin) t.cur.pos.y -| t.top else t.cur.pos.y;
+                            t.send("\x1b[?{d};{d}R", .{ y + 1, t.cur.pos.x + 1 });
+                        },
                         996 => if (t.features.color_scheme_reporting) t.send("\x1b[?997;{d}n", .{@as(u8, if (t.is_dark) 1 else 2)}),
                         else => {},
                     }
@@ -1096,8 +1104,13 @@ pub const Terminal = struct {
             t.modes = .{};
             t.cur.pen = .{};
             t.cur.extra = .{};
+            t.cur.pending = false;
+            t.cur.zwj_pending = false;
+            t.cur.ri_pending = false;
+            t.cur.origin = false;
             t.cur.charsets = @splat(.ascii);
             t.cur.gl = 0;
+            t.saved[@intFromBool(t.alt_active)] = .{};
             t.top = 0;
             t.bot = t.main.lines - 1;
         } else if (c.inter == '$' and c.final == 'p') {
@@ -1403,7 +1416,10 @@ pub const Terminal = struct {
                 const dec = std.base64.standard.Decoder;
                 const n = dec.calcSizeForSlice(body) catch return;
                 t.clipboard.resize(t.gpa, n) catch return;
-                dec.decode(t.clipboard.items, body) catch return;
+                dec.decode(t.clipboard.items, body) catch {
+                    t.clipboard.clearRetainingCapacity();
+                    return;
+                };
                 t.events.clipboard_set = true;
             },
             104 => {
