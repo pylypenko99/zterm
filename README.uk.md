@@ -48,37 +48,25 @@
 
 ## Швидке встановлення
 
-Докладна інструкція (контрольні суми, ярлик у меню «Пуск», `systemd`-сервіс, діагностика): [docs/INSTALL.md](docs/INSTALL.md).
-
 **Windows 10/11 (PowerShell)**
 
 ```powershell
-$ver  = '0.1.3'
-$dest = "$env:LOCALAPPDATA\Programs\zterm"
-$zip  = "$env:TEMP\zterm-$ver.zip"
-Invoke-WebRequest "https://github.com/pylypenko99/zterm/releases/download/v$ver/zterm-$ver-windows-x86_64.zip" -OutFile $zip
-Expand-Archive $zip -DestinationPath $env:TEMP -Force
-New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item "$env:TEMP\zterm-$ver-windows-x86_64\*" $dest -Recurse -Force
+irm https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.ps1 | iex
 ```
-
-> Тримайте `OpenConsole.exe` і `conpty.dll` поруч із `zterm.exe` — це в 10–25× швидше за вбудований ConHost.
 
 **Linux x86_64 (Wayland)**
 
 ```sh
-ver=0.1.3
-curl -LO "https://github.com/pylypenko99/zterm/releases/download/v$ver/zterm-$ver-linux-x86_64.tar.gz"
-tar xzf "zterm-$ver-linux-x86_64.tar.gz"
-cd "zterm-$ver-linux-x86_64" && ./install.sh
+curl -fsSL https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.sh | sh
 ```
 
 **Arch Linux (AUR)**
 
 ```sh
-paru -S zterm-git                                    # або: cd aur && makepkg -si
-systemctl --user enable --now zterm-server.service   # опційний демон зі спільним FontCache
+paru -S zterm-git
 ```
+
+Скрипти перевіряють SHA-256, кладуть `OpenConsole.exe` + `conpty.dll` поруч із `zterm.exe` на Windows і налаштовують `PATH` / ярлик у «Пуску» (або `terminfo` + `.desktop` на Linux). Опційні змінні середовища: `ZTERM_VERSION`, `ZTERM_INSTALL_DIR` / `PREFIX`. Ручне встановлення та діагностика: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Запуск і IPC
 

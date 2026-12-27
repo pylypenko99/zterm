@@ -10,6 +10,40 @@
 
 ---
 
+## Швидке встановлення в одну команду
+
+**Windows 10/11 (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.ps1 | iex
+```
+
+**Linux x86_64 (Wayland):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.sh | sh
+```
+
+**Arch Linux (AUR):**
+
+```sh
+paru -S zterm-git
+```
+
+Опційні змінні середовища:
+
+| Змінна | Платформа | Призначення |
+|---|---|---|
+| `ZTERM_VERSION` | Windows / Linux | встановити конкретну версію (наприклад, `0.1.3`) замість останньої |
+| `ZTERM_INSTALL_DIR` | Windows | інша тека (за замовчуванням `%LOCALAPPDATA%\Programs\zterm`) |
+| `ZTERM_NO_PATH=1` | Windows | не змінювати `PATH` користувача |
+| `ZTERM_NO_SHORTCUT=1` | Windows | не створювати ярлик у меню «Пуск» |
+| `PREFIX` | Linux | інший префікс (за замовчуванням `~/.local`, для системного — `/usr/local`) |
+
+Нижче — детальне **ручне встановлення**, якщо ви хочете виконати кожен крок окремо.
+
+---
+
 ## Зміст
 
 1. [Windows](#1-windows)

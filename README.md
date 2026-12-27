@@ -48,37 +48,25 @@
 
 ## Quick Install
 
-See [docs/INSTALL.md](docs/INSTALL.md) for checksum verification, Start Menu shortcuts, systemd service setup, and troubleshooting.
-
 **Windows 10/11 (PowerShell)**
 
 ```powershell
-$ver  = '0.1.3'
-$dest = "$env:LOCALAPPDATA\Programs\zterm"
-$zip  = "$env:TEMP\zterm-$ver.zip"
-Invoke-WebRequest "https://github.com/pylypenko99/zterm/releases/download/v$ver/zterm-$ver-windows-x86_64.zip" -OutFile $zip
-Expand-Archive $zip -DestinationPath $env:TEMP -Force
-New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item "$env:TEMP\zterm-$ver-windows-x86_64\*" $dest -Recurse -Force
+irm https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.ps1 | iex
 ```
-
-> Keep `OpenConsole.exe` and `conpty.dll` next to `zterm.exe` for 10–25× faster output than inbox ConHost.
 
 **Linux x86_64 (Wayland)**
 
 ```sh
-ver=0.1.3
-curl -LO "https://github.com/pylypenko99/zterm/releases/download/v$ver/zterm-$ver-linux-x86_64.tar.gz"
-tar xzf "zterm-$ver-linux-x86_64.tar.gz"
-cd "zterm-$ver-linux-x86_64" && ./install.sh
+curl -fsSL https://raw.githubusercontent.com/pylypenko99/zterm/main/scripts/install.sh | sh
 ```
 
 **Arch Linux (AUR)**
 
 ```sh
-paru -S zterm-git                               # or: cd aur && makepkg -si
-systemctl --user enable --now zterm-server.service   # optional daemon with shared FontCache
+paru -S zterm-git
 ```
+
+Installers verify SHA-256 checksums, keep `OpenConsole.exe` + `conpty.dll` beside `zterm.exe` on Windows, and configure `PATH` / Start Menu shortcut (or `terminfo` + `.desktop` on Linux). Optional env vars: `ZTERM_VERSION`, `ZTERM_INSTALL_DIR` / `PREFIX`. See [docs/INSTALL.md](docs/INSTALL.md) for manual steps and troubleshooting.
 
 ## Usage & IPC
 
